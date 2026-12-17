@@ -1,0 +1,41 @@
+# Release checklist
+
+The first public release is one coordinated release for Android, iOS,
+Windows x64 desktop, macOS and Linux. There is no Android-only first release.
+
+## Build and test
+
+- Pin one upstream SDK release on all five platforms. Record origin,
+  revision, digest or SwiftPM checksum, linked module licenses and notices.
+  Validate claimed minimum OS versions and architectures. Don't bundle
+  native archives in pub.dev packages without permission and a source plan.
+- Build the example from a clean checkout on each native toolchain. Check
+  package discovery, fresh SDK install, desktop runtime library loading,
+  Apple signing/entitlements and Android permission handling.
+- Clean-install on each target. With two disposable test SIP users, verify
+  registration/unregistration; correct rejection for the wrong password;
+  inbound and outbound audio calls; receive and transmit audio in both
+  call directions; deny and grant microphone permission; mute/unmute;
+  remote/local hang-up; repeat a second call; and clean shutdown/restart.
+  Use TLS with a trusted certificate and verify certificate rejection
+  separately. Test permission denial on OSes that present a prompt.
+- Verify installed-package use, not only workspace resolution. Replace
+  git/path overrides with hosted version constraints for publishing.
+- Verify pub.dev package names and publisher ownership; add final repo,
+  documentation and issue links in each pubspec. Include LICENSE, README,
+  CHANGELOG and a runnable app-facing example. Review package archive contents.
+
+## Publication
+
+1. Run `dart pub publish --dry-run` from each release package. Stage publishing
+   in dependency order: platform interface, five native adapters, app-facing
+   package. First-time dependent-package validation may require dependencies
+   to exist on the hosted server; don't push a partial public release just
+   to test it.
+2. Submit the first version of each package manually under the approved
+   publisher; verify resolution from a blank Flutter app. Only release the
+   app-facing package after all native packages are available.
+3. Configure subsequent publication using pub.dev trusted publishing
+   (OIDC) and protected per-package tags such as
+   `linphone_sdk_flutter_windows-v{{version}}`. Require a green matrix
+   and an approval gate; keep long-lived publishing credentials out of CI.

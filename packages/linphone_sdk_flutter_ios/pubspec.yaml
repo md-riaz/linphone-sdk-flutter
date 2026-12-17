@@ -1,0 +1,17 @@
+name: linphone_sdk_flutter_ios
+description: iOS implementation of the unofficial Linphone SDK Flutter plugin.
+version: 0.1.0
+resolution: workspace
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.50.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  linphone_sdk_flutter_platform_interface: ^0.1.0
+flutter:
+  plugin:
+    implements: linphone_sdk_flutter
+    platforms:
+      ios:
+        pluginClass: LinphoneSdkFlutterIosPlugin

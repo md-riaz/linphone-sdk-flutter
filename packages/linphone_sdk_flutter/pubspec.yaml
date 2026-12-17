@@ -1,0 +1,35 @@
+name: linphone_sdk_flutter
+description: Unofficial Flutter API for SIP audio calling with Liblinphone on Android, iOS, Windows, macOS and Linux.
+version: 0.1.0
+resolution: workspace
+environment:
+  sdk: '>=3.14.0 <4.0.0'
+  flutter: '>=3.50.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  linphone_sdk_flutter_platform_interface: ^0.1.0
+  linphone_sdk_flutter_android: ^0.1.0
+  linphone_sdk_flutter_ios: ^0.1.0
+  linphone_sdk_flutter_windows: ^0.1.0
+  linphone_sdk_flutter_macos: ^0.1.0
+  linphone_sdk_flutter_linux: ^0.1.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        default_package: linphone_sdk_flutter_android
+      ios:
+        default_package: linphone_sdk_flutter_ios
+      windows:
+        default_package: linphone_sdk_flutter_windows
+      macos:
+        default_package: linphone_sdk_flutter_macos
+      linux:
+        default_package: linphone_sdk_flutter_linux
+topics:
+  - sip
+  - voip

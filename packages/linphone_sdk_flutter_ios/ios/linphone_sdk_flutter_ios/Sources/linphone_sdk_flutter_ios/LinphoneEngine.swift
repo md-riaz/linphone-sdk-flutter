@@ -1,0 +1,244 @@
+import Foundation
+import linphonesw
+
+struct BridgeFailure: Error {
+    let code: String
+    let message: String
+
+    init(_ code: String, _ message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
+// Liblinphone's iOS auto-iteration and Flutter channels run on the main thread.
+// Serialize core, account, and call operations there.
+final class LinphoneEngine {
+    var onStateChanged: ((String, String) -> Void)?
+    private var core: Core?
+    private var delegate: CoreDelegateStub?
+    private var account: Account?
+    private var auth: AuthInfo?
+    private var pendingRemoval: Account?
+    private var removalTimeout: DispatchWorkItem?
+    private var generation = 0
+
+    func register(
+        identity: String, registrar: String, username: String, password: String, transport: String
+    ) throws {
+        guard account == nil, pendingRemoval == nil else {
+            throw BridgeFailure("ACCOUNT_EXISTS", "Unregister the current account and wait for completion.")
+        }
+        let selected: TransportType
+        switch transport {
+        case "udp": selected = .Udp
+        case "tcp": selected = .Tcp
+        case "tls": selected = .Tls
+        default: throw BridgeFailure("INVALID_ARGUMENT", "Unsupported SIP transport.")
+        }
+
+        let sipIdentity = try address(identity, requiresUser: true)
+        guard let identityUsername = sipIdentity.username, !identityUsername.isEmpty else {
+            throw BridgeFailure("INVALID_ARGUMENT", "The SIP identity must have a username.")
+        }
+        let proxy = try address(registrar)
+        if proxy.secure && selected != .Tls {
+            throw BridgeFailure("INVALID_ARGUMENT", "A SIPS registrar requires TLS transport.")
+        }
+        try proxy.setTransport(newValue: selected)
+
+        let sdk = try ensureCore()
+        let params = try sdk.createAccountParams()
+        try params.setIdentityaddress(newValue: sipIdentity)
+        try params.setServeraddress(newValue: proxy)
+        params.registerEnabled = true
+        params.pushNotificationAllowed = false
+        params.remotePushNotificationAllowed = false
+        params.unregisterAtStopEnabled = true
+
+        let credentials = try Factory.Instance.createAuthInfo(
+            username: identityUsername,
+            userid: username == identityUsername ? nil : username,
+            passwd: password,
+            ha1: nil,
+            realm: nil,
+            domain: sipIdentity.domain
+        )
+        let candidate = try sdk.createAccount(params: params)
+        sdk.addAuthInfo(info: credentials)
+        // Install before addAccount to recognize synchronous state callbacks there.
+        account = candidate
+        auth = credentials
+        do {
+            try sdk.addAccount(account: candidate)
+            sdk.defaultAccount = candidate
+        } catch {
+            account = nil
+            auth = nil
+            sdk.removeAuthInfo(info: credentials)
+            throw error
+        }
+    }
+
+    func unregister() throws {
+        guard let sdk = core, let registered = account else { return }
+        guard sdk.calls.isEmpty else {
+            throw BridgeFailure("CALL_ACTIVE", "End the current call before unregistering.")
+        }
+        let waitForNetwork = [.Ok, .Refreshing, .Progress].contains(registered.state)
+        account = nil
+        pendingRemoval = registered
+        // Keep the SIP digest credentials until the unregistration can be authenticated.
+        sdk.removeAccount(account: registered)
+        if waitForNetwork {
+            let timeout = DispatchWorkItem { [weak self] in self?.finishRemoval() }
+            removalTimeout = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
+        } else {
+            finishRemoval()
+        }
+    }
+
+    func dial(uri: String) throws {
+        guard let sdk = core, let account, [.Ok, .Refreshing].contains(account.state) else {
+            throw BridgeFailure("NOT_REGISTERED", "Wait for successful SIP registration.")
+        }
+        guard sdk.calls.isEmpty else {
+            throw BridgeFailure("CALL_ACTIVE", "Only one call can be active.")
+        }
+        let target = try address(uri)
+        let params = try audioParams(sdk, call: nil)
+        sdk.micEnabled = true
+        guard sdk.inviteAddressWithParams(addr: target, params: params) != nil else {
+            throw BridgeFailure("SDK_REJECTED", "Liblinphone could not start the call.")
+        }
+    }
+
+    func answer() throws {
+        guard let sdk = core, let call = sdk.calls.first(where: { $0.state == .IncomingReceived }) else {
+            throw BridgeFailure("CALL_NOT_RINGING", "There is no incoming call to answer.")
+        }
+        sdk.micEnabled = true
+        try call.acceptWithParams(params: audioParams(sdk, call: call))
+    }
+
+    func hangUp() throws {
+        let (_, call) = try requireCall()
+        try call.terminate()
+    }
+
+    func mute(_ muted: Bool) throws {
+        let (sdk, _) = try requireCall()
+        sdk.micEnabled = !muted
+    }
+
+    func currentStates() -> [(String, String)] {
+        var states: [(String, String)] = []
+        if let account { states.append(("registration", String(describing: account.state))) }
+        if let call = core?.calls.first { states.append(("call", String(describing: call.state))) }
+        return states
+    }
+
+    func shutdown() {
+        generation += 1
+        removalTimeout?.cancel()
+        removalTimeout = nil
+        if let sdk = core {
+            if let delegate { sdk.removeDelegate(delegate: delegate) }
+            sdk.stop()
+        }
+        core = nil
+        delegate = nil
+        account = nil
+        auth = nil
+        pendingRemoval = nil
+    }
+
+    private func ensureCore() throws -> Core {
+        if let core { return core }
+        // nil config: account credentials and SDK settings are not persisted.
+        let sdk = try Factory.Instance.createCore(
+            configPath: nil, factoryConfigPath: nil, systemContext: nil
+        )
+        let token = generation
+        let listener = CoreDelegateStub(
+            onCallStateChanged: { [weak self] _, _, state, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.generation == token else { return }
+                    self.onStateChanged?("call", String(describing: state))
+                }
+            },
+            onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    let removing = self.pendingRemoval === changed
+                    guard self.account === changed || removing else { return }
+                    self.onStateChanged?("registration", String(describing: state))
+                    if removing && (state == .Cleared || state == .Failed) {
+                        self.finishRemoval()
+                    }
+                }
+            }
+        )
+        sdk.addDelegate(delegate: listener)
+        do {
+            let policy = try Factory.Instance.createVideoActivationPolicy()
+            policy.automaticallyAccept = false
+            policy.automaticallyInitiate = false
+            sdk.videoActivationPolicy = policy
+            sdk.videoCaptureEnabled = false
+            sdk.videoDisplayEnabled = false
+            sdk.autoIterateEnabled = true
+            sdk.callkitEnabled = false
+            sdk.pushNotificationEnabled = false
+            sdk.maxCalls = 1
+            try sdk.start()
+            sdk.verifyServerCertificates(yesno: true)
+            sdk.verifyServerCn(yesno: true)
+        } catch {
+            generation += 1
+            sdk.removeDelegate(delegate: listener)
+            sdk.stop()
+            throw error
+        }
+        core = sdk
+        delegate = listener
+        return sdk
+    }
+
+    private func finishRemoval() {
+        removalTimeout?.cancel()
+        removalTimeout = nil
+        if let auth { core?.removeAuthInfo(info: auth) }
+        auth = nil
+        pendingRemoval = nil
+    }
+
+    private func address(_ raw: String, requiresUser: Bool = false) throws -> Address {
+        let uri = raw.lowercased()
+        guard uri.hasPrefix("sip:") || uri.hasPrefix("sips:"),
+            let parsed = try? Factory.Instance.createAddress(addr: raw),
+            parsed.isSip, let domain = parsed.domain, !domain.isEmpty,
+            !requiresUser || !(parsed.username?.isEmpty ?? true)
+        else {
+            throw BridgeFailure("INVALID_ARGUMENT", "Use a valid SIP or SIPS URI.")
+        }
+        return parsed
+    }
+
+    private func audioParams(_ sdk: Core, call: Call?) throws -> CallParams {
+        let params = try sdk.createCallParams(call: call)
+        params.audioEnabled = true
+        params.videoEnabled = false
+        return params
+    }
+
+    private func requireCall() throws -> (Core, Call) {
+        guard let sdk = core, let call = sdk.calls.first(
+            where: { ![.End, .Released, .Error].contains($0.state) }
+        ) else {
+            throw BridgeFailure("NO_CALL", "There is no active call.")
+        }
+        return (sdk, call)
+    }
+}

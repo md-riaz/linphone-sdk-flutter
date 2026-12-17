@@ -1,0 +1,38 @@
+name: Apple native build check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            label: macOS arm64
+            target: macos --debug
+          - runner: macos-15-intel
+            label: macOS Intel
+            target: macos --debug
+          - runner: macos-15
+            label: iOS unsigned
+            target: ios --debug --no-codesign
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.3'
+          cache: true
+      - run: xcodebuild -version && uname -m && flutter --version
+      - run: flutter pub get
+        working-directory: packages/linphone_sdk_flutter/example
+      - run: flutter build ${{ matrix.target }} --no-pub
+        working-directory: packages/linphone_sdk_flutter/example

@@ -1,0 +1,70 @@
+# Linphone SDK Flutter for Linux
+
+Linux implementation of the unofficial federated `linphone_sdk_flutter` plugin.
+Add the app-facing package to your Flutter app; the Linux package registers
+automatically. It uses one foreground SIP account and one audio call at a time.
+It does not implement video, push, background delivery, or call recording.
+
+## Install the native SDK
+
+This build expects a shared Liblinphone **5.5.49** development installation
+including the CMake package exports, headers, transitive libraries, codec and
+audio plugins, and runtime resources. A distribution-provided package with a
+different version or a Java/JNI SDK JAR is not a standalone replacement. The Flutter package
+does not download, include or redistribute native binaries.
+
+1. Install Flutter 3.50+ with the
+   [Linux desktop toolchain](https://docs.flutter.dev/platform-integration/linux/setup).
+2. Install the [upstream Linux SDK build prerequisites](https://gitlab.linphone.org/BC/public/linphone-sdk/-/blob/5.5.49/README.md).
+   These include CMake 3.22+, Git, a C/C++ compiler, Python (with Pystache and
+   six), NASM for x86, and desktop audio development headers for the backend
+   selected by the SDK. Check the tagged upstream CI build environment on your
+   distribution for its full dependency list.
+3. From the Linux package directory, run the helper in a disposable build
+   directory. It verifies the upstream Git tag's commit, initializes exact
+   submodule revisions, and installs the shared SDK without its Java/JNI wrapper
+   to the prefix you choose:
+
+   ```sh
+   ./tool/build_sdk_linux.sh "$HOME/.local/linphone-sdk/5.5.49"
+   export LINPHONE_SDK_ROOT="$HOME/.local/linphone-sdk/5.5.49"
+   ```
+
+4. Register that prefix's runtime library directory with your deployment's
+   loader. For local testing with the default `lib` directory:
+
+   ```sh
+   export LD_LIBRARY_PATH="$LINPHONE_SDK_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+   flutter run -d linux
+   ```
+
+   Some distributions install into `lib64` or `lib/<arch-triplet>`; use the
+   actual install directory. After changing the SDK location, use
+   `flutter clean` to clear any cached CMake package location.
+
+The app's audio server and desktop session control device access.
+`requestMicrophonePermission()` reports that this native desktop plugin has no
+runtime prompt. It is not a test of hardware availability or of Flatpak/Snap
+permissions. A sandboxed host app must request/grant audio and network access
+through its own packaging configuration.
+
+Registration and calls are asynchronous; wait for actual events such as `Ok`,
+`IncomingReceived`, `StreamsRunning`, and `End`. Unregister asks the SDK to
+clear the registration; `Cleared` is an SDK event, not a guaranteed network
+acknowledgment. If no terminal event arrives, the local account is dropped after
+eight seconds. `shutdown()` tears down the SDK and clears the local session.
+Credentials are kept in the SDK's in-memory config and are not logged or included
+in plugin events. For TLS, point the account at a registrar with a valid server
+certificate; the plugin does not disable certificate/hostname checks.
+
+For redistribution, review the [plugin license](LICENSE), the
+[upstream SDK license](https://gitlab.linphone.org/BC/public/linphone-sdk/-/blob/5.5.49/LICENSE.txt),
+and the third-party notices/source obligations for the exact build you ship.
+
+## Native contract test
+
+To build the isolated validation executable, configure a Linux Flutter example
+with `-DLINPHONE_SDK_FLUTTER_LINUX_ENABLE_TESTS=ON` in its CMake build
+directory and build the `linphone_sdk_flutter_linux_contract_test` target. It
+checks the registration/call state names and SIP URI rules without contacting
+a SIP service. Actual two-way audio still requires device testing.

@@ -1,0 +1,13 @@
+name: linphone_flutter_workspace
+publish_to: none
+environment:
+  sdk: '>=3.14.0 <4.0.0'
+workspace:
+  - packages/linphone_sdk_flutter
+  - packages/linphone_sdk_flutter/example
+  - packages/linphone_sdk_flutter_platform_interface
+  - packages/linphone_sdk_flutter_android
+  - packages/linphone_sdk_flutter_ios
+  - packages/linphone_sdk_flutter_windows
+  - packages/linphone_sdk_flutter_macos
+  - packages/linphone_sdk_flutter_linux

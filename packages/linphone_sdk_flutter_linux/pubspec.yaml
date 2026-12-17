@@ -1,0 +1,17 @@
+name: linphone_sdk_flutter_linux
+description: Linux implementation of the federated Linphone SDK Flutter plugin.
+version: 0.1.0
+resolution: workspace
+environment:
+  sdk: '>=3.14.0 <4.0.0'
+  flutter: '>=3.50.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  linphone_sdk_flutter_platform_interface: ^0.1.0
+flutter:
+  plugin:
+    implements: linphone_sdk_flutter
+    platforms:
+      linux:
+        pluginClass: LinphoneSdkFlutterLinuxPlugin

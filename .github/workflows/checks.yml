@@ -1,0 +1,27 @@
+name: Flutter checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  dart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed packages
+      - run: flutter analyze
+      - run: flutter test
+        working-directory: packages/linphone_sdk_flutter_platform_interface
+      - run: flutter test
+        working-directory: packages/linphone_sdk_flutter
