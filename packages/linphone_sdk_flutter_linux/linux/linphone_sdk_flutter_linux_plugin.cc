@@ -2,6 +2,8 @@
 
 #include "sip_contract.h"
 
+#include <dlfcn.h>
+
 #include <memory>
 #include <string_view>
 
@@ -42,6 +44,20 @@ void Fail(FlMethodCall* call, const char* code, const char* message) {
 
 void Success(FlMethodCall* call) {
   fl_method_call_respond_success(call, nullptr, nullptr);
+}
+
+// Reject Java/JNI even if the runtime loader substituted a same-soname SDK.
+bool HasStandaloneSdk() {
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<const void*>(linphone_core_get_version), &info) == 0 ||
+      info.dli_fname == nullptr) {
+    return false;
+  }
+  void* handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+  if (handle == nullptr) return false;
+  const bool standalone = dlsym(handle, "JNI_OnLoad") == nullptr;
+  dlclose(handle);
+  return standalone;
 }
 
 // Both channel handlers retain a shared session. The session only holds a weak
@@ -261,6 +277,10 @@ struct Session {
       return;
     }
 
+    if (!HasStandaloneSdk()) {
+      Fail(call, "SDK_RUNTIME_INVALID", "Use a standalone, non-JNI Liblinphone SDK.");
+      return;
+    }
     const char* runtime_version = linphone_core_get_version();
     if (runtime_version == nullptr || std::string_view(runtime_version) != kSdkVersion) {
       Fail(call, "SDK_VERSION_MISMATCH", "The Linux plugin requires Liblinphone 5.5.49.");

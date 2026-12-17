@@ -37,6 +37,26 @@ checks used production SIP services or credentials.
   fixtures. Typed desktop ownership, call states and shutdown use a C fixture.
   A separate public Dart entrypoint test loaded the real standalone Linux SDK.
 
+## Release preparation checks
+
+- On Flutter 3.50.3 / Dart 3.14.3, workspace analysis and 32 local Dart/Flutter
+  tests passed. Three optional tests which require an installed official
+  native SDK were skipped in this check; the earlier Linux offline SDK
+  evidence above remains separate.
+- The two CMake fixture checks passed: Windows resources resolve beneath the
+  runner bundle, and Linux rejects a same-version JNI library both at
+  configure time and before managed Core startup. These are not MSVC or Linux
+  example rebuild results for the new code.
+- All eight packages passed `dart pub publish --dry-run` without warnings.
+  Their local Pub archives passed the required-file and binary/credential
+  checks. A blank Flutter app resolved from those archives with just the
+  app-facing dependency declared, selected all five endorsed adapters and
+  passed analysis. That check uses temporary local overrides before the first
+  public release; it does not claim successful hosted dependency resolution.
+- The SDK pin consistency gate checks version, source commit and artifact
+  hashes across adapters and generators. Build-only jobs are prepared, not
+  evidence that the candidate was built on Apple or Windows.
+
 Before publication, follow [the release checklist](RELEASE.md) and test all
 five supported hosts, including callback delivery and media with disposable
 test SIP accounts. No package has been published.

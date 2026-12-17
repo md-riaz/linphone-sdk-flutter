@@ -1,6 +1,7 @@
 name: Flutter checks
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [main]
@@ -20,6 +21,9 @@ jobs:
           cache: true
       - run: flutter pub get
       - run: python3 tool/generate_android_dart_api.py --check
+      - run: python3 tool/check_sdk_pins.py
+      - run: python3 tool/check_publish.py
+      - run: python3 tool/test_native_packaging.py
       - run: dart format --output=none --set-exit-if-changed packages
       - run: flutter analyze
       - run: flutter test

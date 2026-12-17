@@ -12,3 +12,22 @@ Pods/
 ephemeral/
 DerivedData/
 *.log
+
+# Local credentials, SDK archives, and compiled output.
+.env
+.env.*
+pubspec_overrides.yaml
+*.apk
+*.aab
+*.aar
+*.dll
+*.so
+*.so.*
+*.dylib
+*.xcframework/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.mobileprovision
+__pycache__/

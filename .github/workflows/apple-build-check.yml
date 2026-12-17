@@ -1,4 +1,4 @@
-name: Apple native build check
+name: Native build checks
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  apple:
     strategy:
       fail-fast: false
       matrix:
@@ -36,3 +36,64 @@ jobs:
         working-directory: packages/linphone_sdk_flutter/example
       - run: flutter build ${{ matrix.target }} --no-pub
         working-directory: packages/linphone_sdk_flutter/example
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.3'
+          cache: true
+      - run: flutter pub get
+      - name: Build managed example
+        working-directory: packages/linphone_sdk_flutter/example
+        run: flutter build apk --debug --target-platform android-arm64 --no-pub
+      - name: Build the no-SIP public SDK smoke
+        working-directory: packages/linphone_sdk_flutter/example
+        run: flutter build apk --debug --target-platform android-arm64 --no-pub -t lib/android_sdk_smoke.dart
+      - name: Confirm pinned catalog and native libraries exist in the smoke APK
+        working-directory: packages/linphone_sdk_flutter/example
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          asset = 'linphone_sdk_flutter_android/public-sdk-catalog.json'
+          source = Path('../../linphone_sdk_flutter_android/android/src/main/assets') / asset
+          with ZipFile('build/app/outputs/flutter-apk/app-debug.apk') as apk:
+              assert apk.read('assets/' + asset) == source.read_bytes()
+              assert {'lib/arm64-v8a/libflutter.so', 'lib/arm64-v8a/liblinphone.so'} <= set(apk.namelist())
+          PY
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.3'
+          cache: true
+      - run: flutter pub get
+      - name: Build and check the Windows x64 runtime bundle
+        working-directory: packages/linphone_sdk_flutter/example
+        shell: pwsh
+        run: |
+          flutter build windows --debug --no-pub
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = 'build/windows/x64/runner/Debug'
+          @(
+            'linphone_sdk_flutter_example.exe',
+            'liblinphone.dll',
+            'share/linphone/rootca.pem',
+            'share/belr/grammars/sip_grammar.belr',
+            'lib/mediastreamer/plugins/libmswasapi.dll',
+            'share/licenses/linphone-sdk/LICENSE.md'
+          ) | ForEach-Object {
+            if (-not (Test-Path -LiteralPath (Join-Path $bundle $_) -PathType Leaf)) {
+              throw "Missing SDK bundle file: $_"
+            }
+          }

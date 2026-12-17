@@ -1,6 +1,8 @@
 name: linphone_sdk_flutter_android
 description: Android implementation of the unofficial Liblinphone SDK Flutter plugin.
 version: 0.1.0
+repository: https://github.com/md-riaz/linphone-sdk-flutter
+issue_tracker: https://github.com/md-riaz/linphone-sdk-flutter/issues
 resolution: workspace
 environment:
   sdk: '>=3.14.0 <4.0.0'

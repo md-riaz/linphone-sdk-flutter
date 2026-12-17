@@ -20,7 +20,11 @@ await sip.register(
   username: '100',
   password: passwordFromYourApp,
 );
-// Wait for the registration event with state Ok before dialing.
+```
+
+Once the registration event reports state `Ok`, enable calling in your UI:
+
+```dart
 if (await sip.requestMicrophonePermission()) {
   await sip.dial('sip:101@example.test');
 }
@@ -35,6 +39,21 @@ and mute on your own test SIP server. Do not enter production credentials.
 The wrapper is AGPL-3.0-only. The pinned upstream SDK and optional modules
 have separate terms and notices; see the repository and
 [Liblinphone SDK](https://www.linphone.org/en/liblinphone-voip-sdk/).
+
+## Installation
+
+After the coordinated release is on pub.dev, add only the app-facing package:
+
+```sh
+flutter pub add linphone_sdk_flutter
+```
+
+In an unreleased checkout, run the included Flutter example instead. Flutter
+selects the appropriate endorsed adapter. The managed client owns native
+iteration; the app does not need a timer or an `iterate()` call. To run a
+writable copy of the example taken out of the pub archive, remove
+`resolution: workspace` from that copy's `pubspec.yaml` before resolving
+dependencies. The hosted adapter versions must already be published.
 
 ## Expert SDK access
 

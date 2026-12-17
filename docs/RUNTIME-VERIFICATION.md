@@ -1,0 +1,47 @@
+# Runtime verification
+
+Use one exact candidate commit and the same managed Flutter example across
+Android, iOS, Windows x64, macOS and Linux x64. Record commit SHA, Liblinphone
+version, artifact digest, OS, architecture, toolchain and device. Use PASS,
+FAIL, BLOCKED or NOT RUN for each item. Build, launch and two-way media are
+separate results.
+
+## A. Build and launch without SIP
+
+1. Start from a clean checkout of the candidate. Follow the adapter README for
+   SDK provisioning. Build, install and launch the example. Verify native
+   loader/linker and framework resources before adding any account.
+2. On Android, from the example directory run
+   `flutter run -d <device-id> -t lib/android_sdk_smoke.dart`. This exercises
+   real SDK version, local SIP URI parsing, handle release and Core shutdown
+   without registering or calling. An APK build is not a pass for this step.
+3. On Linux, also run the adapter's
+   [raw Core smoke](../packages/linphone_sdk_flutter_linux/README.md#raw-core-smoke-test)
+   on the standalone non-JNI SDK. Record the SDK build profile.
+4. On Windows, start the bundled executable from a different working
+   directory, not just the build directory. On Apple, verify the app's
+   embedded frameworks on the intended simulator/device and record signing
+   or entitlement requirements. The Apple workflow is compile-only: dispatch
+   a fresh run on the candidate branch, check its recorded SHA, and don't
+   rerun an old branch/commit as evidence for this one.
+
+## B. Foreground SIP and media
+
+Use disposable lab accounts and an independent SIP endpoint. Never use
+production credentials or put credentials, participant identities or
+unsanitized SIP logs in this repository.
+
+| Check | Expected result |
+|---|---|
+| Register, then try a wrong password | Valid credentials reach registration success; wrong credentials do not |
+| Microphone permission | Where supported, denial is handled; grant enables outgoing audio |
+| Outgoing then incoming call | Events show ringing/connection/end; speech reaches both endpoints in both call directions |
+| Mute/unmute and local/remote hang-up | Audio changes as intended; terminal events agree on both sides |
+| Second call, unregister, shutdown and restart | No stale state; registration and call flow work again |
+| TLS certificate validation | Trusted endpoint works; invalid hostname or untrusted certificate is rejected without bypass |
+
+Exercise the app using `LinphoneSdk` only. No Dart timer, raw handle, or manual
+`iterate()` is part of this test. Extra SDK features such as push and video
+need separate test coverage before being advertised. If comparing call sound
+with another client, run a separate controlled lab comparison with matched
+device, network, codec and endpoints.

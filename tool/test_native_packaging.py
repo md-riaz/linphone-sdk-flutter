@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Test native build/packaging rules with local fixtures; no SDK code or SIP."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args, env=None, check=True):
+    return subprocess.run(args, env=env, check=check, text=True, capture_output=True)
+
+
+def write(root, path, value=""):
+    target = root / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(value)
+
+
+class NativePackagingTest(unittest.TestCase):
+    def test_windows_resources_resolve_to_runner_directory(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            plugin = ROOT / "packages/linphone_sdk_flutter_windows/windows/CMakeLists.txt"
+            write(root, "plugin/CMakeLists.txt", plugin.read_text())
+            write(root, "plugin/linphone_sdk.cmake", 'set(_linphone_windows_prefix "${CMAKE_SOURCE_DIR}/sdk")\n')
+            write(root, "plugin/linphone_sdk_flutter_windows_plugin.cpp", "int fake_plugin;\n")
+            write(root, "plugin/include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h")
+            write(root, "runner.cc", "int main() { return 0; }\n")
+            write(root, "CMakeLists.txt", """cmake_minimum_required(VERSION 3.14)
+project(install_fixture LANGUAGES CXX)
+add_executable(fixture runner.cc)
+set(BINARY_NAME fixture)
+set_target_properties(fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/runner")
+set(CMAKE_INSTALL_PREFIX "$<TARGET_FILE_DIR:fixture>")
+function(apply_standard_settings target)
+endfunction()
+# Emulate this branch of the Flutter Windows runner without a Windows build.
+set(MSVC TRUE)
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_VS_PLATFORM_NAME x64)
+add_subdirectory(plugin)
+""")
+            resources = {
+                "share/linphone/rootca.pem": "fixture certificate",
+                "share/belr/grammars/sip_grammar.belr": "fixture grammar",
+                "share/sounds/fixture": "fixture sound",
+                "lib/mediastreamer/plugins/libmswasapi.dll": "fixture plugin",
+                "lib/mediastreamer/plugins/libmswebrtc.dll": "fixture plugin",
+            }
+            for path, contents in resources.items():
+                write(root, "sdk/" + path, contents)
+            write(root, "sdk/share/doc/linphone-sdk/LICENSE.md", "fixture license")
+            build = root / "build"
+            run("cmake", "-S", str(root), "-B", str(build))
+            run("cmake", "--install", str(build), "--component", "Runtime")
+            for path, content in resources.items():
+                self.assertEqual((build / "runner" / path).read_text(), content)
+            self.assertEqual(
+                (build / "runner/share/licenses/linphone-sdk/LICENSE.md").read_text(),
+                "fixture license",
+            )
+
+    @unittest.skipUnless(shutil.which("cc"), "C compiler required")
+    def test_linux_configure_rejects_same_soname_jni(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            plugin = ROOT / "packages/linphone_sdk_flutter_linux/linux/CMakeLists.txt"
+            write(root, "plugin/CMakeLists.txt", plugin.read_text())
+            write(root, "plugin/linphone_sdk_flutter_linux_plugin.cc", "int fake_plugin;\n")
+            write(root, "CMakeLists.txt", """cmake_minimum_required(VERSION 3.14)
+project(loader_fixture LANGUAGES CXX)
+add_library(flutter INTERFACE)
+add_library(PkgConfig::GTK INTERFACE IMPORTED)
+function(apply_standard_settings target)
+endfunction()
+add_subdirectory(plugin)
+""")
+            for label, extra in (("standalone", ""), ("jni", "int JNI_OnLoad(void) { return 0; }")):
+                sdk = root / label
+                for header in ("linphone/linphonecore.h", "bctoolbox/list.h",
+                               "ortp/ortp.h", "mediastreamer2/mscommon.h"):
+                    write(sdk, "include/" + header)
+                write(sdk, "fixture.c", f'const char* linphone_core_get_version(void) {{ return "5.5.49"; }}\n{extra}\n')
+                (sdk / "lib").mkdir()
+                for lib in ("linphone", "bctoolbox"):
+                    run("cc", "-shared", "-fPIC", str(sdk / "fixture.c"),
+                        "-o", str(sdk / f"lib/lib{lib}.so"))
+                result = run(
+                    "cmake", "-S", str(root), "-B", str(root / f"build-{label}"),
+                    env={**os.environ, "LINPHONE_SDK_ROOT": str(sdk)}, check=False,
+                )
+                if label == "standalone":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("JNI is not a standalone Flutter Linux SDK", result.stderr)
+
+                # Exercise the exact managed adapter guard against both ELF
+                # fixtures, including a same-version library with JNI_OnLoad.
+                adapter = (plugin.parent / "linphone_sdk_flutter_linux_plugin.cc").read_text()
+                guard = adapter.split("bool HasStandaloneSdk() {", 1)[1].split(
+                    "// Both channel handlers", 1,
+                )[0]
+                write(root, "runtime.cc",
+                      '#include <dlfcn.h>\nextern "C" const char* linphone_core_get_version();\n'
+                      'bool HasStandaloneSdk() {' + guard +
+                      'int main() { return HasStandaloneSdk() ? 0 : 1; }\n')
+                exe = root / f"runtime-{label}"
+                run("c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    str(root / "runtime.cc"), "-L", str(sdk / "lib"), "-llinphone",
+                    f"-Wl,-rpath,{sdk / 'lib'}", "-ldl", "-o", str(exe))
+                runtime = run(str(exe), check=False)
+                self.assertEqual(runtime.returncode, 0 if label == "standalone" else 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

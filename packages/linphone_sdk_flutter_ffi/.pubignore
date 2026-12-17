@@ -1,0 +1,2 @@
+# This is a separate pinned generator project, not an FFI runtime dependency.
+/tool/ffigen/

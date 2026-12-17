@@ -35,20 +35,26 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE
 # Flutter copies this list to the directory containing the executable.
 set(${PROJECT_NAME}_bundled_libraries "${_linphone_windows_dlls}" PARENT_SCOPE)
 
-# Use relative destinations so the parent Flutter runner's final bundle prefix
-# is respected. These resources are separate from the DLL install list.
+# Flutter's default install prefix is a generator expression. Relative
+# destinations can leave that expression literal in cmake_install.cmake.
+# Match the runner template's explicit bundle destination.
+if(DEFINED BINARY_NAME AND TARGET "${BINARY_NAME}")
+  set(_linphone_windows_bundle "$<TARGET_FILE_DIR:${BINARY_NAME}>")
+else()
+  set(_linphone_windows_bundle "${CMAKE_INSTALL_PREFIX}")
+endif()
 install(DIRECTORY
   "${_linphone_windows_prefix}/share/belr"
   "${_linphone_windows_prefix}/share/linphone"
   "${_linphone_windows_prefix}/share/sounds"
-  DESTINATION share COMPONENT Runtime
+  DESTINATION "${_linphone_windows_bundle}/share" COMPONENT Runtime
 )
 install(FILES
   "${_linphone_windows_prefix}/lib/mediastreamer/plugins/libmswasapi.dll"
   "${_linphone_windows_prefix}/lib/mediastreamer/plugins/libmswebrtc.dll"
-  DESTINATION lib/mediastreamer/plugins COMPONENT Runtime
+  DESTINATION "${_linphone_windows_bundle}/lib/mediastreamer/plugins" COMPONENT Runtime
 )
 install(FILES
   "${_linphone_windows_prefix}/share/doc/linphone-sdk/LICENSE.md"
-  DESTINATION share/licenses/linphone-sdk COMPONENT Runtime
+  DESTINATION "${_linphone_windows_bundle}/share/licenses/linphone-sdk" COMPONENT Runtime
 )

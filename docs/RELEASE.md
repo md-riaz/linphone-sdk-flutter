@@ -3,7 +3,7 @@
 The first public release is one coordinated release for Android, iOS,
 Windows x64 desktop, macOS and Linux. There is no Android-only first release.
 
-## Build and test
+## Before live testing
 
 - Pin one upstream SDK release on all five platforms. Record origin,
   revision, digest or SwiftPM checksum, linked module licenses and notices.
@@ -16,30 +16,41 @@ Windows x64 desktop, macOS and Linux. There is no Android-only first release.
   against the exact release artifacts. Verify the Android Java catalog and
   typed Dart generation. Run the actual SDK Core smoke test on each host;
   cover event delivery and cleanup separately from SDK symbol availability.
-- Clean-install on each target. With two disposable test SIP users, verify
-  registration/unregistration; correct rejection for the wrong password;
-  inbound and outbound audio calls; receive and transmit audio in both
-  call directions; deny and grant microphone permission; mute/unmute;
-  remote/local hang-up; repeat a second call; and clean shutdown/restart.
-  Use TLS with a trusted certificate and verify certificate rejection
-  separately. Test permission denial on OSes that present a prompt.
 - Verify installed-package use, not only workspace resolution. Replace
   git/path overrides with hosted version constraints for publishing.
 - Verify pub.dev package names and publisher ownership; add final repo,
   documentation and issue links in each pubspec. Include LICENSE, README,
   CHANGELOG and a runnable app-facing example. Review package archive contents.
 
+Dispatch `apple-build-check.yml` on the candidate branch once GitHub runners
+are available. The existing workflow filename permits a feature-branch run
+without first merging; on the candidate it covers Apple, Android and Windows.
+Confirm the run's head SHA. GitHub reruns keep the original SHA and ref, so
+start a fresh run instead of rerunning an old main-branch attempt. A hosted
+failure before job start is not a native build result.
+
+## Device and media sign-off
+
+Complete the [runtime protocol](RUNTIME-VERIFICATION.md) on all five targets
+at the candidate SHA. Do not promote a successful compile, export audit,
+fixture test or offline Core smoke into a claim about real SIP audio.
+
 ## Publication
 
-1. Run `dart pub publish --dry-run` from each release package. Stage publishing
-   in dependency order: platform interface and standalone FFI package, then
-   five native adapters, then the app-facing package. First-time dependent-package validation may require dependencies
-   to exist on the hosted server; don't push a partial public release just
+Run `python3 tool/check_publish.py --dry-run --consumer` with the pinned
+Flutter SDK on PATH and Python 3.12+. This runs Pub validation, inspects the generated local
+archives and resolves a blank Flutter consumer using temporary local
+overrides. If the public registry is unreachable, use `--archives --consumer`
+for the offline archive and consumer checks only. Neither mode uploads a
+package or proves hosted dependency resolution.
+
+1. After the checks pass and publication is approved, publish in dependency order: platform interface and standalone FFI package, then
+   five native adapters, then the app-facing package. First-time dependent-package
+   validation can flag siblings not yet on the public registry; don't push a partial public release just
    to test it.
 2. Submit the first version of each package manually under the approved
    publisher; verify resolution from a blank Flutter app. Only release the
    app-facing package after all native packages are available.
-3. Configure subsequent publication using pub.dev trusted publishing
-   (OIDC) and protected per-package tags such as
+3. For subsequent releases, configure pub.dev trusted publishing (OIDC) and protected per-package tags such as
    `linphone_sdk_flutter_windows-v{{version}}`. Require a green matrix
    and an approval gate; keep long-lived publishing credentials out of CI.

@@ -33,3 +33,6 @@ trusted installed SDK without constructing a Core. For a feature declared in
 the headers but conditionally unavailable from a binary, guard calls with
 `linphoneHasSymbol(api, 'linphone_…')`. The binding does not substitute a
 different SDK build or silently emulate a missing symbol.
+
+Regenerating the bindings requires the separate pinned ffigen project in the
+repository checkout. That build-time project is not included in the pub archive.

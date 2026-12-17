@@ -6,6 +6,41 @@ The first release targets Android, iOS, Windows desktop, macOS and Linux
 together. Web and Windows UWP are not targeted. This checkout is for review;
 no package has been published by this project.
 
+## Quick start
+
+Apps depend on one package, `linphone_sdk_flutter`; Flutter picks its endorsed
+adapter. Until the package is published, use the example in an authorized
+checkout. To use the managed API:
+
+```dart
+import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
+
+const sip = LinphoneSdk();
+final events = sip.events.listen((event) {
+  // Drive your UI from registration and call events.
+});
+await sip.register(
+  identity: 'sip:100@example.test',
+  registrar: 'sip:example.test:5061',
+  username: '100',
+  password: testPassword,
+);
+```
+
+Once the registration event reports state `Ok`, enable calling in your UI:
+
+```dart
+if (await sip.requestMicrophonePermission()) {
+  await sip.dial('sip:101@example.test');
+}
+// At teardown: await sip.shutdown(); await events.cancel();
+```
+
+The managed facade owns startup and iteration. No Dart timer or
+`iterate()` is needed; creating another facade does not create another SDK
+engine. Commands completing means local acceptance, not remote SIP success.
+Default TLS protects signalling, not necessarily media.
+
 ## Architecture
 
 One app-facing dependency, one typed platform interface, one standalone Dart
@@ -45,7 +80,15 @@ flutter run -d <device-id>
 Supply only disposable SIP test accounts in the example. The project does not
 supply or require a particular provider. Commands returning successfully mean
 the native SDK accepted the command; observe state events for SIP outcomes.
-The Windows and Linux setup steps are described in the adapter directories.
+Setup: [Android](packages/linphone_sdk_flutter_android/README.md),
+[iOS](packages/linphone_sdk_flutter_ios/README.md),
+[Windows](packages/linphone_sdk_flutter_windows/README.md),
+[macOS](packages/linphone_sdk_flutter_macos/README.md) and
+[Linux](packages/linphone_sdk_flutter_linux/README.md).
+
+See the [validation status](docs/VALIDATION.md), the
+[runtime test protocol](docs/RUNTIME-VERIFICATION.md), and the
+[SDK upgrade guide](docs/UPGRADING-SDK.md).
 
 The [release checklist](docs/RELEASE.md) differentiates code, build and live
 audio validation. No package should be released until **all five platforms**
