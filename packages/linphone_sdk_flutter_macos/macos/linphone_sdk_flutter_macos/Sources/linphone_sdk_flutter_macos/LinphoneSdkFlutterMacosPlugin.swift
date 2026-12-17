@@ -33,7 +33,10 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
         do {
             let arguments = call.arguments as? [String: Any] ?? [:]
             switch call.method {
+            case "prepareNativeSdk":
+                try AppleNativeSdk.prepare(for: self)
             case "register":
+                try AppleNativeSdk.claimLegacy(for: self)
                 try engine.register(
                     identity: try requiredString("identity", in: arguments),
                     registrar: try requiredString("registrar", in: arguments),
@@ -42,22 +45,31 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
                     transport: try requiredString("transport", in: arguments)
                 )
             case "unregister":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try engine.unregister()
             case "dial":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try requireMicrophone()
                 try engine.dial(try requiredString("uri", in: arguments))
             case "answer":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try requireMicrophone()
                 try engine.answer()
             case "hangUp":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try engine.hangUp()
             case "mute":
+                try AppleNativeSdk.requireLegacy(for: self)
                 guard let muted = arguments["muted"] as? Bool else {
                     throw SipFailure("INVALID_ARGUMENT", "Missing muted flag.")
                 }
                 try engine.mute(muted)
             case "shutdown":
-                engine.shutdown(completion: result)
+                try AppleNativeSdk.requireLegacy(for: self)
+                engine.shutdown { value in
+                    AppleNativeSdk.finishLegacyShutdown(for: self)
+                    result(value)
+                }
                 return
             case "requestMicrophonePermission":
                 requestMicrophone(result)
@@ -67,6 +79,8 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
                 return
             }
             result(nil)
+        } catch let error as AppleNativeSdk.Failure {
+            result(FlutterError(code: error.code, message: error.message, details: nil))
         } catch let error as SipFailure {
             result(error.flutterError)
         } catch {
@@ -98,6 +112,7 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
     public func handleWillTerminate(_ notification: Notification) {
         events = nil
         engine.dispose()
+        AppleNativeSdk.finishLegacyShutdown(for: self)
     }
 
     private func requiredString(_ key: String, in arguments: [String: Any], trim: Bool = true)

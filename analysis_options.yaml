@@ -1,0 +1,5 @@
+analyzer:
+  exclude:
+    # This is an isolated generator tool with its own pinned dependency graph.
+    # Analyze it from its directory after resolving its tool dependencies.
+    - packages/linphone_sdk_flutter_ffi/tool/ffigen/**

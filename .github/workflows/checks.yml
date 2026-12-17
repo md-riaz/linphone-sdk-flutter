@@ -25,3 +25,5 @@ jobs:
         working-directory: packages/linphone_sdk_flutter_platform_interface
       - run: flutter test
         working-directory: packages/linphone_sdk_flutter
+      - run: dart test
+        working-directory: packages/linphone_sdk_flutter_ffi

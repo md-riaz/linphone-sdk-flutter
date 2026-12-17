@@ -38,6 +38,7 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
         methodChannel.setMethodCallHandler(nil)
         sink = nil
         engine.shutdown()
+        AppleNativeSdk.finishLegacyShutdown(for: self)
     }
 
     public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -54,7 +55,10 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
             case "requestMicrophonePermission":
                 requestMicrophonePermission(result)
                 return
+            case "prepareNativeSdk":
+                try AppleNativeSdk.prepare(for: self)
             case "register":
+                try AppleNativeSdk.claimLegacy(for: self)
                 let args = try arguments(call)
                 try engine.register(
                     identity: string(args, "identity"),
@@ -64,28 +68,37 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
                     transport: string(args, "transport")
                 )
             case "unregister":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try engine.unregister()
             case "dial":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try requireMicrophone()
                 try engine.dial(uri: string(arguments(call), "uri"))
             case "answer":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try requireMicrophone()
                 try engine.answer()
             case "hangUp":
+                try AppleNativeSdk.requireLegacy(for: self)
                 try engine.hangUp()
             case "mute":
+                try AppleNativeSdk.requireLegacy(for: self)
                 let args = try arguments(call)
                 guard let muted = args["muted"] as? Bool else {
                     throw BridgeFailure("INVALID_ARGUMENT", "muted must be a boolean.")
                 }
                 try engine.mute(muted)
             case "shutdown":
+                try AppleNativeSdk.requireLegacy(for: self)
                 engine.shutdown()
+                AppleNativeSdk.finishLegacyShutdown(for: self)
             default:
                 result(FlutterMethodNotImplemented)
                 return
             }
             result(nil)
+        } catch let error as AppleNativeSdk.Failure {
+            result(FlutterError(code: error.code, message: error.message, details: nil))
         } catch let error as BridgeFailure {
             result(FlutterError(code: error.code, message: error.message, details: nil))
         } catch {

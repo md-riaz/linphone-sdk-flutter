@@ -8,14 +8,15 @@ no package has been published by this project.
 
 ## Architecture
 
-One app-facing dependency, one typed platform interface and five endorsed
-native adapters. Flutter registers the adapter for the current platform.
+One app-facing dependency, one typed platform interface, one standalone Dart
+FFI package, and five endorsed native adapters. Flutter registers the adapter for the current platform.
 The example does not require a state-management package.
 
 | Package | Job |
 |---|---|
 | `linphone_sdk_flutter` | App-facing Dart API and example |
 | `linphone_sdk_flutter_platform_interface` | Shared channels and event contract |
+| `linphone_sdk_flutter_ffi` | Generated public Liblinphone C ABI and exact-version loader |
 | `linphone_sdk_flutter_android` | Android Maven-backed adapter |
 | `linphone_sdk_flutter_ios` | iOS SwiftPM-backed adapter |
 | `linphone_sdk_flutter_macos` | macOS SwiftPM-backed adapter |
@@ -59,3 +60,10 @@ binary and its third-party notices before redistribution, including with a
 host app; the [SDK source license](https://github.com/BelledonneCommunications/linphone-sdk/blob/5.5.49/LICENSE.txt)
 and any separate vendor terms still apply. A separately licensed host app
 does not get proprietary distribution rights from this wrapper.
+
+## Advanced SDK access
+
+The generated Dart C ABI and typed session are described in
+[Direct Dart SDK access](docs/NATIVE-API.md). They are separate from the
+managed calling interface. Android still uses the managed Java adapter;
+advanced core ownership for Android is not enabled.

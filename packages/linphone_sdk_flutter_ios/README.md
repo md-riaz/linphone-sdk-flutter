@@ -55,6 +55,31 @@ adapter briefly holds the auth record to permit the SDK to complete the
 unregister transaction. It never invents a `Cleared` event when the SDK did
 not report one.
 
+## Direct FFI from a Flutter app
+
+Build with SwiftPM and let Xcode embed the upstream dynamic frameworks, not
+just their executables. The iOS app-relative SDK image is
+`Frameworks/linphone.framework/linphone`. The pinned upstream XCFrameworks include CA
+and grammar resources in `linphone.framework` and `belle-sip.framework`.
+Do not rename, duplicate, or separately copy these frameworks.
+
+The app-facing package's `openNativeLinphone()` verifies the linked 5.5.49
+framework, required resources, and core loader exports before exposing
+direct C calls. It does not start another Core. Await a completed managed
+`shutdown()` before opting in. After opening direct mode, keep it for the
+life of the app process. Run the direct API on its owning isolate and do not
+use it together with the managed Flutter client. If your code calls
+`linphone_core_iterate` itself, disable SDK auto-iteration before starting
+that Core so that only one loop drives it.
+
+On the Apple build host, confirm the app contains the image above and verify
+the export with `xcrun nm -gU <sdk-image> | grep _linphone_factory_create_core_3`.
+Then cold-start the built app in direct mode and check that
+`linphone_core_get_version` reports 5.5.49, a Core can start/iterate/stop, and
+a subsequent managed registration is rejected. Inspecting official artifacts
+on Linux does not verify Xcode integration, iOS simulator or device behavior,
+or audio. Keep device-side SIP and two-way audio checks as release gates.
+
 ## Licensing
 
 This adapter is provided under AGPL-3.0-only; see [LICENSE](LICENSE). The

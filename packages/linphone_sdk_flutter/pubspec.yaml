@@ -9,6 +9,8 @@ dependencies:
   flutter:
     sdk: flutter
   linphone_sdk_flutter_platform_interface: ^0.1.0
+  linphone_sdk_flutter_ffi: ^0.1.0
+  ffi: ^2.2.0
   linphone_sdk_flutter_android: ^0.1.0
   linphone_sdk_flutter_ios: ^0.1.0
   linphone_sdk_flutter_windows: ^0.1.0

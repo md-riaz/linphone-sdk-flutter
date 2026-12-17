@@ -41,6 +41,36 @@ maven {
 }
 ```
 
+## Direct native bindings on Android
+
+Use the managed Dart SIP API on Android. The advanced native SDK preparation
+call `prepareNativeSdk` returns `ANDROID_FFI_CORE_UNSUPPORTED` without opening,
+creating, or interrupting a Core. Discoverable C symbols in `liblinphone.so`
+are **not** evidence that a Core can safely be created from Dart FFI.
+
+[Liblinphone 5.5 initialization](https://download.linphone.org/releases/docs/liblinphone/5.5/c/group__group__initializing.html)
+requires an Android Java `Context` for native Core construction and describes
+its API as not thread-safe. In the official 5.5.49 Android source archive,
+`Factory` loads the libraries through Java, and `AndroidPlatformHelper` binds
+SDK work and iteration to the Core's owner Looper. Dart's FFI call thread
+does not provide this Android Looper contract. Integer addresses or Dart
+objects cannot substitute for a valid Android JNI Context.
+
+A future advanced Android bridge would have to construct and own the Core
+using the app's Java context, serialize all SDK operations and iteration on
+the same Looper, and manage callbacks and native references there. It must
+also arbitrate process-wide ownership against the managed adapter. Turning
+off auto-iteration alone does not remove the Android helper's Looper callbacks.
+
+## Camera permission
+
+The upstream AAR supports video and declares `CAMERA` and
+`FOREGROUND_SERVICE_CAMERA`. The managed audio adapter does not request or use
+either. The audio-only example removes both declarations in its **app**
+manifest. An audio-only host can do the same with `tools:node="remove"` on each
+`uses-permission`. Keep the declarations in hosts that need them for
+independent camera features.
+
 ## Validate on a device
 
 Run the federated package example on an Android device against two disposable

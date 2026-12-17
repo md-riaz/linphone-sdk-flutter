@@ -28,8 +28,8 @@ Windows x64 desktop, macOS and Linux. There is no Android-only first release.
 ## Publication
 
 1. Run `dart pub publish --dry-run` from each release package. Stage publishing
-   in dependency order: platform interface, five native adapters, app-facing
-   package. First-time dependent-package validation may require dependencies
+   in dependency order: platform interface and standalone FFI package, then
+   five native adapters, then the app-facing package. First-time dependent-package validation may require dependencies
    to exist on the hosted server; don't push a partial public release just
    to test it.
 2. Submit the first version of each package manually under the approved

@@ -1,0 +1,58 @@
+{
+  "sdk": "5.5.49",
+  "commit": "2e0df66a7805a1ccb7f4e27dcc6c36de215069b1",
+  "bound_symbol_count": 3858,
+  "artifacts": {
+    "android-aar": {
+      "url": "https://download.linphone.org/releases/android/maven_repository/org/linphone/linphone-sdk-android/5.5.49/linphone-sdk-android-5.5.49.aar",
+      "sha256": "8e4af381eabe8e330f52dbad795aa0190b328878ecf4861088bd66ff6ecd8ff1",
+      "targets": {
+        "android-arm64-v8a": 3841,
+        "android-armeabi-v7a": 3841,
+        "android-x86": 3841,
+        "android-x86_64": 3841
+      },
+      "method": "ELF dynamic exports from liblinphone.so and libbctoolbox.so"
+    },
+    "windows": {
+      "url": "https://download.linphone.org/releases/windows/sdk/linphone-sdk-win64-5.5.49.zip",
+      "sha256": "344739b49a92f1c4be63a20b3eb6b6f65ca37e9dfec804b6730b0b1c688325e8",
+      "targets": {
+        "windows-x64": 3841
+      },
+      "method": "actual PE export tables of the SDK and BCToolbox DLLs"
+    },
+    "linux-upstream-ubuntu-java": {
+      "url": "https://download.linphone.org/maven_repository/org/linphone/linphone-sdk/5.5.49/linphone-sdk-5.5.49-ubuntu.24.04.jar",
+      "sha256": "40c06fe7ba9eba182282429f8c09adbf896a0283d002443043bd303d89310ced",
+      "targets": {
+        "linux-ubuntu24.04-java-jni-x64": 3841
+      },
+      "method": "ELF dynamic exports from embedded liblinphone.so and libbctoolbox.so",
+      "notes": "Java/JNI artifact, not the Linux Flutter plugin's standalone runtime"
+    }
+  },
+  "common_missing_symbols_in_audited_native_binaries": [
+    "linphone_account_creator_service_get_confirmation_key_cb",
+    "linphone_account_manager_services_set_current_callbacks",
+    "linphone_chat_message_resend_2",
+    "linphone_chat_params_new",
+    "linphone_config_load_dict_to_section",
+    "linphone_config_section_to_dict",
+    "linphone_core_cbs_get_log_collection_upload_progress_indication",
+    "linphone_core_cbs_get_log_collection_upload_state_changed",
+    "linphone_core_cbs_get_publish_state_changed",
+    "linphone_core_get_call_history_for_address",
+    "linphone_core_get_sip_setups",
+    "linphone_core_start_echo_calibration",
+    "linphone_dial_plan_get_all",
+    "linphone_proxy_config_get_file_transfer_server",
+    "linphone_proxy_config_set_file_transfer_server",
+    "linphone_proxy_config_set_sip_setup",
+    "linphone_push_notification_message_new"
+  ],
+  "notes": [
+    "Missing from these binaries does not imply absent in every upstream build.",
+    "Device, Apple package and standalone Linux media runtime validation are separate from this comparison."
+  ]
+}

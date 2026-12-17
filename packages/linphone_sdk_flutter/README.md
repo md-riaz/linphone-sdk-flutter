@@ -35,3 +35,8 @@ and mute on your own test SIP server. Do not enter production credentials.
 The wrapper is AGPL-3.0-only. The pinned upstream SDK and optional modules
 have separate terms and notices; see the repository and
 [Liblinphone SDK](https://www.linphone.org/en/liblinphone-voip-sdk/).
+
+For opt-in C ABI access in Flutter, use
+`package:linphone_sdk_flutter/native.dart`. It calls the same upstream native
+SDK and requires explicit ownership and platform setup. Don't run it alongside
+the managed core. Android remains on the managed API.

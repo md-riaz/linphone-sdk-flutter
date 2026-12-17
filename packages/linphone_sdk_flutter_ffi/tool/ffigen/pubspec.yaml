@@ -1,0 +1,7 @@
+name: linphone_ffi_generator
+description: Reproducible bindings generator for the Liblinphone C ABI.
+publish_to: none
+environment:
+  sdk: '>=3.14.0 <4.0.0'
+dependencies:
+  ffigen: 23.0.0

@@ -6,6 +6,7 @@ workspace:
   - packages/linphone_sdk_flutter
   - packages/linphone_sdk_flutter/example
   - packages/linphone_sdk_flutter_platform_interface
+  - packages/linphone_sdk_flutter_ffi
   - packages/linphone_sdk_flutter_android
   - packages/linphone_sdk_flutter_ios
   - packages/linphone_sdk_flutter_windows

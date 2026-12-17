@@ -28,3 +28,26 @@ The manually triggered `Apple native build check` GitHub Actions workflow is
 prepared but unrun. It builds the macOS example on Apple Silicon and Intel,
 plus an unsigned iOS example. It cannot sign a distribution or certify
 physical microphone and two-way audio behavior.
+
+## Advanced Dart SDK review
+
+- Reproduced generated declarations using the pinned 5.5.49 SDK source,
+  Clang 19.1.7 and locked ffigen 23.0.0. The independent catalog audit passed:
+  3,857 upstream declarations, two explained nonportable exclusions, three
+  companion helpers, 3,858 actual unique lazy symbol mappings.
+- FFI loader suite and direct version/symbol smoke passed with the official
+  Ubuntu 5.5.49 JNI ELF (no Core started). This verified the C ABI entry points,
+  not a standalone Linux SIP runtime.
+- Four Flutter-to-C fixture tests passed for typed desktop ownership, auth
+  login handling, call state/controls, JNI library rejection and shutdown.
+  Those use a local fixture, not test or production SIP credentials.
+- Updated managed Android arm64 debug APK compiled and packaged successfully
+  from the Android example. Verified arm64 Flutter and Linphone libraries,
+  16 KiB ZIP alignment, microphone permission retained, and no CAMERA or
+  FOREGROUND_SERVICE_CAMERA permission. Android advanced FFI Core setup remains
+  unavailable; the APK build does not verify real calls, audio, or Java Core
+  access through Dart FFI.
+- iOS and macOS pinned framework exports and paths were checked offline, along
+  with Swift syntax. Native Xcode compile, SwiftPM embedding at runtime and
+  calls are unverified. Windows runtime and desktop two-way audio are likewise
+  unverified.

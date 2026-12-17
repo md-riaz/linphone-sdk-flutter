@@ -160,6 +160,15 @@ public final class LinphoneSdkFlutterAndroidPlugin
         try {
             LinphoneSipEngine attachedEngine = engine;
             switch (method.method) {
+                case "prepareNativeSdk":
+                    // Opening the ELF does not give Dart a JNI Context or access
+                    // to the Android Looper which must own SDK calls and iterate.
+                    // Fail before loading/creating another core or changing the
+                    // lifecycle of the existing Android SIP adapter.
+                    result.error("ANDROID_FFI_CORE_UNSUPPORTED",
+                            "Direct Liblinphone core access is not supported on Android. "
+                            + "Use the managed Android SIP adapter.", null);
+                    break;
                 case "requestMicrophonePermission":
                     requestMicrophonePermission(result);
                     break;
