@@ -6,11 +6,11 @@ checks used production SIP services or credentials.
 
 | Target | Build or dependency check | SDK runtime / device check |
 |---|---|---|
-| Android | Pinned Maven AAR and Java/Dart bridge contracts checked; arm64 managed example APK built | Advanced APK/device Core, permissions, callbacks and two-way audio are separate checks |
+| Android | Pinned Maven AAR and Java/Dart bridge contracts checked; advanced arm64 smoke APK built and passed 16 KiB ZIP alignment | APK not installed; device Core, permissions, callbacks and two-way audio unverified |
 | iOS | 5.5.49 SwiftPM, device/simulator Mach-O exports and Swift syntax checked | Native Apple CI did not start because of GitHub billing; Xcode/device runtime unverified |
 | Windows x64 | Official ZIP, provisioning, adapter cross-compile and PE exports checked | Real MSVC Flutter build, Windows load and two-way audio unverified |
 | macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
-| Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile | Real Dart FFI load, version, Core start/iterate and clean stop passed with network disabled; no call or audio |
+| Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter native plugin compiled and linked | Real Dart FFI load, version, Core start/iterate and clean stop passed with network disabled; no call or audio |
 
 ## Expert SDK verification
 
@@ -18,7 +18,8 @@ checks used production SIP services or credentials.
   operations, **217** callback signatures across **18** listener pairs, and
   an exclusive owner check. The Dart wrappers cover **82** object types and
   **103** enums. The catalog lists the exclusions and their reasons. These
-  counts do not prove each operation or listener on a device.
+  counts do not prove each operation or listener on a device. The Android
+  arm64 APK build included the exact SDK catalog and generated typed API.
 - Generated C bindings contain **3,858** lookups, including three BCToolbox
   helpers. Inspected official binaries for the Android C runtime, Windows,
   Apple and the Ubuntu JNI fixture each expose **3,841**. The same 17
@@ -28,7 +29,8 @@ checks used production SIP services or credentials.
 - The native C loader passed version and symbol checks against the official
   Ubuntu JNI ELF without starting a Core. The separate non-JNI Linux build
   passed the real Core smoke test with OpenSSL, SRTP, ALSA/Pulse and vCard
-  enabled. Video, AV1, advanced IM, database persistence, LIME, ZRTP and
+  enabled. The standalone binary exposed the same 3,841 audited symbols.
+  Video, AV1, advanced IM, database persistence, LIME, ZRTP and
   optional media components were outside that local profile.
 - Flutter tests exercise Java channel encoding, typed handle lifetimes,
   callbacks, catalog/permissions routing and the managed Dart client using
