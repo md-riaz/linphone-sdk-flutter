@@ -10,7 +10,7 @@ checks used production SIP services or credentials.
 | iOS | 5.5.49 SwiftPM, device/simulator Mach-O exports and Swift syntax checked | Native Apple CI did not start because of GitHub billing; Xcode/device runtime unverified |
 | Windows x64 | Official ZIP, provisioning, adapter cross-compile and PE exports checked | Real MSVC Flutter build, Windows load and two-way audio unverified |
 | macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
-| Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter native plugin compiled and linked | Real Dart FFI load, version, Core start/iterate and clean stop passed with network disabled; no call or audio |
+| Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Real Dart FFI load, version, Core start/iterate and clean stop passed with network disabled; no call or audio |
 
 ## Expert SDK verification
 
