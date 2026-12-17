@@ -9,6 +9,7 @@ namespace {
 
 constexpr char kMethods[] = "linphone_sdk_flutter/methods";
 constexpr char kEvents[] = "linphone_sdk_flutter/events";
+constexpr char kSdkVersion[] = "5.5.49";
 constexpr guint kIterateIntervalMs = 20;
 constexpr gint64 kUnregisterTimeoutUs = 8 * G_USEC_PER_SEC;
 
@@ -257,6 +258,12 @@ struct Session {
     else if (transport_name == "tls") transport = LinphoneTransportTls;
     else {
       Fail(call, "INVALID_ARGUMENT", "Transport must be udp, tcp or tls.");
+      return;
+    }
+
+    const char* runtime_version = linphone_core_get_version();
+    if (runtime_version == nullptr || std::string_view(runtime_version) != kSdkVersion) {
+      Fail(call, "SDK_VERSION_MISMATCH", "The Linux plugin requires Liblinphone 5.5.49.");
       return;
     }
 

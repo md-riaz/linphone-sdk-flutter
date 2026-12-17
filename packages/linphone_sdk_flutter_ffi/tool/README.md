@@ -55,8 +55,11 @@ committed as text; SDK binaries and headers are not included in the package.
 - Native binaries can omit SDK-declared symbols. Each binding resolves lazily
   so one absent symbol never makes the whole library unloadable. Consult
   `export_audit_5_5_49.json` for the artifacts checked, and test the build you
-  distribute. The Ubuntu JNI artifact is useful for symbol comparison, **not**
-  as a standalone Linux runtime.
+  distribute. Each audited Android ABI, Windows x64 binary, five Apple
+  device/simulator/desktop slices and Ubuntu JNI binary exposes 3,841 of the
+  3,858 generated symbols; the same 17 declarations are absent from each.
+  The Ubuntu JNI artifact is useful for symbol comparison, **not** as a
+  standalone Linux runtime.
 
 To compare real platform exports, put one exact name per line in a text file
 (e.g. `nm -D --defined-only` for ELF, Mach-O exports or the PE export table)

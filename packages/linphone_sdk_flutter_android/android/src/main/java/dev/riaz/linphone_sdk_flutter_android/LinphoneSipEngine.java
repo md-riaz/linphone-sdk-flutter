@@ -33,16 +33,13 @@ final class LinphoneSipEngine {
         }
     }
 
-    // AndroidPlatformHelper is process-global, so a second Flutter engine must
-    // not construct a second Liblinphone Core while this one is still active.
-    private static final Object CORE_LOCK = new Object();
-    private static LinphoneSipEngine owner;
     private static final long UNREGISTER_TIMEOUT_MS = 8000L;
 
     private final Context context;
     private final Handler worker;
     private final Listener listener;
     private Core core;
+    private boolean ownershipFenced;
     private Account account;
     private Account retiring;
     private final Runnable expireRetiring = this::clearRetiring;
@@ -227,31 +224,43 @@ final class LinphoneSipEngine {
         core = null;
         account = null;
         retiring = null;
-        if (closing != null) {
+        if (closing == null) {
+            AndroidCoreOwnership.release(this);
+            return;
+        }
+        boolean stopped = false;
+        try {
             try {
                 closing.removeListener(nativeListener);
             } finally {
-                try {
-                    if (closing.getGlobalState() == GlobalState.On) closing.stop();
-                } finally {
-                    releaseOwnership();
-                }
+                if (closing.getGlobalState() == GlobalState.On) closing.stop();
+                GlobalState state = closing.getGlobalState();
+                stopped = state == GlobalState.Off || state == GlobalState.Ready;
+                if (!stopped) throw new Failure("SDK_STOP_FAILED", "The SIP Core did not finish stopping.");
+            }
+        } finally {
+            ownershipFenced = !stopped;
+            if (stopped) {
+                AndroidCoreOwnership.release(this);
+            } else {
+                // Never hand the process-global Android SDK to the public adapter
+                // while this Core might still be active.
+                core = closing;
             }
         }
     }
 
     private Core startCore() {
+        if (ownershipFenced) throw new Failure("SDK_STOP_FAILED", "Shut down the previous SIP Core first.");
         if (core != null) return core;
-        synchronized (CORE_LOCK) {
-            if (owner != null) {
-                throw new Failure("SDK_IN_USE", "Another Flutter engine is using the SIP SDK.");
-            }
-            owner = this;
+        if (!AndroidCoreOwnership.claim(this)) {
+            throw new Failure("SDK_IN_USE", "Another session is using the Android SIP SDK.");
         }
         Core starting = null;
         try {
             Factory factory = Factory.instance();
             starting = factory.createCoreWithConfig(factory.createConfig(null), context);
+            core = starting;
             starting.setAutoIterateEnabled(true);
             starting.setPushNotificationEnabled(false);
             starting.verifyServerCertificates(true);
@@ -264,28 +273,15 @@ final class LinphoneSipEngine {
             video.setAutomaticallyInitiate(false);
             starting.setVideoActivationPolicy(video);
             starting.addListener(nativeListener);
-            core = starting;
             check(starting.start(), "Liblinphone could not start.");
             return starting;
         } catch (RuntimeException | LinkageError failure) {
             try {
-                if (core != null) {
-                    close();
-                } else if (starting != null && starting.getGlobalState() == GlobalState.On) {
-                    starting.stop();
-                }
+                close();
             } catch (RuntimeException | LinkageError suppressed) {
-                // Report the original startup failure without passing SDK text to Dart.
-            } finally {
-                releaseOwnership();
+                // If stop failed, retain the owner fence rather than running two Cores.
             }
             throw failure;
-        }
-    }
-
-    private void releaseOwnership() {
-        synchronized (CORE_LOCK) {
-            if (owner == this) owner = null;
         }
     }
 
@@ -298,7 +294,7 @@ final class LinphoneSipEngine {
     }
 
     private Call activeCall() {
-        if (core == null) return null;
+        if (core == null || ownershipFenced) return null;
         for (Call call : core.getCalls()) {
             Call.State state = call.getState();
             if (state != Call.State.End && state != Call.State.Error && state != Call.State.Released) {

@@ -60,17 +60,23 @@ not report one.
 Build with SwiftPM and let Xcode embed the upstream dynamic frameworks, not
 just their executables. The iOS app-relative SDK image is
 `Frameworks/linphone.framework/linphone`. The pinned upstream XCFrameworks include CA
-and grammar resources in `linphone.framework` and `belle-sip.framework`.
-Do not rename, duplicate, or separately copy these frameworks.
+and grammar resources in `linphone.framework`, `belle-sip.framework`, and
+`belcard.framework`. `bctoolbox.framework` supplies the matching allocator and
+list helpers. Do not rename, duplicate, or separately copy these frameworks.
 
 The app-facing package's `openNativeLinphone()` verifies the linked 5.5.49
-framework, required resources, and core loader exports before exposing
-direct C calls. It does not start another Core. Await a completed managed
+framework, required resources, and loader exports, then opens that exact
+image. It does not search for an alternate SDK in the app process or start
+another Core. Await a completed managed
 `shutdown()` before opting in. After opening direct mode, keep it for the
-life of the app process. Run the direct API on its owning isolate and do not
-use it together with the managed Flutter client. If your code calls
+life of the app process. Call direct APIs from the Flutter root isolate on
+the merged Apple platform/UI thread; do not use them from a background
+isolate or mix them with the managed Flutter client. If your code calls
 `linphone_core_iterate` itself, disable SDK auto-iteration before starting
-that Core so that only one loop drives it.
+that Core so that only one loop drives it. Ask for microphone permission
+with `LinphoneSdk().requestMicrophonePermission()` (this does not create
+a managed Core). Raw API access does not configure the host's audio session,
+background calling, push handling, or signing entitlements.
 
 On the Apple build host, confirm the app contains the image above and verify
 the export with `xcrun nm -gU <sdk-image> | grep _linphone_factory_create_core_3`.

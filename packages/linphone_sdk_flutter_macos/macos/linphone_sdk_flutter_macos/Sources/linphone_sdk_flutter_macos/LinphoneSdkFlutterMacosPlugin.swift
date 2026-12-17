@@ -34,7 +34,8 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
             let arguments = call.arguments as? [String: Any] ?? [:]
             switch call.method {
             case "prepareNativeSdk":
-                try AppleNativeSdk.prepare(for: self)
+                result(try AppleNativeSdk.prepare(for: self))
+                return
             case "register":
                 try AppleNativeSdk.claimLegacy(for: self)
                 try engine.register(

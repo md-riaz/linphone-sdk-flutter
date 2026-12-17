@@ -56,7 +56,8 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
                 requestMicrophonePermission(result)
                 return
             case "prepareNativeSdk":
-                try AppleNativeSdk.prepare(for: self)
+                result(try AppleNativeSdk.prepare(for: self))
+                return
             case "register":
                 try AppleNativeSdk.claimLegacy(for: self)
                 let args = try arguments(call)

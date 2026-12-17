@@ -19,8 +19,21 @@ if [[ $(uname -s) != Linux ]]; then
   printf 'This helper is only for Linux.\n' >&2
   exit 2
 fi
+profile=${LINPHONE_SDK_PROFILE:-full}
+case $profile in
+  full) media_flags=(-DENABLE_VIDEO=ON -DENABLE_AV1=ON) ;;
+  audio) media_flags=(-DENABLE_VIDEO=OFF -DENABLE_AV1=OFF) ;;
+  *) printf 'LINPHONE_SDK_PROFILE must be full or audio.\n' >&2; exit 2 ;;
+esac
+for command in git cmake ninja; do
+  if ! command -v "$command" >/dev/null; then
+    printf 'Required build tool not found: %s\n' "$command" >&2
+    exit 2
+  fi
+done
 mkdir -p -- "$work"
 source_dir="$work/source"
+build_dir="$work/build-$profile"
 if [[ ! -e $source_dir ]]; then
   git clone --branch "$VERSION" --depth 1 "$UPSTREAM" "$source_dir"
 fi
@@ -36,13 +49,12 @@ if [[ -n $(git -C "$source_dir" status --porcelain --untracked-files=all) ]]; th
   exit 1
 fi
 git -C "$source_dir" submodule update --init --recursive --jobs 4
-cmake --preset=default -S "$source_dir" -B "$work/build" \
+cmake --preset=default -S "$source_dir" -B "$build_dir" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$prefix" \
   -DBUILD_SHARED_LIBS=ON -DENABLE_UNIT_TESTS=OFF -DENABLE_TESTS_COMPONENT=OFF \
-  -DENABLE_DOC=OFF -DENABLE_VIDEO=OFF -DENABLE_AV1=OFF \
-  -DENABLE_JAVA_WRAPPER=OFF \
+  -DENABLE_DOC=OFF -DENABLE_JAVA_WRAPPER=OFF "${media_flags[@]}" \
   -DENABLE_GPL_THIRD_PARTIES=OFF -DENABLE_NON_FREE_FEATURES=OFF
-cmake --build "$work/build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
-cmake --install "$work/build"
-printf 'Installed Liblinphone %s. To build the Flutter app, export LINPHONE_SDK_ROOT=%q\n' \
-  "$VERSION" "$prefix"
+cmake --build "$build_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+cmake --install "$build_dir"
+printf 'Installed Liblinphone %s (%s). Export LINPHONE_SDK_ROOT=%q\n' \
+  "$VERSION" "$profile" "$prefix"

@@ -23,10 +23,11 @@ The example does not require a state-management package.
 | `linphone_sdk_flutter_windows` | Windows desktop x64 adapter |
 | `linphone_sdk_flutter_linux` | Linux desktop adapter |
 
-Version 0.1 scope is one foreground SIP account and audio call at a time:
+The managed API covers one foreground SIP account and audio call at a time:
 register/unregister, dial/answer/hang up, mute and registration/call events.
 Video, push/CallKit, background ringing, call recording and transfers are not
-part of this scope. See individual adapter READMEs for prerequisites.
+part of the managed API. Expert SDK access is separate. See individual adapter
+READMEs for prerequisites.
 
 ## Development and verification
 
@@ -63,7 +64,12 @@ does not get proprietary distribution rights from this wrapper.
 
 ## Advanced SDK access
 
-The generated Dart C ABI and typed session are described in
-[Direct Dart SDK access](docs/NATIVE-API.md). They are separate from the
-managed calling interface. Android still uses the managed Java adapter;
-advanced core ownership for Android is not enabled.
+[Expert SDK access](docs/NATIVE-API.md) documents three opt-in imports:
+
+- `android_typed.dart`: generated Dart objects and enums for the pinned Android
+  Java SDK, with an Android-owned Core and listener bridge.
+- `native.dart`: raw C SDK bindings for supported Apple and desktop builds.
+- `typed.dart`: a smaller typed desktop session for common SIP workflows.
+
+The SDK catalogs record explicit exclusions. A compiled binding or exported
+symbol does not certify device behavior, media, or every SDK feature.

@@ -4,7 +4,7 @@ import PackageDescription
 
 let package = Package(
     name: "linphone_sdk_flutter_macos",
-    platforms: [.macOS(.v12)],
+    platforms: [.macOS(.v13)],
     products: [
         .library(
             name: "linphone-sdk-flutter-macos",

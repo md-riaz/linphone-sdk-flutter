@@ -1,53 +1,40 @@
 # Validation status
 
-These are development checks, not a release certification. Compile or AST
-checks do not establish that the app starts, registers, or carries audio.
+These are development checks, not a release certification. Build, runtime,
+SIP registration, audio and feature coverage are separate gates. None of the
+checks used production SIP services or credentials.
 
-- Flutter 3.50.3 / Dart 3.14.3: workspace resolved, all five default adapters
-  discovered, static analysis clean, four Dart tests passed.
-- Platform-interface pub.dev dry-run created a package archive and reported
-  pending publication metadata (repository URL) and a dirty working tree at
-  the time of the check. Nothing was uploaded.
-- The controlled SIP test calls below were not run. No production SIP service
-  or credentials were used.
+| Target | Build or dependency check | SDK runtime / device check |
+|---|---|---|
+| Android | Pinned Maven AAR and Java/Dart bridge contracts checked; arm64 managed example APK built | Advanced APK/device Core, permissions, callbacks and two-way audio are separate checks |
+| iOS | 5.5.49 SwiftPM, device/simulator Mach-O exports and Swift syntax checked | Native Apple CI did not start because of GitHub billing; Xcode/device runtime unverified |
+| Windows x64 | Official ZIP, provisioning, adapter cross-compile and PE exports checked | Real MSVC Flutter build, Windows load and two-way audio unverified |
+| macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
+| Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile | Real Dart FFI load, version, Core start/iterate and clean stop passed with network disabled; no call or audio |
 
-| Target | Verified at source/native dependency level | Native example build | Two-way SIP audio |
-|---|---|---|---|
-| Android | Exact Maven AAR hash; adapter compiled with Java 17 target against Android API 36 and Flutter; D8 dex passed | Pending | Not run |
-| iOS | Exact 5.5.49 SwiftPM tag and manifest, actual SDK API signatures and Swift syntax checked | Needs macOS/Xcode | Not run |
-| Windows x64 | Official ZIP verified and CMake provisioning exercised; adapter cross-compiled and 59 SDK symbols verified | Needs Flutter/MSVC on Windows | Not run |
-| macOS | Exact 5.5.49 SwiftPM tag and manifest; universal XCFramework slice, SDK API signatures and Swift syntax checked | Needs macOS/Xcode | Not run |
-| Linux | Exact headers, GTK and Flutter embedder; C++ compile and shared-plugin link passed with an official JNI test build; 14 native contract assertions passed | Pending | Not run |
+## Expert SDK verification
 
-The Linux link fixture was a vendor JNI build, not a valid standalone desktop test runtime. The packaged setup uses a separate non-JNI upstream source build.
+- The exact 5.5.49 Android Java catalog and JVM checks cover **2,639**
+  operations, **217** callback signatures across **18** listener pairs, and
+  an exclusive owner check. The Dart wrappers cover **82** object types and
+  **103** enums. The catalog lists the exclusions and their reasons. These
+  counts do not prove each operation or listener on a device.
+- Generated C bindings contain **3,858** lookups, including three BCToolbox
+  helpers. Inspected official binaries for the Android C runtime, Windows,
+  Apple and the Ubuntu JNI fixture each expose **3,841**. The same 17
+  symbols are absent from the inspected vendor artifacts. Inspect
+  [the exact native audit](../packages/linphone_sdk_flutter_ffi/tool/NATIVE-EXPORT-GATE.md);
+  don't infer optional feature support from symbol lookup alone.
+- The native C loader passed version and symbol checks against the official
+  Ubuntu JNI ELF without starting a Core. The separate non-JNI Linux build
+  passed the real Core smoke test with OpenSSL, SRTP, ALSA/Pulse and vCard
+  enabled. Video, AV1, advanced IM, database persistence, LIME, ZRTP and
+  optional media components were outside that local profile.
+- Flutter tests exercise Java channel encoding, typed handle lifetimes,
+  callbacks, catalog/permissions routing and the managed Dart client using
+  fixtures. Typed desktop ownership, call states and shutdown use a C fixture.
+  A separate public Dart entrypoint test loaded the real standalone Linux SDK.
 
-Before release, use [the release checklist](RELEASE.md). Don't advertise OS or
-architecture coverage outside the set actually verified on the target hardware.
-
-The manually triggered `Apple native build check` GitHub Actions workflow is
-prepared but unrun. It builds the macOS example on Apple Silicon and Intel,
-plus an unsigned iOS example. It cannot sign a distribution or certify
-physical microphone and two-way audio behavior.
-
-## Advanced Dart SDK review
-
-- Reproduced generated declarations using the pinned 5.5.49 SDK source,
-  Clang 19.1.7 and locked ffigen 23.0.0. The independent catalog audit passed:
-  3,857 upstream declarations, two explained nonportable exclusions, three
-  companion helpers, 3,858 actual unique lazy symbol mappings.
-- FFI loader suite and direct version/symbol smoke passed with the official
-  Ubuntu 5.5.49 JNI ELF (no Core started). This verified the C ABI entry points,
-  not a standalone Linux SIP runtime.
-- Four Flutter-to-C fixture tests passed for typed desktop ownership, auth
-  login handling, call state/controls, JNI library rejection and shutdown.
-  Those use a local fixture, not test or production SIP credentials.
-- Updated managed Android arm64 debug APK compiled and packaged successfully
-  from the Android example. Verified arm64 Flutter and Linphone libraries,
-  16 KiB ZIP alignment, microphone permission retained, and no CAMERA or
-  FOREGROUND_SERVICE_CAMERA permission. Android advanced FFI Core setup remains
-  unavailable; the APK build does not verify real calls, audio, or Java Core
-  access through Dart FFI.
-- iOS and macOS pinned framework exports and paths were checked offline, along
-  with Swift syntax. Native Xcode compile, SwiftPM embedding at runtime and
-  calls are unverified. Windows runtime and desktop two-way audio are likewise
-  unverified.
+Before publication, follow [the release checklist](RELEASE.md) and test all
+five supported hosts, including callback delivery and media with disposable
+test SIP accounts. No package has been published.

@@ -41,26 +41,54 @@ maven {
 }
 ```
 
-## Direct native bindings on Android
+## Public Android SDK access
 
-Use the managed Dart SIP API on Android. The advanced native SDK preparation
-call `prepareNativeSdk` returns `ANDROID_FFI_CORE_UNSUPPORTED` without opening,
-creating, or interrupting a Core. Discoverable C symbols in `liblinphone.so`
-are **not** evidence that a Core can safely be created from Dart FFI.
+The public Android session is a separate opt-in bridge over the vendor's
+5.5.49 Java SDK, not direct Dart C FFI. It creates and starts its own Java
+Core with the app Context, verifies the loaded SDK version, and owns the
+Android HandlerThread and automatic iteration. All calls, event serialization,
+handle release, and teardown run on that same Looper. Use either a managed
+SIP session or a public SDK session, not both in one process.
 
-[Liblinphone 5.5 initialization](https://download.linphone.org/releases/docs/liblinphone/5.5/c/group__group__initializing.html)
-requires an Android Java `Context` for native Core construction and describes
-its API as not thread-safe. In the official 5.5.49 Android source archive,
-`Factory` loads the libraries through Java, and `AndroidPlatformHelper` binds
-SDK work and iteration to the Core's owner Looper. Dart's FFI call thread
-does not provide this Android Looper contract. Integer addresses or Dart
-objects cannot substitute for a valid Android JNI Context.
+The checked-in [SDK catalog](android/src/main/assets/linphone_sdk_flutter_android/public-sdk-catalog.json)
+is generated from the checksum-verified official AAR. It lists each supported
+JVM signature, callback, enum, nullable argument, and excluded signature with
+its reason. Dispatch is limited to those exact public Java signatures; it
+cannot resolve arbitrary Java classes or use native pointers. Object handles
+are valid only in the session that produced them. Release handles you no
+longer need; unsubscribing and closing the session remove the native listeners.
+The bridge does not dispatch borrowed JNI callback objects off the owner
+Looper: it produces an explicit callback error if the vendor does so.
 
-A future advanced Android bridge would have to construct and own the Core
-using the app's Java context, serialize all SDK operations and iteration on
-the same Looper, and manage callbacks and native references there. It must
-also arbitrate process-wide ownership against the managed adapter. Turning
-off auto-iteration alone does not remove the Android helper's Looper callbacks.
+Native permission prompts are separate from SDK method invocation. Ask the
+app host for microphone and, if needed and declared by the host, camera
+permission before using media. APIs that require Java UI/platform objects
+such as a video Surface are not represented by the wire value types. Catalog
+coverage is not evidence that a device, SIP service, codec, UI surface, or
+callback works with a particular host app.
+
+The raw FFI preparation call `prepareNativeSdk` still returns
+`ANDROID_FFI_CORE_UNSUPPORTED`. The official C API requires an Android Java
+Context at Core creation; loading its exported symbols in Dart does not provide
+that Context or a safe owner thread. See
+[Liblinphone 5.5 initialization](https://download.linphone.org/releases/docs/liblinphone/5.5/c/group__group__initializing.html).
+For the pinned vendor Java source, `AndroidPlatformHelper` inherits the Looper
+on which the Core is constructed and posts automatic iteration to it. The
+public Java bridge uses that ownership contract instead of sharing a raw
+pointer with Dart.
+
+To regenerate the catalog from the official AAR with JDK `javap` on PATH:
+
+```sh
+python3 tool/generate_android_public_sdk.py /path/to/linphone-sdk-android-5.5.49.aar
+```
+
+To verify all catalog identifiers and Android process owner fencing on the JVM
+without initializing the SDK or making a call:
+
+```sh
+tool/verify_android_public_sdk.sh /path/to/linphone-sdk-android-5.5.49.aar   "$ANDROID_HOME/platforms/android-36/android.jar"
+```
 
 ## Camera permission
 

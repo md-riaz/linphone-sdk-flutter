@@ -1,6 +1,6 @@
-# Direct Dart SDK access
+# Expert SDK access
 
-The project has three distinct layers:
+The project has four SDK access paths:
 
 1. **`LinphoneSdk` managed Flutter client**: existing five-platform foreground
    SIP call interface. Host adapters own core startup, audio permissions, and
@@ -14,6 +14,16 @@ The project has three distinct layers:
    the SDK than the convenience API exposes, including raw configuration, chat,
    events, conferencing and media functions wherever the SDK exports them.
    Raw access is not a cross-platform certification of each feature.
+4. **Typed Android Java SDK**: import `android_typed.dart` for generated Core,
+   Factory and SDK objects and enums. Import `android_sdk.dart` for the
+   lower-level catalog and exact-descriptor dispatch. The Android plugin
+   supplies the application Context and marshals calls to the SDK owner.
+
+
+To select the expert backend from one Flutter app, import `public_sdk.dart`
+and call `await LinphonePublicSdk.open()`. It returns a `LinphoneJavaSdk` with
+an owned Android session, or a `LinphoneCSdk` with raw bindings. The C variant
+does not start a core. For apps using only one backend, import it directly.
 
 Use one core ownership mode in an app process. If switching from managed to
 advanced, first await successful managed shutdown. After claiming advanced
@@ -32,9 +42,9 @@ exposed safely as the same Dart ABI. See the
 [reproducible generator and audit](../packages/linphone_sdk_flutter_ffi/tool/README.md).
 
 For the inspected official Android AAR (four architectures), Windows x64 DLL,
-and Ubuntu x64 JNI ELF, **3,841 of 3,858** lookups are exported by each
-distribution. The same 17 upstream header declarations are missing from all
-three inspected builds. Use `linphoneHasSymbol()` when relying on optional
+Ubuntu x64 JNI ELF and iOS/macOS framework slices, **3,841 of 3,858** lookups
+are exported by each inspected target. The same 17 upstream header
+declarations are missing from those exports. Use `linphoneHasSymbol()` when relying on optional
 APIs. Symbol availability is not device execution or audio support.
 
 ## Platform verification
@@ -43,16 +53,15 @@ APIs. Symbol availability is not device execution or audio support.
   with the SDK provisioned separately as before. Read each adapter's install
   and runtime resource notes. A local fixture or symbol check does not replace
   building/running on the real host and verifying a SIP call.
-- **Apple:** SwiftPM integration and lifecycle preparation are native steps.
-  GitHub billing blocked the previous hosted runner before Xcode started.
-  Simulator/device and hardware audio behavior remain unverified.
-- **Android:** The managed client continues to use the upstream Java wrapper.
-  A C header signature with a single context pointer does not make the core
-  safe in Dart: Android requires a valid Java Context and access serialized
-  on the SDK's owning Java Looper. Advanced Flutter core creation is rejected
-  explicitly rather than launching an unsafe second core. A future parity
-  adapter needs a generated native dispatcher with typed handles and callbacks
-  for Android.
+- **Apple:** `native.dart` requires the root Flutter isolate on the host
+  main thread. It uses the exact app-embedded frameworks verified by native
+  startup, not a process-wide search. Keep the default
+  [merged UI/platform threads](https://docs.flutter.dev/release/breaking-changes/macos-windows-merged-threads).
+  iOS 15+ and macOS 13+ are the supported targets. The hosted Apple build was
+  blocked before Xcode ran; device/runtime and media checks remain required.
+- **Android:** the advanced layer uses the vendor's public Java API. Direct
+  Dart C FFI cannot provide the Android Core context and host integration,
+  even when the AAR exports a C symbol. Use the Android SDK bridge instead.
 - **Web/UWP:** not in scope.
 
 No code or native binaries are borrowed from Siprix. Its approach informs the
@@ -92,21 +101,52 @@ Import `dart:async` for `Timer`. The typed session owns its native references.
 It currently exposes snapshots and state getters, not native callback streams.
 The existing managed client still provides registration and call event streams.
 
-## What Android needs for API parity
+## Typed Android workflow
 
-Do not pass a Dart pointer as an Android `Context`, nor assume that the
-Flutter Dart isolate runs on the same thread as a Java SDK object. The pinned
-AAR already exposes the upstream Java SDK and JNI entry points. A viable
-next implementation is to generate the Android bridge from that AAR's
-public Java signatures (see [JNIgen](https://pub.dev/packages/jnigen)).
-Use the Android application Context from the Flutter embedding and create
-the Linphone Core on a Java Looper whose lifetime the plugin controls.
-Marshal each operation to that same Looper, keep Java objects in a typed
-handle registry, copy results into Dart, and send callback DTOs to the
-Flutter platform thread. Never block one thread waiting for a callback on
-the other. See [JNIgen threading guidance](https://pub.dev/documentation/jnigen/latest/topics/Threading-topic.html).
+```dart
+import 'package:linphone_sdk_flutter/android_typed.dart';
 
-This should be a generated, allowlisted dispatcher, not arbitrary JNI
-reflection or pointer invocation. Gate rollout on device checks of
-registration, inbound/outbound audio, lifecycle cleanup, and callback
-delivery across activity transitions.
+final catalog = await describeAndroidLinphone();
+final sdk = await openAndroidLinphone();
+try {
+  final version = await sdk.javaCore.getVersion();
+  assert(version == catalog.sdkVersion);
+  final address = await sdk.javaFactory.createAddress('sip:demo@example.test');
+  if (address != null) {
+    try {
+      final uri = await address.asStringUriOnly();
+      print(uri); // Parses locally; this example sends no SIP requests.
+    } finally {
+      await address.disposeHandle();
+    }
+  }
+} finally {
+  await sdk.close();
+}
+```
+
+Wait for managed shutdown before opening the Java SDK. Do not use the managed
+client again in the same app process. To receive callbacks, listen to
+`sdk.events` before calling `javaCore.listenNative()` (or subscribing to another
+supported object); use the returned ID to unsubscribe and cancel the Dart
+stream subscription when finished. Callback names use pinned Java descriptors.
+Handles cannot be passed across sessions, and closing invalidates all of them.
+To request media permissions, use the bridge's permission methods from a
+foreground Activity.
+
+The versioned [Java catalog](../packages/linphone_sdk_flutter_android/android/src/main/assets/linphone_sdk_flutter_android/public-sdk-catalog.json)
+lists operations, listener signatures, enum names, exclusions and their
+reasons. Generated Dart classes use exact upstream names except when a
+reserved Dart name or an overload needs a distinct identifier. Enum values
+are serialized by their upstream names. Java reference results are nullable.
+Lifecycle operations owned by the bridge, raw pointers, application-supplied
+Java objects, and unsupported JNI glue are not forwarded. The catalog records
+that boundary; it does not equate the Java and C API surfaces.
+
+To reproduce the typed Android output after regenerating the Java catalog:
+`python3 tool/generate_android_dart_api.py` with the pinned Dart toolchain
+on PATH; append `--check` to verify the committed source. For an Android
+device smoke test, run `flutter run -t lib/android_sdk_smoke.dart` from
+the example package. This checks real Core creation, version, local URI parsing
+and teardown without registering an account. Test SIP, audio/video, permissions
+and callbacks separately on hardware.

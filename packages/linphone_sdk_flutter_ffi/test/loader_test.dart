@@ -2,7 +2,6 @@ import 'dart:ffi';
 import 'dart:io';
 
 import 'package:linphone_sdk_flutter_ffi/src/generated/liblinphone_bindings.dart';
-
 import 'package:linphone_sdk_flutter_ffi/src/loader.dart';
 import 'package:test/test.dart';
 
@@ -211,5 +210,47 @@ void main() {
         ),
       );
     },
+  );
+
+  // Only the official, audited 5.5.49 SDK distribution should be supplied.
+  // A custom 5.5.49 build may provide a different export set. The fixture
+  // path is explicit: the test never discovers and loads an installed DLL.
+  final sdkFixture = Platform.environment['LINPHONE_TEST_SDK_LIBRARY'];
+  test(
+    'pinned native SDK probes real optional exports without creating a core',
+    () {
+      final sdk = openLinphoneBindings(libraryPath: sdkFixture!);
+      expect(linphoneRuntimeInfo(sdk).version, linphonePinnedVersion);
+
+      for (final present in [
+        'linphone_core_get_version',
+        'linphone_factory_get',
+        'bctbx_free',
+        'bctbx_list_get_data',
+        'bctbx_list_next',
+      ]) {
+        expect(linphoneHasSymbol(sdk, present), isTrue, reason: present);
+      }
+      expect(linphoneHasSymbol(sdk, 'linphone_factory_get\u0000junk'), isFalse);
+
+      // This C function is declared in the SDK header but is not exported by
+      // the audited binary. Assert absence first; never invoke a function with
+      // a null SDK argument if a different fixture actually exports it.
+      const missing = 'linphone_core_cbs_get_publish_state_changed';
+      expect(linphoneHasSymbol(sdk, missing), isFalse);
+      expect(
+        () => sdk.linphone_core_cbs_get_publish_state_changed(nullptr),
+        throwsA(
+          isA<LinphoneLoadException>().having(
+            (error) => error.message,
+            'message',
+            contains('does not export $missing'),
+          ),
+        ),
+      );
+    },
+    skip: sdkFixture == null || sdkFixture.isEmpty
+        ? 'Set LINPHONE_TEST_SDK_LIBRARY to an absolute official audited SDK path.'
+        : false,
   );
 }

@@ -3,9 +3,9 @@
 Unofficial Flutter bindings to Liblinphone SIP audio on Android, iOS, Windows
 desktop, macOS and Linux. Web is not in scope. This package is not yet published.
 
-Use the same Dart API on every supported target; Flutter selects the native
-implementation. First-release scope is one account and one foreground audio
-call. Push/background ringing, video, transfers and recording are outside it.
+The managed Dart API uses the same interface on every supported target.
+Flutter selects the native implementation. The managed client covers one
+account and one foreground audio call; expert SDK access is separate.
 
 ```dart
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
@@ -36,7 +36,18 @@ The wrapper is AGPL-3.0-only. The pinned upstream SDK and optional modules
 have separate terms and notices; see the repository and
 [Liblinphone SDK](https://www.linphone.org/en/liblinphone-voip-sdk/).
 
-For opt-in C ABI access in Flutter, use
-`package:linphone_sdk_flutter/native.dart`. It calls the same upstream native
-SDK and requires explicit ownership and platform setup. Don't run it alongside
-the managed core. Android remains on the managed API.
+## Expert SDK access
+
+All imports below are opt-in and separate from the managed client:
+
+- `android_typed.dart` exposes pinned Android Java objects and enums as Dart
+  methods, with an owned Core and listener bridge.
+- `native.dart` exposes the pinned Liblinphone C ABI on Apple and desktop.
+  It does not own the Core on your behalf.
+- `typed.dart` is a smaller convenience API for desktop SIP workflows.
+- `public_sdk.dart` selects the expert Java or C backend for the current host.
+
+Await managed shutdown before using an expert backend. Do not run a managed
+and expert Core together. Available SDK operations and device verification are
+not the same: inspect the pinned catalogs and platform validation before
+relying on individual media, push or background features.

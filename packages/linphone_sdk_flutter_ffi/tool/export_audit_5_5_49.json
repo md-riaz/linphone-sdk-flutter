@@ -30,6 +30,39 @@
       },
       "method": "ELF dynamic exports from embedded liblinphone.so and libbctoolbox.so",
       "notes": "Java/JNI artifact, not the Linux Flutter plugin's standalone runtime"
+    },
+    "ios-xcframeworks": {
+      "liblinphone": {
+        "url": "https://download.linphone.org/releases/ios//spm//linphone-sdk-swift-ios-5.5.49/XCFrameworks/linphone.xcframework.zip",
+        "manifest_expected_sha256": "1e2a68be36749e178ac28ac9a9a02fa7911eb6b57e44d59fe6e538a709f110a4"
+      },
+      "bctoolbox": {
+        "url": "https://download.linphone.org/releases/ios//spm//linphone-sdk-swift-ios-5.5.49/XCFrameworks/bctoolbox.xcframework.zip",
+        "manifest_expected_sha256": "572bab95a17ec74d0d8f78622c93e28e18db82042ff824e256a9294f89ac01ce"
+      },
+      "targets": {
+        "ios-arm64": 3841,
+        "ios-simulator-arm64": 3841,
+        "ios-simulator-x86_64": 3841
+      },
+      "method": "Mach-O dyld export trie from each exact framework slice, Linphone and BCToolbox combined",
+      "notes": "Selected ZIP entries fetched over HTTP Range and CRC checked. SDK manifest checksums recorded for provenance; full archive SHA-256 not independently checked by this export audit."
+    },
+    "macos-xcframeworks": {
+      "liblinphone": {
+        "url": "https://download.linphone.org/releases/macosx/sdk/spm//linphone-sdk-swift-macos-5.5.49/XCFrameworks/linphone.xcframework.zip",
+        "manifest_expected_sha256": "ec316b436377f1a156f9acedb1b11664089f6c7273908ef31dcede16b89e6405"
+      },
+      "bctoolbox": {
+        "url": "https://download.linphone.org/releases/macosx/sdk/spm//linphone-sdk-swift-macos-5.5.49/XCFrameworks/bctoolbox.xcframework.zip",
+        "manifest_expected_sha256": "7bbac5b9ca1d09ed7bd0027bb796f527f2fdee9350f84c015f5be62b9f5a4db9"
+      },
+      "targets": {
+        "macos-arm64": 3841,
+        "macos-x86_64": 3841
+      },
+      "method": "Mach-O dyld export trie from each exact framework slice, Linphone and BCToolbox combined",
+      "notes": "Selected ZIP entries fetched over HTTP Range and CRC checked. SDK manifest checksums recorded for provenance; full archive SHA-256 not independently checked by this export audit."
     }
   },
   "common_missing_symbols_in_audited_native_binaries": [
@@ -53,6 +86,7 @@
   ],
   "notes": [
     "Missing from these binaries does not imply absent in every upstream build.",
-    "Device, Apple package and standalone Linux media runtime validation are separate from this comparison."
+    "Apple slice verification confirms export presence, not simulator/device load or media.",
+    "Standalone Linux source installation and media are separate from the Linux JNI export comparison."
   ]
 }

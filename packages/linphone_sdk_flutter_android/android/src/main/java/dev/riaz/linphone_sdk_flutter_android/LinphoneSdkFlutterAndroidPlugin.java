@@ -24,7 +24,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
                    EventChannel.StreamHandler, PluginRegistry.RequestPermissionsResultListener {
     private static final String METHODS = "linphone_sdk_flutter/methods";
     private static final String EVENTS = "linphone_sdk_flutter/events";
-    private static final int MIC_REQUEST = 57081;
+    private static final int SDK_PERMISSION_REQUEST = 57081;
     private final Handler main = new Handler(Looper.getMainLooper());
 
     // Flutter lifecycle, permission callbacks and the sink are owned by main.
@@ -34,9 +34,11 @@ public final class LinphoneSdkFlutterAndroidPlugin
     private EventChannel events;
     private EventChannel.EventSink sink;
     private MethodChannel.Result permissionResult;
+    private String pendingPermission;
     private Handler worker;
     private HandlerThread thread;
     private LinphoneSipEngine engine;
+    private AndroidPublicSdkChannel publicSdk;
     private volatile long listenerGeneration;
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
@@ -47,6 +49,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
         worker = attachedWorker;
         engine = new LinphoneSipEngine(context, attachedWorker,
                 (kind, state) -> queueEvent(attachedWorker, kind, state));
+        publicSdk = new AndroidPublicSdkChannel(context, binding.getBinaryMessenger(),
+                attachedWorker, main, this::completePublicPermissionRequest);
         methods = new MethodChannel(binding.getBinaryMessenger(), METHODS);
         events = new EventChannel(binding.getBinaryMessenger(), EVENTS);
         methods.setMethodCallHandler(this);
@@ -62,9 +66,15 @@ public final class LinphoneSdkFlutterAndroidPlugin
 
         HandlerThread closingThread = thread;
         LinphoneSipEngine closingEngine = engine;
+        AndroidPublicSdkChannel closingPublicSdk = publicSdk;
+        closingPublicSdk.detach();
         worker.post(() -> {
             try {
-                closingEngine.close();
+                try {
+                    closingPublicSdk.disposeOnWorker();
+                } finally {
+                    closingEngine.close();
+                }
             } catch (RuntimeException | LinkageError failure) {
                 // The Flutter engine has detached; there is no caller to signal.
             } finally {
@@ -75,6 +85,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
         worker = null;
         thread = null;
         engine = null;
+        publicSdk = null;
     }
 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
@@ -99,16 +110,19 @@ public final class LinphoneSdkFlutterAndroidPlugin
         activity = null;
         if (permissionResult != null) {
             permissionResult.error(
-                    "ACTIVITY_UNAVAILABLE", "The microphone permission request was interrupted.", null);
+                    "ACTIVITY_UNAVAILABLE", "The permission request was interrupted.", null);
             permissionResult = null;
+            pendingPermission = null;
         }
     }
 
     @Override public boolean onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
-        if (request != MIC_REQUEST || permissionResult == null) return false;
+        if (request != SDK_PERMISSION_REQUEST || permissionResult == null) return false;
         MethodChannel.Result pending = permissionResult;
+        String permission = pendingPermission;
         permissionResult = null;
-        pending.success(hasMicrophone());
+        pendingPermission = null;
+        pending.success(hasPermission(permission));
         return true;
     }
 
@@ -170,7 +184,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
                             + "Use the managed Android SIP adapter.", null);
                     break;
                 case "requestMicrophonePermission":
-                    requestMicrophonePermission(result);
+                    requestPermission(Manifest.permission.RECORD_AUDIO, result);
                     break;
                 case "register": {
                     String identity = requiredString(method, "identity", true);
@@ -235,36 +249,48 @@ public final class LinphoneSdkFlutterAndroidPlugin
         }
     }
 
-    private void requestMicrophonePermission(MethodChannel.Result result) {
-        if (hasMicrophone()) {
+    private void completePublicPermissionRequest(String permission, MethodChannel.Result result) {
+        try {
+            requestPermission(permission, result);
+        } catch (LinphoneSipEngine.Failure failure) {
+            result.error(failure.code, failure.getMessage(), null);
+        } catch (RuntimeException failure) {
+            result.error("SDK_ERROR", "Could not request an Android SDK permission.", null);
+        }
+    }
+
+    private void requestPermission(String permission, MethodChannel.Result result) {
+        if (hasPermission(permission)) {
             result.success(true);
             return;
         }
         if (activity == null) {
             throw new LinphoneSipEngine.Failure(
-                    "ACTIVITY_UNAVAILABLE", "Open the app to grant microphone access.");
+                    "ACTIVITY_UNAVAILABLE", "Open the app to grant the requested permission.");
         }
         if (permissionResult != null) {
             throw new LinphoneSipEngine.Failure(
-                    "PERMISSION_PENDING", "A microphone permission request is already open.");
+                    "PERMISSION_PENDING", "An Android SDK permission request is already open.");
         }
         permissionResult = result;
+        pendingPermission = permission;
         try {
             activity.getActivity().requestPermissions(
-                    new String[] {Manifest.permission.RECORD_AUDIO}, MIC_REQUEST);
+                    new String[] {permission}, SDK_PERMISSION_REQUEST);
         } catch (RuntimeException failure) {
             permissionResult = null;
+            pendingPermission = null;
             throw failure;
         }
     }
 
-    private boolean hasMicrophone() {
-        return context != null && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+    private boolean hasPermission(String permission) {
+        return permission != null && context != null && context.checkSelfPermission(permission)
                 == PackageManager.PERMISSION_GRANTED;
     }
 
     private void ensureMicrophone() {
-        if (!hasMicrophone()) {
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
             throw new LinphoneSipEngine.Failure(
                     "MIC_PERMISSION", "Grant microphone permission before calling.");
         }

@@ -8,22 +8,31 @@ It does not implement video, push, background delivery, or call recording.
 ## Install the native SDK
 
 This build expects a shared Liblinphone **5.5.49** development installation
-including the CMake package exports, headers, transitive libraries, codec and
-audio plugins, and runtime resources. A distribution-provided package with a
-different version or a Java/JNI SDK JAR is not a standalone replacement. The Flutter package
-does not download, include or redistribute native binaries.
+including the headers, transitive libraries, media plugins, and runtime
+resources. A distribution-provided package with a
+different version or a Java/JNI SDK JAR is not a standalone replacement. This
+SDK's CMake metadata reports the 5.5.0 base ABI; the build consumes the
+installed headers and shared libraries directly and checks for runtime 5.5.49
+before registration. The Flutter package does not download,
+include or redistribute native binaries.
 
 1. Install Flutter 3.50+ with the
    [Linux desktop toolchain](https://docs.flutter.dev/platform-integration/linux/setup).
 2. Install the [upstream Linux SDK build prerequisites](https://gitlab.linphone.org/BC/public/linphone-sdk/-/blob/5.5.49/README.md).
-   These include CMake 3.22+, Git, a C/C++ compiler, Python (with Pystache and
-   six), NASM for x86, and desktop audio development headers for the backend
-   selected by the SDK. Check the tagged upstream CI build environment on your
-   distribution for its full dependency list.
+   These include CMake 3.22+, Ninja, Git, a C/C++ compiler, Python (with
+   Pystache and six), NASM for x86, and desktop audio development headers for
+   the selected backend. The default full profile also needs the upstream
+   video/AV1 toolchain (including Meson and Perl). Check the tagged upstream
+   CI build environment for the complete system dependency list.
 3. From the Linux package directory, run the helper in a disposable build
    directory. It verifies the upstream Git tag's commit, initializes exact
-   submodule revisions, and installs the shared SDK without its Java/JNI wrapper
-   to the prefix you choose:
+   submodule revisions, and installs the shared SDK without its Java/JNI
+   wrapper to the prefix you choose. The default `full` profile keeps native
+   video and AV1 enabled; the Flutter convenience adapter still provides
+   foreground audio only. The raw FFI API can call enabled SDK features.
+   For a smaller audio-only SDK build set `LINPHONE_SDK_PROFILE=audio` and
+   use a separate install prefix. Both profiles exclude non-free features and
+   optional GPL third-party components:
 
    ```sh
    ./tool/build_sdk_linux.sh "$HOME/.local/linphone-sdk/5.5.49"
@@ -60,6 +69,20 @@ certificate; the plugin does not disable certificate/hostname checks.
 For redistribution, review the [plugin license](LICENSE), the
 [upstream SDK license](https://gitlab.linphone.org/BC/public/linphone-sdk/-/blob/5.5.49/LICENSE.txt),
 and the third-party notices/source obligations for the exact build you ship.
+
+## Raw Core smoke test
+
+From the repository's `packages/linphone_sdk_flutter_ffi` directory, after
+configuring your SDK install and loader path:
+
+```sh
+dart run tool/smoke_public_linux.dart "$LINPHONE_SDK_ROOT/lib/liblinphone.so"
+```
+
+The probe uses the public FFI loader and checks the pinned version, rejects
+Java/JNI builds, starts and iterates a network-disabled Core with no SIP
+accounts, and stops/releases it. It makes no calls and does not validate
+two-way audio, camera capture or other features that need devices.
 
 ## Native contract test
 

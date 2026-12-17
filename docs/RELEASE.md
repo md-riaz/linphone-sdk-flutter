@@ -12,6 +12,10 @@ Windows x64 desktop, macOS and Linux. There is no Android-only first release.
 - Build the example from a clean checkout on each native toolchain. Check
   package discovery, fresh SDK install, desktop runtime library loading,
   Apple signing/entitlements and Android permission handling.
+- Run the [native export audit](../packages/linphone_sdk_flutter_ffi/tool/NATIVE-EXPORT-GATE.md)
+  against the exact release artifacts. Verify the Android Java catalog and
+  typed Dart generation. Run the actual SDK Core smoke test on each host;
+  cover event delivery and cleanup separately from SDK symbol availability.
 - Clean-install on each target. With two disposable test SIP users, verify
   registration/unregistration; correct rejection for the wrong password;
   inbound and outbound audio calls; receive and transmit audio in both

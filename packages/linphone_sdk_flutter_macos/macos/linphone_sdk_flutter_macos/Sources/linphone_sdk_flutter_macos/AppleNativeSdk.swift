@@ -11,6 +11,7 @@ enum AppleNativeSdk {
     private static var mode = Mode.unused
     private static weak var owner: AnyObject?
     private static var frameworkBundles: [Bundle] = []
+    private static var verifiedLibraryPath: String?
 
     static func claimLegacy(for caller: AnyObject) throws {
         try requireLegacy(for: caller)
@@ -35,8 +36,8 @@ enum AppleNativeSdk {
     /// Validates the linked SDK and its packaged resources without creating a Core.
     /// Retain the framework Bundle objects because the SDK looks up its resources
     /// by CFBundle identifier, not by the host app's working directory.
-    static func prepare(for caller: AnyObject) throws {
-        if mode == .advanced && owner === caller { return }
+    static func prepare(for caller: AnyObject) throws -> String {
+        if mode == .advanced && owner === caller, let path = verifiedLibraryPath { return path }
         if mode == .legacy {
             throw Failure(Self.conflictCode, "Shut down the managed SIP client before opening the direct SDK.")
         }
@@ -46,30 +47,48 @@ enum AppleNativeSdk {
 
         // This call anchors the SwiftPM link and reads the compiled SDK version.
         let version = Core.getVersion
-        guard version == "5.5.49" || version.hasPrefix("5.5.49-") else {
+        guard version == "5.5.49" else {
             throw Failure("SDK_VERSION_MISMATCH", "Expected the official Liblinphone 5.5.49 framework.")
         }
         let linphone = try framework(named: "linphone", id: "org.linphone.linphone")
         let belleSip = try framework(named: "belle-sip", id: "org.linphone.belle-sip")
-        try requireResources(["rootca.pem", "identity_grammar.belr"], in: linphone)
+        let bctoolbox = try framework(named: "bctoolbox", id: "org.linphone.bctoolbox")
+        let belcard = try framework(named: "belcard", id: "org.linphone.belcard")
+        try requireResources([
+            "rootca.pem", "identity_grammar.belr", "cpim_grammar.belr", "ics_grammar.belr", "mwi_grammar.belr",
+        ], in: linphone)
         try requireResources(["sip_grammar.belr", "sdp_grammar.belr"], in: belleSip)
-        try verifyLinkedImage(linphone)
+        try requireResources(["vcard_grammar.belr", "vcard3_grammar.belr"], in: belcard)
+        let path = try verifyLinkedImage(linphone, symbols: [
+            "linphone_core_get_version", "linphone_factory_get", "linphone_factory_create_core_3",
+            "linphone_core_iterate", "linphone_core_unref",
+        ])
+        _ = try verifyLinkedImage(bctoolbox, symbols: ["bctbx_free", "bctbx_list_get_data", "bctbx_list_next"])
 
-        frameworkBundles = [linphone, belleSip]
+        frameworkBundles = [linphone, belleSip, bctoolbox, belcard]
+        verifiedLibraryPath = path
         mode = .advanced
         owner = caller
+        return path
     }
 
     private static func framework(named name: String, id: String) throws -> Bundle {
         guard let frameworks = Bundle.main.privateFrameworksURL,
               let bundle = Bundle(url: frameworks.appendingPathComponent("\(name).framework", isDirectory: true)),
               bundle.bundleIdentifier == id,
-              let executable = bundle.executableURL,
+              let executable = bundle.executableURL?.resolvingSymlinksInPath(),
+              isInsideFrameworks(executable, frameworks),
               FileManager.default.isReadableFile(atPath: executable.path)
         else {
             throw Failure("SDK_BUNDLE_MISSING", "SwiftPM must embed \(name).framework in the Flutter app.")
         }
         return bundle
+    }
+
+    private static func isInsideFrameworks(_ executable: URL, _ frameworks: URL) -> Bool {
+        let directory = frameworks.resolvingSymlinksInPath().path
+        let prefix = directory.hasSuffix("/") ? directory : directory + "/"
+        return executable.path.hasPrefix(prefix)
     }
 
     private static func requireResources(_ names: [String], in bundle: Bundle) throws {
@@ -83,29 +102,30 @@ enum AppleNativeSdk {
         }
     }
 
-    private static func verifyLinkedImage(_ bundle: Bundle) throws {
-        guard let url = bundle.executableURL else {
-            throw Failure("SDK_BUNDLE_MISSING", "The embedded Liblinphone executable is missing.")
+    private static func verifyLinkedImage(_ bundle: Bundle, symbols: [String]) throws -> String {
+        let frameworkName = bundle.bundleURL.lastPathComponent
+        guard let url = bundle.executableURL?.resolvingSymlinksInPath() else {
+            throw Failure("SDK_BUNDLE_MISSING", "The executable for \(frameworkName) is missing.")
         }
         // Do not load an alternative copy. SwiftPM/Xcode must already link this image.
         guard let handle = dlopen(url.path, RTLD_NOW | RTLD_NOLOAD) else {
-            throw Failure("SDK_NOT_LINKED", "The embedded Liblinphone framework is not linked to the app.")
+            throw Failure("SDK_NOT_LINKED", "\(frameworkName) is not linked to the app.")
         }
         defer { dlclose(handle) }
 
-        for name in ["linphone_core_get_version", "linphone_factory_get", "linphone_factory_create_core_3",
-                     "linphone_core_iterate", "linphone_core_unref"] {
+        for name in symbols {
             guard let symbol = dlsym(handle, name) else {
-                throw Failure("SDK_SYMBOL_MISSING", "The embedded Liblinphone framework does not export \(name).")
+                throw Failure("SDK_SYMBOL_MISSING", "\(frameworkName) does not export \(name).")
             }
             var image = Dl_info()
             guard dladdr(UnsafeRawPointer(symbol), &image) != 0, let imagePath = image.dli_fname,
                   URL(fileURLWithPath: String(cString: imagePath)).resolvingSymlinksInPath().path
-                    == url.resolvingSymlinksInPath().path
+                    == url.path
             else {
-                throw Failure("SDK_IMAGE_MISMATCH", "Liblinphone symbols must come from the app's embedded SDK.")
+                throw Failure("SDK_IMAGE_MISMATCH", "\(name) was resolved from outside \(frameworkName).")
             }
         }
+        return url.path
     }
 
     struct Failure: Error {

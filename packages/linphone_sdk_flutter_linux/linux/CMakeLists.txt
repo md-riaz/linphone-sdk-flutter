@@ -3,25 +3,46 @@ set(PROJECT_NAME "linphone_sdk_flutter_linux")
 project(${PROJECT_NAME} LANGUAGES CXX)
 set(PLUGIN_NAME "${PROJECT_NAME}_plugin")
 
-# The host installs the exact standalone SDK with tool/build_sdk_linux.sh.
-# Neither CMake configuration nor a pub install downloads native binaries.
+# Use the installed public headers and two actual shared libraries. The
+# upstream 5.5.49 CMake exports advertise 5.5.0 and can reject a valid SDK
+# because of import-order dependencies among BelleSIP/Belr/BCToolbox.
+# The runtime adapter checks the full SDK version before starting a Core.
+set(_linphone_search)
 if(DEFINED ENV{LINPHONE_SDK_ROOT} AND NOT "$ENV{LINPHONE_SDK_ROOT}" STREQUAL "")
-  list(INSERT CMAKE_PREFIX_PATH 0 "$ENV{LINPHONE_SDK_ROOT}")
+  list(APPEND _linphone_search
+    PATHS "$ENV{LINPHONE_SDK_ROOT}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 endif()
-find_package(LibLinphone 5.5.49 EXACT CONFIG QUIET)
-if(NOT LibLinphone_FOUND OR NOT TARGET liblinphone)
+find_path(LINPHONE_FLUTTER_LINUX_INCLUDE_DIR
+  NAMES linphone/linphonecore.h PATH_SUFFIXES include ${_linphone_search})
+find_library(LINPHONE_FLUTTER_LINUX_CORE
+  NAMES linphone PATH_SUFFIXES "lib/${CMAKE_LIBRARY_ARCHITECTURE}" lib lib64
+  ${_linphone_search})
+find_library(LINPHONE_FLUTTER_LINUX_BCTOOLBOX
+  NAMES bctoolbox PATH_SUFFIXES "lib/${CMAKE_LIBRARY_ARCHITECTURE}" lib lib64
+  ${_linphone_search})
+if(NOT LINPHONE_FLUTTER_LINUX_INCLUDE_DIR OR NOT LINPHONE_FLUTTER_LINUX_CORE
+   OR NOT LINPHONE_FLUTTER_LINUX_BCTOOLBOX
+   OR NOT EXISTS "${LINPHONE_FLUTTER_LINUX_INCLUDE_DIR}/bctoolbox/list.h"
+   OR NOT EXISTS "${LINPHONE_FLUTTER_LINUX_INCLUDE_DIR}/ortp/ortp.h"
+   OR NOT EXISTS "${LINPHONE_FLUTTER_LINUX_INCLUDE_DIR}/mediastreamer2/mscommon.h")
   message(FATAL_ERROR
     "Liblinphone 5.5.49 (Linux development files) is required. "
     "See linphone_sdk_flutter_linux/README.md, install the official tagged SDK "
     "and export LINPHONE_SDK_ROOT to its installation prefix.")
 endif()
 
+add_library(linphone_flutter_linux_sdk INTERFACE)
+target_include_directories(linphone_flutter_linux_sdk SYSTEM INTERFACE
+  "${LINPHONE_FLUTTER_LINUX_INCLUDE_DIR}")
+target_link_libraries(linphone_flutter_linux_sdk INTERFACE
+  "${LINPHONE_FLUTTER_LINUX_CORE}" "${LINPHONE_FLUTTER_LINUX_BCTOOLBOX}")
+
 add_library(${PLUGIN_NAME} SHARED "linphone_sdk_flutter_linux_plugin.cc")
 apply_standard_settings(${PLUGIN_NAME})
 target_compile_features(${PLUGIN_NAME} PRIVATE cxx_std_17)
 set_target_properties(${PLUGIN_NAME} PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_include_directories(${PLUGIN_NAME} INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(${PLUGIN_NAME} PRIVATE flutter PkgConfig::GTK liblinphone)
+target_link_libraries(${PLUGIN_NAME} PRIVATE flutter PkgConfig::GTK linphone_flutter_linux_sdk)
 
 # Require the external SDK installation at runtime as well. Do not silently
 # bundle its libraries or modify distribution terms for host applications.
@@ -32,5 +53,5 @@ if(LINPHONE_SDK_FLUTTER_LINUX_ENABLE_TESTS)
   add_executable(${PROJECT_NAME}_contract_test "test/native_contract_test.cc")
   apply_standard_settings(${PROJECT_NAME}_contract_test)
   target_compile_features(${PROJECT_NAME}_contract_test PRIVATE cxx_std_17)
-  target_link_libraries(${PROJECT_NAME}_contract_test PRIVATE liblinphone)
+  target_link_libraries(${PROJECT_NAME}_contract_test PRIVATE linphone_flutter_linux_sdk)
 endif()
