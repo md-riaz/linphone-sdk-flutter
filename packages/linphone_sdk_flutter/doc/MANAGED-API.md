@@ -1,0 +1,129 @@
+# Managed API reference
+
+This is the host-neutral SIP audio facade for Flutter apps and coding agents.
+Import only:
+
+```dart
+import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
+```
+
+Use the [softphone guide](SOFTPHONE.md) for an end-to-end sequence. The client
+holds one managed account per engine. The extended API identifies each live
+call and local conference separately. The native adapters own Core iteration,
+SDK references and media callbacks. Don't use expert SDK bindings to drive
+the same managed session.
+
+## Capability detection and evidence
+
+`getManagedCapabilities()` returns a `Future<Set<SipCapability>>`. Show a
+control only when the matching capability is present, then still validate
+the relevant call or device state. The returned capability means the adapter
+advertises the contract; it does **not** mean a hardware/media test passed.
+A platform supporting basic SIP but not the extension may report an empty
+set. A missing capability must not be silently treated as a successful
+unused operation.
+
+| Capability | Advertised operation group |
+|---|---|
+| `SipCapability.multiCall` | Stable live call IDs, call list, dial/answer, reject, hang-up, hold/resume and DTMF addressed by ID |
+| `SipCapability.recording` | Prepare a unique per-call destination, then explicitly start/stop call recording |
+| `SipCapability.doNotDisturb` | Decline new inbound calls without ending current calls |
+| `SipCapability.conference` | Create a local conference from existing calls; add, remove and end |
+| `SipCapability.audioDevices` | List input/output-capable native devices and apply supported selections |
+| `SipCapability.transfer` | Request blind transfer to a SIP URI or attended transfer to another live call |
+
+Check the running capability set rather than hard-coding a desktop/mobile
+allowlist. SDK symbol presence, an adapter build, a smoke start, real SIP
+signalling and verified two-way audio are different levels of evidence.
+Do not claim all targets support an operation until the exact release
+candidate passes its native and device checks.
+
+## Lifecycle and events
+
+`register` takes named `identity`, `registrar`, `username`, `password` and
+optional `transport` parameters; TLS is the default signalling transport.
+`unregister()` requests that the account stop registering. `shutdown()`
+stops the managed Core and invalidates its live call/conference IDs.
+`requestMicrophonePermission()` returns the host adapter's permission result.
+`setMicrophoneMuted(bool)` targets the managed Core's local microphone.
+
+Subscribe to the `events` stream before invoking registration or call
+commands. A successful future reports local processing/request acceptance
+unless the method documents a stronger result. It does not prove that a
+registrar accepted credentials, a peer answered, a conference leg joined,
+or media is audible.
+
+`SipEvent` carries a typed `kind`, the preserved native `state`, optional
+`SipCallId` and `SipConferenceId` values, a nullable typed
+`callPhase` projection, and optional `remoteUri` (`Uri`) or
+`remoteDisplayName` for UI. Treat remote identity as untrusted display data
+and always use typed IDs to target operations.
+Use the typed phase when available and keep a safe UI fallback for future
+SDK states. Registration reports states such as `Ok` or `Failed`;
+`IncomingReceived` is not an answered call; `StreamsRunning` means native
+media setup, not a guarantee of two-way sound. Conference and recording
+events are adapter-specific evidence until the device tests confirm them.
+Use a fresh `getCalls()` snapshot to reconcile the current live-call UI
+after resume or an ambiguous transition. Do not store transient IDs as
+persistent recording or history identifiers.
+
+## Operations
+
+Call IDs, conference IDs and audio device IDs are distinct opaque
+types: `SipCallId`, `SipConferenceId` and `SipAudioDeviceId`. Keep the
+values returned by the managed facade and pass them directly to the next
+operation; do not use a URI or convert an ID to a string to target a call.
+They are meaningful only until the corresponding object or Core ends.
+Destination addresses for ID-based calls are `Uri`s. DTMF uses
+`SipDtmfTone` values. Recording uses a `SipRecordingPath` for an absolute
+`.wav` destination.
+
+| Method | Meaning |
+|---|---|
+| `getCalls()` → `Future<List<SipCall>>` | Current live calls; each has a `SipCallId`, native state, typed phase and direction. Optional remote identity and conference ID depend on adapter data. Not a call-history API. |
+| `dialCall(Uri uri, {SipRecordingPath? recordFilePath})` → `Future<SipCallId>` | Start an outgoing audio call and return its ID. Optional recording path preparation does not auto-record. |
+| `answerCall(SipCallId callId, {SipRecordingPath? recordFilePath})` | Answer that incoming call, optionally preparing its recording destination before media. |
+| `rejectCall(callId)`, `hangUpCall(callId)` | Decline an incoming call or end the selected call. They are not interchangeable UI labels. |
+| `holdCall(callId)`, `resumeCall(callId)` | Request a change on that call; wait for state events. |
+| `sendDtmf(SipCallId callId, SipDtmfTone tone)` | One tone per call: `digit0` through `digit9`, `a` through `d`, `star` or `pound`. |
+| `transferCall(SipCallId callId, Uri uri)` | Request a blind transfer to a SIP destination. Its future does not prove remote acceptance. |
+| `transferCallToCall(SipCallId callId, SipCallId targetCallId)` | Request an attended transfer to a distinct, existing consultation call. |
+| `getAudioDevices()` | List device IDs, names and input/output capabilities from the current adapter. |
+| `setAudioDevices({SipAudioDeviceId? inputId, SipAudioDeviceId? outputId})` | Apply selected native routes, leaving an unspecified side unchanged. |
+| `setDoNotDisturb(enabled)` | Toggle managed inbound declining. Does not change OS DND or PBX state. |
+| `startRecording(SipCallId callId, SipRecordingPath filePath)` | Start recording after media is available. Use the same writable path prepared on this call and never overwrite an existing file. |
+| `stopRecording(callId)` → `Future<void>` | Request recording stop; confirm the final file with app storage/playback code. |
+| `createConference(List<SipCallId> callIds)` → `Future<SipConferenceId>` | Create a local conference from at least two eligible, distinct call IDs. |
+| `addConferenceCall(conferenceId, callId)`, `removeConferenceCall(conferenceId, callId)` | Change membership of an existing local conference. Reconcile affected call states after the request. |
+| `endConference(conferenceId)` | Terminate the local conference. Confirm subsequent call/conference events before clearing the UI. |
+
+The compatibility calls `dial(uri)`, `answer()` and `hangUp()` remain for a
+single-call client. To build a multi-call UI, consistently use the ID-based
+methods rather than invoking compatibility calls to pick an implicit leg.
+
+## Errors and app responsibilities
+
+Catch argument and platform errors at the UI boundary. Missing or stale IDs,
+unsupported features, invalid state, denied receive/transmit permissions and
+a failed recording destination need an honest, actionable result, not a
+pretend success. Do not hard-code an assumption that every timeout is a
+failed network operation; reconcile with events or current calls before
+retrying a mutating request. Do not automatically redial, rejoin or start
+recording after an ambiguous response. Log operation names and sanitized
+states, not SIP passwords, Authorization headers or private file paths.
+
+| Need | Boundary |
+|---|---|
+| Audio calling and call controls | Managed facade, when advertised and the call state permits it |
+| Local conference | Managed facade, when advertised; not a remote conference server |
+| Call recording | Individual calls only in this contract; app chooses a fresh path and handles storage, access and retention |
+| Mixed conference recording or separate participant tracks | Not an advertised managed operation |
+| Blind or attended transfer | Managed facade when `SipCapability.transfer` is reported; provider and media outcomes still require verification |
+| Persistent call history and recording playback | App implements storage and playback; no managed history/player contract |
+| Push, OS call UI, background wake, OS-level DND | Host-app integrations; not provided by these foreground methods |
+| Multiple SIP accounts, video and chat | Outside this managed foreground audio facade |
+| Web and Windows UWP | Not target platforms |
+
+Dart event phases, local file checks and capability checks make the interface
+usable without a native expert mode; they are not substitutes for installing
+the app on each target and testing real calling, media, routes and recording.

@@ -17,7 +17,9 @@ ORDER = tuple(BASE + p for p in (
 ))
 COMMON = {"pubspec.yaml", "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md"}
 REQUIRED = {
-    BASE: {"example/pubspec.yaml", "example/lib/main.dart", "example/lib/android_sdk_smoke.dart"},
+    BASE: {"example/pubspec.yaml", "example/lib/main.dart", "example/lib/android_sdk_smoke.dart",
+           "example/lib/managed_softphone.dart", "doc/MANAGED-API.md", "doc/SOFTPHONE.md",
+           "doc/managed-contract.json", "llms.txt"},
     BASE + "_android": {"android/build.gradle.kts", "android/consumer-rules.pro",
                         "android/src/main/assets/linphone_sdk_flutter_android/public-sdk-catalog.json"},
     BASE + "_ios": {"ios/linphone_sdk_flutter_ios/Package.swift"},

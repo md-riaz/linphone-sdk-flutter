@@ -1,0 +1,236 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
+import 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_platform_interface.dart'
+    show LinphonePlatform, MethodChannelLinphone;
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const methods = MethodChannel('linphone.managed/methods');
+  const events = EventChannel('linphone.managed/events');
+  const eventControl = MethodChannel('linphone.managed/events');
+  const sip = LinphoneSdk();
+  const first = SipCallId('c1');
+  const second = SipCallId('c2');
+  const mixer = SipConferenceId('m1');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final commands = <MethodCall>[];
+  final path = SipRecordingPath('/tmp/local-test.wav');
+
+  setUp(() {
+    final previous = LinphonePlatform.instance;
+    LinphonePlatform.instance = MethodChannelLinphone(
+      methods: methods,
+      nativeEvents: events,
+    );
+    commands.clear();
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      commands.add(call);
+      return switch (call.method) {
+        'getManagedCapabilities' => [
+          'multiCall',
+          'conference',
+          'futureVendorOnly',
+        ],
+        'dialCall' => first.value,
+        'createConference' => mixer.value,
+        'getCalls' => [
+          {
+            'id': first.value,
+            'direction': 'outgoing',
+            'state': 'StreamsRunning',
+            'remoteUri': 'sip:101@example.test',
+            'remoteDisplayName': 'Lab peer',
+            'conferenceId': mixer.value,
+          },
+        ],
+        'getAudioDevices' => [
+          {'id': 'usb', 'name': 'USB', 'canRecord': true, 'canPlay': true},
+        ],
+        _ => null,
+      };
+    });
+    messenger.setMockMethodCallHandler(eventControl, (_) async => null);
+    addTearDown(() {
+      LinphonePlatform.instance = previous;
+      messenger.setMockMethodCallHandler(methods, null);
+      messenger.setMockMethodCallHandler(eventControl, null);
+    });
+  });
+
+  test('typed IDs and values map to one stable native contract', () async {
+    expect(await sip.getManagedCapabilities(), {
+      SipCapability.multiCall,
+      SipCapability.conference,
+    });
+    expect(
+      await sip.dialCall(
+        Uri.parse('sip:101@example.test'),
+        recordFilePath: path,
+      ),
+      first,
+    );
+    await sip.answerCall(second);
+    await sip.rejectCall(second);
+    await sip.holdCall(first);
+    await sip.resumeCall(first);
+    await sip.sendDtmf(first, SipDtmfTone.star);
+    await sip.transferCall(first, Uri.parse('sips:103@example.test'));
+    await sip.transferCallToCall(first, second);
+    await sip.setDoNotDisturb(true);
+    await sip.startRecording(first, path);
+    await sip.stopRecording(first);
+    expect(await sip.createConference([first, second]), mixer);
+    await sip.addConferenceCall(mixer, second);
+    await sip.removeConferenceCall(mixer, first);
+    await sip.endConference(mixer);
+    await sip.hangUpCall(first);
+    await sip.setAudioDevices(outputId: const SipAudioDeviceId('usb'));
+    expect(commands.map((entry) => [entry.method, entry.arguments]), [
+      ['getManagedCapabilities', null],
+      [
+        'dialCall',
+        {
+          'uri': 'sip:101@example.test',
+          'recordFilePath': '/tmp/local-test.wav',
+        },
+      ],
+      [
+        'answerCall',
+        {'callId': 'c2'},
+      ],
+      [
+        'rejectCall',
+        {'callId': 'c2'},
+      ],
+      [
+        'holdCall',
+        {'callId': 'c1'},
+      ],
+      [
+        'resumeCall',
+        {'callId': 'c1'},
+      ],
+      [
+        'sendDtmf',
+        {'callId': 'c1', 'tone': '*'},
+      ],
+      [
+        'transferCall',
+        {'callId': 'c1', 'uri': 'sips:103@example.test'},
+      ],
+      [
+        'transferCallToCall',
+        {'callId': 'c1', 'targetCallId': 'c2'},
+      ],
+      [
+        'setDoNotDisturb',
+        {'enabled': true},
+      ],
+      [
+        'startRecording',
+        {'callId': 'c1', 'filePath': '/tmp/local-test.wav'},
+      ],
+      [
+        'stopRecording',
+        {'callId': 'c1'},
+      ],
+      [
+        'createConference',
+        {
+          'callIds': ['c1', 'c2'],
+        },
+      ],
+      [
+        'addConferenceCall',
+        {'conferenceId': 'm1', 'callId': 'c2'},
+      ],
+      [
+        'removeConferenceCall',
+        {'conferenceId': 'm1', 'callId': 'c1'},
+      ],
+      [
+        'endConference',
+        {'conferenceId': 'm1'},
+      ],
+      [
+        'hangUpCall',
+        {'callId': 'c1'},
+      ],
+      [
+        'setAudioDevices',
+        {'outputId': 'usb'},
+      ],
+    ]);
+  });
+
+  test(
+    'typed snapshots and events preserve stable IDs and caller identity',
+    () async {
+      final call = (await sip.getCalls()).single;
+      expect(call.id, first);
+      expect(call.phase, SipCallPhase.mediaRunning);
+      expect(call.direction, SipCallDirection.outgoing);
+      expect(call.remoteUri, Uri.parse('sip:101@example.test'));
+      expect(call.remoteDisplayName, 'Lab peer');
+      expect(call.conferenceId, mixer);
+      final device = (await sip.getAudioDevices()).single;
+      expect(device.id, const SipAudioDeviceId('usb'));
+      expect(device.canPlay, isTrue);
+
+      final event = sip.events.first;
+      await Future<void>.delayed(Duration.zero);
+      await messenger.handlePlatformMessage(
+        events.name,
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'kind': 'call',
+          'state': 'FutureNativeState',
+          'callId': 'c1',
+          'conferenceId': 'm1',
+          'remoteUri': 'sip:101@example.test',
+        }),
+        (_) {},
+      );
+      final received = await event;
+      expect(received.state, 'FutureNativeState');
+      expect(received.callPhase, SipCallPhase.unknown);
+      expect(received.callId, first);
+      expect(received.conferenceId, mixer);
+      expect(received.remoteUri, call.remoteUri);
+    },
+  );
+
+  test(
+    'invalid input is rejected before crossing the method channel',
+    () async {
+      expect(() => SipRecordingPath('not-absolute.wav'), throwsArgumentError);
+      await expectLater(
+        sip.createConference([first, first]),
+        throwsArgumentError,
+      );
+      await expectLater(
+        sip.dialCall(Uri.parse('https://example.test')),
+        throwsArgumentError,
+      );
+      await expectLater(
+        sip.transferCallToCall(first, first),
+        throwsArgumentError,
+      );
+      await expectLater(sip.setAudioDevices(), throwsArgumentError);
+      expect(commands, isEmpty);
+    },
+  );
+
+  test(
+    'older adapters report unsupported groups, not simulated success',
+    () async {
+      messenger.setMockMethodCallHandler(methods, null);
+      expect(await sip.getManagedCapabilities(), isEmpty);
+      await expectLater(
+        sip.createConference([first, second]),
+        throwsA(isA<MissingPluginException>()),
+      );
+    },
+  );
+}

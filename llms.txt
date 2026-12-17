@@ -1,0 +1,12 @@
+# Linphone SDK Flutter
+
+> Unofficial federated Flutter plugin for managed foreground SIP audio. One dependency, with a platform adapter selected by Flutter.
+
+- [App-facing package index](packages/linphone_sdk_flutter/llms.txt): documentation included in the package archive.
+- [Build a softphone](packages/linphone_sdk_flutter/doc/SOFTPHONE.md): registration, per-call controls, DND, recording, local conference and transfer.
+- [Managed public API](packages/linphone_sdk_flutter/doc/MANAGED-API.md): contract, capability checks and error handling.
+- [Validation status](docs/VALIDATION.md): actual evidence and open verification gates.
+
+Prefer the managed facade for app work. Do not start a second Core, poll
+iterate(), or use expert bindings to bypass missing managed capabilities.
+No publication or native runtime coverage should be inferred from this index.

@@ -35,3 +35,13 @@ javac --release 17 -Werror -Xlint:all -cp "$classpath" -d "$work/classes" \
     "$root/tool/VerifyAndroidPublicSdk.java"
 java -cp "$work/classes:$classpath" \
     dev.riaz.linphone_sdk_flutter_android.VerifyAndroidPublicSdk "$work/signatures.tsv"
+
+# The managed fixture uses Java SDK interfaces only. No native code, live
+# accounts, device installation or SIP traffic is involved.
+javac --release 17 -Werror -Xlint:all -cp "$work/classes:$classpath" -d "$work/classes" \
+    "$src/ManagedRecordingWav.java" "$src/LinphoneSipEngine.java" \
+    "$root/tool/VerifyManagedRecordingWav.java" "$root/tool/VerifyManagedSipEngine.java"
+java -cp "$work/classes:$classpath" \
+    dev.riaz.linphone_sdk_flutter_android.VerifyManagedRecordingWav
+java -cp "$work/classes:$classpath" \
+    dev.riaz.linphone_sdk_flutter_android.VerifyManagedSipEngine

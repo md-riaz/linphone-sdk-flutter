@@ -40,6 +40,15 @@ unsanitized SIP logs in this repository.
 | Second call, unregister, shutdown and restart | No stale state; registration and call flow work again |
 | TLS certificate validation | Trusted endpoint works; invalid hostname or untrusted certificate is rejected without bypass |
 
+Repeat the managed flow with `flutter run -d <device-id> -t lib/managed_softphone.dart`.
+Prove addressed hold/resume and DTMF, DND rejection of a new call without
+disconnecting the existing call, audio route changes, normal call WAV
+recording start/stop and playback of the resulting file, blind/attended
+transfer where supported by the test server, and conference merge, add, remove
+and end. Confirm selected participants can hear one another and failed merges
+do not silently disconnect unrelated calls. Conference-mix recording is
+outside this contract.
+
 Exercise the app using `LinphoneSdk` only. No Dart timer, raw handle, or manual
 `iterate()` is part of this test. Extra SDK features such as push and video
 need separate test coverage before being advertised. If comparing call sound

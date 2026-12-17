@@ -50,7 +50,7 @@ jobs:
       - run: flutter pub get
       - name: Build managed example
         working-directory: packages/linphone_sdk_flutter/example
-        run: flutter build apk --debug --target-platform android-arm64 --no-pub
+        run: flutter build apk --debug --target-platform android-arm64 --no-pub -t lib/managed_softphone.dart
       - name: Build the no-SIP public SDK smoke
         working-directory: packages/linphone_sdk_flutter/example
         run: flutter build apk --debug --target-platform android-arm64 --no-pub -t lib/android_sdk_smoke.dart

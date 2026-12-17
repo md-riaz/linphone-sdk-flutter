@@ -26,7 +26,10 @@ class NativePackagingTest(unittest.TestCase):
             root = Path(work)
             plugin = ROOT / "packages/linphone_sdk_flutter_windows/windows/CMakeLists.txt"
             write(root, "plugin/CMakeLists.txt", plugin.read_text())
-            write(root, "plugin/linphone_sdk.cmake", 'set(_linphone_windows_prefix "${CMAKE_SOURCE_DIR}/sdk")\n')
+            write(root, "plugin/linphone_sdk.cmake", '''
+set(_linphone_windows_prefix "${CMAKE_SOURCE_DIR}/sdk")
+set(_linphone_windows_bctoolbox "${_linphone_windows_prefix}/lib/bctoolbox.lib")
+''')
             write(root, "plugin/linphone_sdk_flutter_windows_plugin.cpp", "int fake_plugin;\n")
             write(root, "plugin/include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h")
             write(root, "runner.cc", "int main() { return 0; }\n")
@@ -42,6 +45,7 @@ endfunction()
 set(MSVC TRUE)
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_VS_PLATFORM_NAME x64)
+set(CMAKE_FIND_LIBRARY_SUFFIXES .lib)
 add_subdirectory(plugin)
 """)
             resources = {
@@ -54,6 +58,7 @@ add_subdirectory(plugin)
             for path, contents in resources.items():
                 write(root, "sdk/" + path, contents)
             write(root, "sdk/share/doc/linphone-sdk/LICENSE.md", "fixture license")
+            write(root, "sdk/lib/bctoolbox.lib", "fixture import library")
             build = root / "build"
             run("cmake", "-S", str(root), "-B", str(build))
             run("cmake", "--install", str(build), "--component", "Runtime")

@@ -3,16 +3,31 @@ package dev.riaz.linphone_sdk_flutter_android;
 import android.content.Context;
 import android.os.Handler;
 
+import java.io.File;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+
 import org.linphone.core.Account;
 import org.linphone.core.AccountParams;
 import org.linphone.core.Address;
 import org.linphone.core.AuthInfo;
+import org.linphone.core.AudioDevice;
 import org.linphone.core.Call;
 import org.linphone.core.CallParams;
+import org.linphone.core.Conference;
+import org.linphone.core.ConferenceParams;
 import org.linphone.core.Core;
 import org.linphone.core.CoreListenerStub;
 import org.linphone.core.Factory;
 import org.linphone.core.GlobalState;
+import org.linphone.core.Reason;
 import org.linphone.core.RegistrationState;
 import org.linphone.core.TransportType;
 import org.linphone.core.VideoActivationPolicy;
@@ -20,7 +35,13 @@ import org.linphone.core.VideoActivationPolicy;
 /** Access only on the owning Android looper, including SDK callbacks. */
 final class LinphoneSipEngine {
     interface Listener {
-        void stateChanged(String kind, String state);
+        void stateChanged(String kind, String state, String id, String remoteUri, String remoteDisplayName);
+        default void stateChanged(String kind, String state, String id) {
+            stateChanged(kind, state, id, null, null);
+        }
+        default void stateChanged(String kind, String state) {
+            stateChanged(kind, state, null, null, null);
+        }
     }
 
     static final class Failure extends RuntimeException {
@@ -34,6 +55,9 @@ final class LinphoneSipEngine {
     }
 
     private static final long UNREGISTER_TIMEOUT_MS = 8000L;
+    private static final int MAX_CALLS = 8;
+    // Never expose SDK memory addresses or reuse a public ID after shutdown.
+    private static final AtomicLong NEXT_ID = new AtomicLong(1L);
 
     private final Context context;
     private final Handler worker;
@@ -42,6 +66,12 @@ final class LinphoneSipEngine {
     private boolean ownershipFenced;
     private Account account;
     private Account retiring;
+    private final Map<Long, String> callIds = new HashMap<>();
+    private final Set<Long> dndCalls = new HashSet<>();
+    private final Map<Long, File> recordings = new HashMap<>();
+    private boolean doNotDisturb;
+    private Conference conference;
+    private String conferenceId;
     private final Runnable expireRetiring = this::clearRetiring;
 
     LinphoneSipEngine(Context context, Handler worker, Listener listener) {
@@ -67,9 +97,33 @@ final class LinphoneSipEngine {
 
         @Override public void onCallStateChanged(
                 Core source, Call call, Call.State state, String message) {
-            if (source.getNativePointer() == pointer(core)) {
-                listener.stateChanged("call", state.name());
+            if (source.getNativePointer() != pointer(core) || ownershipFenced) return;
+            long pointer = call.getNativePointer();
+            if (doNotDisturb && isIncomingRinging(state) && dndCalls.add(pointer)) {
+                // Do not reenter the SIP engine while it dispatches a callback.
+                worker.post(() -> declineDoNotDisturb(source, call));
             }
+            if (!dndCalls.contains(pointer)) {
+                emitCall(listener, call, state.name());
+            }
+            if (state == Call.State.Released) {
+                dndCalls.remove(pointer);
+                File output = recordings.remove(pointer);
+                if (output != null) {
+                    // SDK closes the recorder with the call's media stream.
+                    listener.stateChanged("recording", ManagedRecordingWav.isFinalized(output) ? "Stopped" : "Failed",
+                            idFor(call));
+                }
+                callIds.remove(pointer);
+            }
+        }
+
+        @Override public void onConferenceStateChanged(
+                Core source, Conference changed, Conference.State state) {
+            if (source.getNativePointer() != pointer(core) || !ownsConference(changed)) return;
+            listener.stateChanged("conference", state.name(), conferenceId);
+            if (state == Conference.State.Deleted || state == Conference.State.Terminated
+                    || state == Conference.State.CreationFailed) clearConference();
         }
     };
 
@@ -81,8 +135,20 @@ final class LinphoneSipEngine {
         } else {
             target.stateChanged("registration", RegistrationState.None.name());
         }
-        Call call = activeCall();
-        target.stateChanged("call", call == null ? Call.State.Idle.name() : call.getState().name());
+        if (activeCall() == null) {
+            target.stateChanged("call", Call.State.Idle.name());
+        } else {
+            for (Call call : core.getCalls()) {
+                if (isLive(call)) emitCall(target, call, call.getState().name());
+            }
+        }
+        if (conference != null) {
+            target.stateChanged("conference", conference.getState().name(), conferenceId);
+        }
+        for (long pointer : recordings.keySet()) {
+            String id = callIds.get(pointer);
+            if (id != null) target.stateChanged("recording", "Started", id);
+        }
     }
 
     void register(String identityValue, String registrarValue, String username,
@@ -179,29 +245,420 @@ final class LinphoneSipEngine {
         listener.stateChanged("registration", RegistrationState.None.name());
     }
 
+    List<String> getManagedCapabilities() {
+        return Arrays.asList("multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer");
+    }
+
+    List<Map<String, String>> getCalls() {
+        List<Map<String, String>> calls = new ArrayList<>();
+        if (core == null || ownershipFenced) return calls;
+        for (Call call : core.getCalls()) {
+            if (!isLive(call)) continue;
+            Map<String, String> info = new HashMap<>();
+            info.put("id", idFor(call));
+            info.put("state", call.getState().name());
+            info.put("direction", call.getDir() == Call.Dir.Incoming ? "incoming" : "outgoing");
+            if (ownsConference(call.getConference())) info.put("conferenceId", conferenceId);
+            Address remote = call.getRemoteAddress();
+            if (remote != null) {
+                String uri = remoteUri(remote);
+                if (uri != null) info.put("remoteUri", uri);
+                String displayName = remote.getDisplayName();
+                if (displayName != null) info.put("remoteDisplayName", displayName);
+            }
+            calls.add(info);
+        }
+        return calls;
+    }
+
     void dial(String uri) {
+        ensureNoCall(); // The original single-call method keeps its behavior.
+        dialCall(uri, null);
+    }
+
+    String dialCall(String uri, String recordFilePath) {
         if (account == null || account.getState() != RegistrationState.Ok) {
             throw new Failure("NOT_REGISTERED", "Wait for SIP registration to succeed.");
         }
-        ensureNoCall();
-        Address destination = parseAddress(Factory.instance(), uri, true);
-        core.setMicEnabled(true);
-        if (core.inviteAddressWithParams(destination, audioParams(null)) == null) {
-            throw new Failure("SDK_REJECTED", "The SDK could not start the call.");
+        if (core.getCalls().length >= MAX_CALLS) {
+            throw new Failure("CALL_LIMIT", "The maximum number of SIP calls is active.");
         }
+        Address destination = parseAddress(Factory.instance(), uri, true);
+        CallParams params = audioParams(null);
+        armRecording(params, recordFilePath);
+        if (activeCall() == null) core.setMicEnabled(true);
+        Call call = core.inviteAddressWithParams(destination, params);
+        if (call == null) throw new Failure("SDK_REJECTED", "The SDK could not start the call.");
+        return idFor(call);
     }
 
     void answer() {
-        Call call = requireCall();
-        if (call.getState() != Call.State.IncomingReceived) {
-            throw new Failure("CALL_NOT_RINGING", "There is no incoming call to answer.");
+        accept(requireCall(), null);
+    }
+
+    void answerCall(String callId, String recordFilePath) {
+        accept(requireCall(callId), recordFilePath);
+    }
+
+    private void accept(Call call, String recordFilePath) {
+        requireIncoming(call);
+        CallParams params = audioParams(call);
+        armRecording(params, recordFilePath);
+        boolean anotherLiveCall = false;
+        for (Call other : core.getCalls()) {
+            if (other.getNativePointer() != call.getNativePointer() && isLive(other)) {
+                anotherLiveCall = true;
+                break;
+            }
         }
-        core.setMicEnabled(true);
-        check(call.acceptWithParams(audioParams(call)), "The SDK could not answer the call.");
+        if (!anotherLiveCall) core.setMicEnabled(true);
+        check(call.acceptWithParams(params), "The SDK could not answer the call.");
+    }
+
+    void rejectCall(String callId) {
+        Call call = requireCall(callId);
+        requireIncoming(call);
+        check(call.decline(Reason.Declined), "The SDK could not reject the call.");
     }
 
     void hangUp() {
         check(requireCall().terminate(), "The SDK could not end the call.");
+    }
+
+    void hangUpCall(String callId) {
+        check(requireCall(callId).terminate(), "The SDK could not end the call.");
+    }
+
+    void holdCall(String callId) {
+        Call call = requireCall(callId);
+        if (call.getState() != Call.State.StreamsRunning || call.getConference() != null) {
+            throw new Failure("INVALID_CALL_STATE", "Only an active standalone call can be held.");
+        }
+        requireNoRecording(call);
+        check(call.pause(), "The SDK could not hold the call.");
+    }
+
+    void resumeCall(String callId) {
+        Call call = requireCall(callId);
+        if (call.getState() != Call.State.Paused || call.getConference() != null) {
+            throw new Failure("INVALID_CALL_STATE", "Only a locally held standalone call can resume.");
+        }
+        check(call.resume(), "The SDK could not resume the call.");
+    }
+
+    void sendDtmf(String callId, String tone) {
+        if (tone.length() != 1 || "0123456789*#ABCD".indexOf(tone.charAt(0)) < 0) {
+            throw new Failure("INVALID_ARGUMENT", "DTMF is one digit, *, #, or A-D.");
+        }
+        Call call = requireCall(callId);
+        requireStreaming(call);
+        check(call.sendDtmf(tone.charAt(0)), "The SDK could not send the DTMF tone.");
+    }
+
+    void transferCall(String callId, String uri) {
+        Call call = requireTransferLeg(callId);
+        Address destination = parseAddress(Factory.instance(), uri, true);
+        check(call.transferTo(destination), "The SDK could not request the blind transfer.");
+    }
+
+    void transferCallToCall(String callId, String targetCallId) {
+        if (callId.equals(targetCallId)) {
+            throw new Failure("INVALID_ARGUMENT", "Transfer between two different established calls.");
+        }
+        Call call = requireTransferLeg(callId);
+        Call target = requireTransferLeg(targetCallId);
+        check(call.transferToAnother(target), "The SDK could not request the attended transfer.");
+    }
+
+    private Call requireTransferLeg(String callId) {
+        Call call = requireCall(callId);
+        Call.State state = call.getState();
+        if ((state != Call.State.StreamsRunning && state != Call.State.Paused)
+                || call.getConference() != null) {
+            throw new Failure("INVALID_CALL_STATE", "Transfer requires an established standalone call.");
+        }
+        requireNoRecording(call);
+        return call;
+    }
+
+    void setDoNotDisturb(boolean enabled) {
+        // The plugin's private Core only. Do not touch Android system DND.
+        if (core != null && !ownershipFenced) core.disableCallRinging(enabled);
+        doNotDisturb = enabled;
+    }
+
+    private void declineDoNotDisturb(Core source, Call call) {
+        if (source.getNativePointer() != pointer(core) || ownershipFenced) return;
+        long pointer = call.getNativePointer();
+        if (!dndCalls.contains(pointer) || !isIncomingRinging(call.getState())) return;
+        boolean succeeded = false;
+        try {
+            succeeded = call.decline(Reason.DoNotDisturb) == 0;
+        } catch (RuntimeException | LinkageError ignored) {
+            // Do not let a failed vendor operation terminate the owner Looper.
+        } finally {
+            if (!succeeded && dndCalls.remove(pointer)) {
+                emitCall(listener, call, "DndRejectFailed");
+            }
+        }
+    }
+
+    void startRecording(String callId, String filePath) {
+        Call call = requireCall(callId);
+        requireStreaming(call);
+        if (call.getConference() != null) {
+            throw new Failure("INVALID_CALL_STATE", "Use a standalone call for this recording API.");
+        }
+        if (sdkReportsRecording(call) || recordings.containsKey(call.getNativePointer())) {
+            throw new Failure("RECORDING_ACTIVE", "This call is already recording.");
+        }
+        File output = recordingFile(filePath);
+        CallParams params = call.getCurrentParams();
+        if (params == null || !output.getPath().equals(params.getRecordFile())) {
+            throw new Failure("RECORDING_NOT_ARMED", "Use this recording path when dialing or answering.");
+        }
+        // Exclusively reserve a new file. Liblinphone accepts an empty WAV as
+        // a new output; existing user recordings must never be overwritten.
+        try {
+            if (!output.createNewFile()) {
+                throw new Failure("RECORDING_FILE_EXISTS", "Choose a new recording file.");
+            }
+        } catch (IOException e) {
+            throw new Failure("RECORDING_PATH", "The recording file could not be created.");
+        }
+        try {
+            call.startRecording();
+            if (!sdkReportsRecording(call)) {
+                call.stopRecording();
+                throw new Failure("RECORDING_FAILED", "The SDK did not start the audio recorder.");
+            }
+            recordings.put(call.getNativePointer(), output);
+        } catch (RuntimeException | LinkageError failure) {
+            if (output.length() == 0) output.delete();
+            throw failure;
+        }
+        listener.stateChanged("recording", "Started", callId);
+    }
+
+    void stopRecording(String callId) {
+        Call call = requireCall(callId);
+        long pointer = call.getNativePointer();
+        File output = recordings.get(pointer);
+        if (output == null) {
+            throw new Failure("NO_RECORDING", "This call is not recording.");
+        }
+        call.stopRecording();
+        if (sdkReportsRecording(call)) {
+            throw new Failure("RECORDING_FAILED", "The SDK did not stop the audio recorder.");
+        }
+        recordings.remove(pointer);
+        if (!ManagedRecordingWav.isFinalized(output)) {
+            listener.stateChanged("recording", "Failed", callId);
+            throw new Failure("RECORDING_EMPTY", "The SDK did not produce a finalized audio recording.");
+        }
+        listener.stateChanged("recording", "Stopped", callId);
+    }
+
+    private static void armRecording(CallParams params, String filePath) {
+        if (filePath == null) return;
+        File file = recordingFile(filePath);
+        if (file.exists()) throw new Failure("RECORDING_FILE_EXISTS", "Choose a new recording file.");
+        params.setRecordFile(file.getPath());
+    }
+
+    private static File recordingFile(String filePath) {
+        File supplied = new File(filePath);
+        if (!supplied.isAbsolute() || !filePath.endsWith(".wav")
+                || filePath.indexOf('\0') >= 0) {
+            throw new Failure("RECORDING_PATH", "Use an absolute local .wav recording path.");
+        }
+        try {
+            File rawParent = supplied.getParentFile();
+            File parent = rawParent == null ? null : rawParent.getCanonicalFile();
+            File file = new File(parent, supplied.getName());
+            // The pinned writer recognizes WAV only if the first ".wav"
+            // substring in the entire path is its final four characters.
+            String canonicalPath = file.getPath();
+            if (canonicalPath.indexOf(".wav") != canonicalPath.length() - 4
+                    || parent == null || !file.equals(file.getCanonicalFile())
+                    || !parent.isDirectory() || !parent.canWrite() || file.isDirectory()) {
+                throw new Failure("RECORDING_PATH", "Use a writable, canonical local recording path.");
+            }
+            return file;
+        } catch (IOException e) {
+            throw new Failure("RECORDING_PATH", "The recording path is not valid.");
+        }
+    }
+
+    String createConference(List<String> callIds) {
+        if (conference != null) {
+            throw new Failure("CONFERENCE_ACTIVE", "End the current local conference first.");
+        }
+        if (callIds.size() < 2 || callIds.size() > MAX_CALLS
+                || new HashSet<>(callIds).size() != callIds.size()) {
+            throw new Failure("INVALID_ARGUMENT", "Choose at least two distinct current calls.");
+        }
+        List<Call> selected = new ArrayList<>();
+        for (String id : callIds) selected.add(requireConferenceLeg(id));
+        ConferenceParams params = core.createConferenceParams(null);
+        if (params == null) throw new Failure("SDK_REJECTED", "The SDK could not configure a conference.");
+        params.setAudioEnabled(true);
+        params.setVideoEnabled(false);
+        params.setLocalParticipantEnabled(true);
+        Conference candidate = core.createConferenceWithParams(params);
+        if (candidate == null) throw new Failure("SDK_REJECTED", "The SDK could not create a conference.");
+        final String id = "conference-" + NEXT_ID.getAndIncrement();
+        conference = candidate;
+        conferenceId = id;
+        List<Call> added = new ArrayList<>();
+        try {
+            for (Call call : selected) {
+                check(candidate.addParticipant(call), "The SDK could not add a call to the conference.");
+                added.add(call);
+            }
+            if (!candidate.isIn()) check(candidate.enter(), "The SDK could not join the local mixer.");
+            if (candidate.getState() == Conference.State.CreationFailed || conference == null) {
+                throw new Failure("SDK_REJECTED", "The SDK could not activate the conference.");
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            // Roll back admitted legs before terminating an empty failed mixer.
+            // A failed rollback leaves the mixer exposed through conference events.
+            rollbackConference(candidate, added);
+            throw failure;
+        }
+        listener.stateChanged("conference", candidate.getState().name(), id);
+        return id;
+    }
+
+    private void rollbackConference(Conference candidate, List<Call> added) {
+        boolean empty = true;
+        for (int i = added.size() - 1; i >= 0; --i) {
+            try {
+                if (removeConferenceLeg(candidate, added.get(i)) != 0) empty = false;
+            } catch (RuntimeException | LinkageError ignored) {
+                empty = false;
+            }
+        }
+        if (empty) {
+            try {
+                if (candidate.terminate() != 0 && ownsConference(candidate)) {
+                    listener.stateChanged("conference", "RollbackFailed", conferenceId);
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+                if (ownsConference(candidate)) listener.stateChanged("conference", "RollbackFailed", conferenceId);
+            }
+        } else if (ownsConference(candidate)) {
+            listener.stateChanged("conference", "RollbackFailed", conferenceId);
+        }
+    }
+
+    void addConferenceCall(String id, String callId) {
+        Conference current = requireConference(id);
+        check(current.addParticipant(requireConferenceLeg(callId)),
+                "The SDK could not add the call to the conference.");
+        if (ownsConference(current)) listener.stateChanged("conference", current.getState().name(), id);
+    }
+
+    void removeConferenceCall(String id, String callId) {
+        Conference current = requireConference(id);
+        Call call = requireCall(callId);
+        if (!ownsConference(call.getConference())) {
+            throw new Failure("INVALID_CALL_STATE", "This call is not part of that conference.");
+        }
+        check(removeConferenceLeg(current, call), "The SDK could not remove the call from the conference.");
+        if (ownsConference(current)) listener.stateChanged("conference", current.getState().name(), id);
+    }
+
+    // Despite being deprecated, this exact pinned SDK overload disambiguates
+    // participants by call session rather than only by peer SIP address.
+    @SuppressWarnings("deprecation")
+    private static int removeConferenceLeg(Conference conference, Call call) {
+        return conference.removeParticipant(call);
+    }
+
+    private void requireNoRecording(Call call) {
+        if (recordings.containsKey(call.getNativePointer()) || sdkReportsRecording(call)) {
+            throw new Failure("RECORDING_ACTIVE", "Stop recording before changing this call's media.");
+        }
+    }
+
+    private static boolean sdkReportsRecording(Call call) {
+        CallParams params = call.getParams();
+        return params != null && params.isRecording();
+    }
+
+    void endConference(String id) {
+        check(requireConference(id).terminate(), "The SDK could not end the conference.");
+    }
+
+    private Call requireConferenceLeg(String id) {
+        Call call = requireCall(id);
+        Call.State state = call.getState();
+        if ((state != Call.State.StreamsRunning && state != Call.State.Paused)
+                || call.getConference() != null || recordings.containsKey(call.getNativePointer())
+                || sdkReportsRecording(call)) {
+            throw new Failure("INVALID_CALL_STATE",
+                    "Join active or locally held standalone calls only, after stopping any recording.");
+        }
+        return call;
+    }
+
+    private Conference requireConference(String id) {
+        if (conference == null || !id.equals(conferenceId)) {
+            throw new Failure("NO_CONFERENCE", "This local conference no longer exists.");
+        }
+        return conference;
+    }
+
+    private boolean ownsConference(Conference changed) {
+        return changed != null && conference != null
+                && changed.getNativePointer() == conference.getNativePointer();
+    }
+
+    private void clearConference() {
+        conference = null;
+        conferenceId = null;
+    }
+
+    List<Map<String, Object>> getAudioDevices() {
+        List<Map<String, Object>> result = new ArrayList<>();
+        if (core == null || ownershipFenced) return result;
+        Set<String> seen = new HashSet<>();
+        for (AudioDevice device : core.getExtendedAudioDevices()) {
+            if (!seen.add(device.getId())) continue;
+            Map<String, Object> item = new HashMap<>();
+            item.put("id", device.getId());
+            item.put("name", device.getDeviceName());
+            item.put("canRecord", device.hasCapability(AudioDevice.Capabilities.CapabilityRecord));
+            item.put("canPlay", device.hasCapability(AudioDevice.Capabilities.CapabilityPlay));
+            result.add(item);
+        }
+        return result;
+    }
+
+    void setAudioDevices(String inputId, String outputId) {
+        if (core == null || ownershipFenced) throw new Failure("SDK_UNAVAILABLE", "Start the SIP Core first.");
+        if (inputId == null && outputId == null) {
+            throw new Failure("INVALID_ARGUMENT", "Specify a microphone or speaker device ID.");
+        }
+        AudioDevice input = findAudioDevice(inputId, AudioDevice.Capabilities.CapabilityRecord);
+        AudioDevice output = findAudioDevice(outputId, AudioDevice.Capabilities.CapabilityPlay);
+        if (input != null) {
+            core.setDefaultInputAudioDevice(input);
+            if (activeCall() != null) core.setInputAudioDevice(input);
+        }
+        if (output != null) {
+            core.setDefaultOutputAudioDevice(output);
+            if (activeCall() != null) core.setOutputAudioDevice(output);
+        }
+    }
+
+    private AudioDevice findAudioDevice(String id, AudioDevice.Capabilities capability) {
+        if (id == null) return null;
+        for (AudioDevice device : core.getExtendedAudioDevices()) {
+            if (id.equals(device.getId()) && device.hasCapability(capability)) return device;
+        }
+        throw new Failure("AUDIO_DEVICE_UNAVAILABLE", "The requested audio device is not available.");
     }
 
     void mute(boolean muted) {
@@ -210,8 +667,18 @@ final class LinphoneSipEngine {
     }
 
     void shutdown() {
+        Map<String, File> finalizeFiles = new HashMap<>();
+        for (Map.Entry<Long, File> entry : recordings.entrySet()) {
+            String id = callIds.get(entry.getKey());
+            if (id != null) finalizeFiles.put(id, entry.getValue());
+        }
         try {
             close();
+            for (Map.Entry<String, File> entry : finalizeFiles.entrySet()) {
+                listener.stateChanged("recording",
+                        ManagedRecordingWav.isFinalized(entry.getValue()) ? "Stopped" : "Failed",
+                        entry.getKey());
+            }
         } finally {
             listener.stateChanged("registration", RegistrationState.None.name());
             listener.stateChanged("call", Call.State.Idle.name());
@@ -224,6 +691,10 @@ final class LinphoneSipEngine {
         core = null;
         account = null;
         retiring = null;
+        callIds.clear();
+        dndCalls.clear();
+        recordings.clear();
+        clearConference();
         if (closing == null) {
             AndroidCoreOwnership.release(this);
             return;
@@ -261,11 +732,18 @@ final class LinphoneSipEngine {
             Factory factory = Factory.instance();
             starting = factory.createCoreWithConfig(factory.createConfig(null), context);
             core = starting;
+            if (!AndroidPublicSdkCatalog.SDK_VERSION.equals(starting.getVersion())) {
+                throw new Failure("SDK_VERSION_MISMATCH", "The loaded Android SDK does not match its pin.");
+            }
             starting.setAutoIterateEnabled(true);
             starting.setPushNotificationEnabled(false);
             starting.verifyServerCertificates(true);
             starting.verifyServerCn(true);
-            starting.setMaxCalls(1);
+            starting.setMaxCalls(MAX_CALLS);
+            starting.disableCallRinging(doNotDisturb);
+            // This facade mixes existing call legs on-device, without a SIP
+            // conference-factory server or a second SDK Core.
+            starting.getConfig().setString("misc", "conference_type", "local");
             starting.setVideoCaptureEnabled(false);
             starting.setVideoDisplayEnabled(false);
             VideoActivationPolicy video = factory.createVideoActivationPolicy();
@@ -295,12 +773,9 @@ final class LinphoneSipEngine {
 
     private Call activeCall() {
         if (core == null || ownershipFenced) return null;
-        for (Call call : core.getCalls()) {
-            Call.State state = call.getState();
-            if (state != Call.State.End && state != Call.State.Error && state != Call.State.Released) {
-                return call;
-            }
-        }
+        Call current = core.getCurrentCall();
+        if (current != null && isLive(current)) return current;
+        for (Call call : core.getCalls()) if (isLive(call)) return call;
         return null;
     }
 
@@ -308,6 +783,65 @@ final class LinphoneSipEngine {
         Call call = activeCall();
         if (call == null) throw new Failure("NO_CALL", "There is no active call.");
         return call;
+    }
+
+    private void emitCall(Listener target, Call call, String state) {
+        String uri = null;
+        String name = null;
+        try {
+            Address remote = call.getRemoteAddress();
+            if (remote != null) {
+                uri = remoteUri(remote);
+                name = remote.getDisplayName();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // Optional peer metadata can disappear during a terminal callback.
+        }
+        target.stateChanged("call", state, idFor(call), uri, name);
+    }
+
+    private static String remoteUri(Address remote) {
+        if (remote == null) return null;
+        Address clean = remote.clone();
+        if (clean == null) return null;
+        clean.setPassword(null);
+        return clean.asStringUriOnly();
+    }
+
+    private String idFor(Call call) {
+        return callIds.computeIfAbsent(call.getNativePointer(),
+                key -> "call-" + NEXT_ID.getAndIncrement());
+    }
+
+    private Call requireCall(String id) {
+        if (core != null && !ownershipFenced) {
+            for (Call call : core.getCalls()) {
+                if (isLive(call) && id.equals(idFor(call))) return call;
+            }
+        }
+        throw new Failure("NO_CALL", "This SIP call no longer exists.");
+    }
+
+    private boolean isLive(Call call) {
+        Call.State state = call.getState();
+        return !dndCalls.contains(call.getNativePointer()) && state != Call.State.Idle
+                && state != Call.State.End && state != Call.State.Error && state != Call.State.Released;
+    }
+
+    private static boolean isIncomingRinging(Call.State state) {
+        return state == Call.State.IncomingReceived || state == Call.State.IncomingEarlyMedia;
+    }
+
+    private static void requireIncoming(Call call) {
+        if (!isIncomingRinging(call.getState())) {
+            throw new Failure("CALL_NOT_RINGING", "There is no incoming call to answer or reject.");
+        }
+    }
+
+    private static void requireStreaming(Call call) {
+        if (call.getState() != Call.State.StreamsRunning) {
+            throw new Failure("INVALID_CALL_STATE", "Wait until this call has active media.");
+        }
     }
 
     private void ensureNoCall() {

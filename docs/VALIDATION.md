@@ -57,6 +57,30 @@ checks used production SIP services or credentials.
   hashes across adapters and generators. Build-only jobs are prepared, not
   evidence that the candidate was built on Apple or Windows.
 
+## Managed softphone facade candidate
+
+The facade, package docs, and manual softphone example are in place. Workspace
+analysis and 36 Dart/Flutter tests passed; three opt-in SDK/runtime tests were
+not rerun. Six invalid Dart type cases fail analysis as intended. Static wire
+checks cover 20 operations on Dart and all five adapter sources. The CMake
+fixture checks still pass.
+
+- Android: strict Java 17 target compilation against the checksum-verified
+  official 5.5.49 AAR, Android 36 and Flutter embedding. SDK-interface fixtures
+  cover addressed calls, DTMF, local DND and conference rollback/control.
+  WAV finalization fixtures passed.
+- Linux: native C++ object compiled against exact 5.5.49 and Flutter headers;
+  local path, WAV and state fixtures passed.
+- Windows: MinGW x64 C++ object compiled against pinned Flutter/SDK headers.
+  This is not a full MSVC Flutter build or runtime test.
+- iOS and macOS: Swift syntax checked and APIs compared to the exact shared
+  SDK wrapper. No Xcode build or device execution was performed.
+
+None of these checks validate real registration, conferencing media, DND
+responses from a live endpoint, transfers, recording audio, or audio routing
+on a device. The managed recorder is a fresh pre-armed WAV for one ordinary
+call; mixed conference recording is not part of this facade.
+
 Before publication, follow [the release checklist](RELEASE.md) and test all
 five supported hosts, including callback delivery and media with disposable
 test SIP accounts. No package has been published.

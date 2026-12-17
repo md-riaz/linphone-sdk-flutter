@@ -41,6 +41,17 @@ The managed facade owns startup and iteration. No Dart timer or
 engine. Commands completing means local acceptance, not remote SIP success.
 Default TLS protects signalling, not necessarily media.
 
+## Build a managed softphone
+
+Start with the [softphone recipe](docs/SOFTPHONE.md), the
+[typed API reference](docs/MANAGED-API.md), or the
+[agent documentation index](llms.txt). Run
+`flutter run -t lib/managed_softphone.dart` from the example directory to test
+capability discovery, multiple calls, recording, DND, transfer and local
+conferences with disposable SIP accounts. These are managed native
+integration targets, not claims of device verification.
+
+
 ## Architecture
 
 One app-facing dependency, one typed platform interface, one standalone Dart
@@ -58,10 +69,10 @@ The example does not require a state-management package.
 | `linphone_sdk_flutter_windows` | Windows desktop x64 adapter |
 | `linphone_sdk_flutter_linux` | Linux desktop adapter |
 
-The managed API covers one foreground SIP account and audio call at a time:
+The baseline managed API covers one foreground SIP account:
 register/unregister, dial/answer/hang up, mute and registration/call events.
 Video, push/CallKit, background ringing, call recording and transfers are not
-part of the managed API. Expert SDK access is separate. See individual adapter
+part of that baseline. Use capability discovery for extended managed features. Expert SDK access is separate. See individual adapter
 READMEs for prerequisites.
 
 ## Development and verification

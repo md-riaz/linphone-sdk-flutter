@@ -14,7 +14,8 @@ struct BridgeFailure: Error {
 // Liblinphone's iOS auto-iteration and Flutter channels run on the main thread.
 // Serialize core, account, and call operations there.
 final class LinphoneEngine {
-    var onStateChanged: ((String, String) -> Void)?
+    var onEvent: (([String: Any]) -> Void)?
+    private let controls = ManagedCallControls()
     private var core: Core?
     private var delegate: CoreDelegateStub?
     private var account: Account?
@@ -22,6 +23,17 @@ final class LinphoneEngine {
     private var pendingRemoval: Account?
     private var removalTimeout: DispatchWorkItem?
     private var generation = 0
+
+    init() {
+        controls.onEvent = { [weak self] event in self?.onEvent?(event) }
+    }
+
+    func manage(_ method: String, args: [String: Any]) throws -> Any? {
+        try controls.handle(
+            method, args: args, sdk: core,
+            dial: { try self.startCall(uri: $0, recordPath: $1) },
+            answer: { try self.answerCall($0, recordPath: $1) })
+    }
 
     func register(
         identity: String, registrar: String, username: String, password: String, transport: String
@@ -100,26 +112,43 @@ final class LinphoneEngine {
     }
 
     func dial(uri: String) throws {
+        guard core?.calls.isEmpty != false else {
+            throw BridgeFailure("CALL_ACTIVE", "Use dialCall to place a separate call.")
+        }
+        _ = try startCall(uri: uri, recordPath: nil)
+    }
+
+    private func startCall(uri: String, recordPath: String?) throws -> Call {
         guard let sdk = core, let account, [.Ok, .Refreshing].contains(account.state) else {
             throw BridgeFailure("NOT_REGISTERED", "Wait for successful SIP registration.")
         }
-        guard sdk.calls.isEmpty else {
-            throw BridgeFailure("CALL_ACTIVE", "Only one call can be active.")
-        }
         let target = try address(uri)
         let params = try audioParams(sdk, call: nil)
+        params.recordFile = recordPath
         sdk.micEnabled = true
-        guard sdk.inviteAddressWithParams(addr: target, params: params) != nil else {
+        guard let call = sdk.inviteAddressWithParams(addr: target, params: params) else {
             throw BridgeFailure("SDK_REJECTED", "Liblinphone could not start the call.")
         }
+        return call
     }
 
     func answer() throws {
-        guard let sdk = core, let call = sdk.calls.first(where: { $0.state == .IncomingReceived }) else {
+        guard let call = core?.calls.first(where: {
+            [.IncomingReceived, .IncomingEarlyMedia].contains($0.state)
+        }) else {
             throw BridgeFailure("CALL_NOT_RINGING", "There is no incoming call to answer.")
         }
+        try answerCall(call, recordPath: nil)
+    }
+
+    private func answerCall(_ call: Call, recordPath: String?) throws {
+        guard let sdk = core, [.IncomingReceived, .IncomingEarlyMedia].contains(call.state) else {
+            throw BridgeFailure("CALL_NOT_RINGING", "There is no incoming call to answer.")
+        }
+        let params = try audioParams(sdk, call: call)
+        params.recordFile = recordPath
         sdk.micEnabled = true
-        try call.acceptWithParams(params: audioParams(sdk, call: call))
+        try call.acceptWithParams(params: params)
     }
 
     func hangUp() throws {
@@ -132,10 +161,11 @@ final class LinphoneEngine {
         sdk.micEnabled = !muted
     }
 
-    func currentStates() -> [(String, String)] {
-        var states: [(String, String)] = []
-        if let account { states.append(("registration", String(describing: account.state))) }
-        if let call = core?.calls.first { states.append(("call", String(describing: call.state))) }
+    func currentStates() -> [[String: Any]] {
+        var states = controls.states(core)
+        if let account {
+            states.insert(["kind": "registration", "state": String(describing: account.state)], at: 0)
+        }
         return states
     }
 
@@ -152,6 +182,7 @@ final class LinphoneEngine {
         account = nil
         auth = nil
         pendingRemoval = nil
+        controls.reset()
     }
 
     private func ensureCore() throws -> Core {
@@ -162,10 +193,21 @@ final class LinphoneEngine {
         )
         let token = generation
         let listener = CoreDelegateStub(
-            onCallStateChanged: { [weak self] _, _, state, _ in
+            onCallStateChanged: { [weak self] sdk, call, state, _ in
+                let handle = { [weak self] in
+                    guard let self, self.generation == token else { return }
+                    self.controls.callState(sdk, call, state)
+                }
+                if Thread.isMainThread {
+                    handle()
+                } else {
+                    DispatchQueue.main.async(execute: handle)
+                }
+            },
+            onConferenceStateChanged: { [weak self] _, conference, state in
                 DispatchQueue.main.async {
                     guard let self, self.generation == token else { return }
-                    self.onStateChanged?("call", String(describing: state))
+                    self.controls.conferenceState(conference, state)
                 }
             },
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
@@ -173,7 +215,7 @@ final class LinphoneEngine {
                     guard let self, self.generation == token else { return }
                     let removing = self.pendingRemoval === changed
                     guard self.account === changed || removing else { return }
-                    self.onStateChanged?("registration", String(describing: state))
+                    self.onEvent?(["kind": "registration", "state": String(describing: state)])
                     if removing && (state == .Cleared || state == .Failed) {
                         self.finishRemoval()
                     }
@@ -191,7 +233,7 @@ final class LinphoneEngine {
             sdk.autoIterateEnabled = true
             sdk.callkitEnabled = false
             sdk.pushNotificationEnabled = false
-            sdk.maxCalls = 1
+            controls.configure(sdk)
             try sdk.start()
             sdk.verifyServerCertificates(yesno: true)
             sdk.verifyServerCn(yesno: true)

@@ -29,6 +29,15 @@ Confirm the run's head SHA. GitHub reruns keep the original SHA and ref, so
 start a fresh run instead of rerunning an old main-branch attempt. A hosted
 failure before job start is not a native build result.
 
+## Managed facade release scope
+
+The first release must demonstrate the public [managed softphone flow](SOFTPHONE.md)
+without using expert bindings: call control for addressed calls, DTMF, audio
+routing, local DND, explicit ordinary-call WAV recording, blind and attended
+transfer, and a local audio conference. Applications still own UI, persisted
+history, storage policy and background service integration. A capability
+advertisement or successful build is not a pass for a native behavior.
+
 ## Device and media sign-off
 
 Complete the [runtime protocol](RUNTIME-VERIFICATION.md) on all five targets
