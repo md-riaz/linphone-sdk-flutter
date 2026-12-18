@@ -1,16 +1,25 @@
 # Linphone SDK Flutter
 
-Unofficial Flutter plugin for SIP audio calling using
-[Liblinphone](https://www.linphone.org/en/liblinphone-voip-sdk/).
-The first release targets Android, iOS, Windows desktop, macOS and Linux
-together. Web and Windows UWP are not targeted. This checkout is for review;
-no package has been published by this project.
+[![pub.dev release candidate](https://img.shields.io/badge/pub.dev-5.5.49--rc.1-blue)](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.1)
+
+Unofficial, source-only Flutter plugin for foreground SIP audio using
+[Liblinphone](https://www.linphone.org/en/liblinphone-voip-sdk/). The published
+release candidate, **5.5.49-rc.1**, targets Android, iOS, Windows x64, macOS,
+and Linux. Web and Windows UWP are out of scope. A supported build target is
+not a claim of live device verification.
 
 ## Quick start
 
-Apps depend on one package, `linphone_sdk_flutter`; Flutter picks its endorsed
-adapter. Until the package is published, use the example in an authorized
-checkout. To use the managed API:
+Add only the app-facing package. Flutter selects its endorsed native adapter:
+
+```sh
+flutter pub add linphone_sdk_flutter:5.5.49-rc.1
+```
+
+Follow the [platform setup and troubleshooting guide](docs/GETTING-STARTED.md)
+before running your app. The wrapper uses the official Liblinphone 5.5.49 SDK;
+it does not rehost native SDK binaries. Start with a disposable SIP account
+and subscribe to events **before** calling register:
 
 ```dart
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
@@ -105,8 +114,9 @@ See the [validation status](docs/VALIDATION.md), the
 [SDK upgrade guide](docs/UPGRADING-SDK.md).
 
 The [release checklist](docs/RELEASE.md) differentiates code, build and live
-audio validation. No package should be released until **all five platforms**
-meet it.
+audio validation. Stable publication requires runtime sign-off on **all five platforms**.
+The [published RC](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.1)
+is available for testing and is not a stable release.
 
 ## License and provenance
 
