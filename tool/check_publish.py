@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate Linphone Flutter release packages without uploading."""
 from pathlib import Path, PurePosixPath
+from sync_release_version import release
 import argparse
 import json
 import os
@@ -17,7 +18,9 @@ ORDER = tuple(BASE + p for p in (
 ))
 COMMON = {"pubspec.yaml", "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md"}
 REQUIRED = {
-    BASE: {"example/pubspec.yaml", "example/lib/main.dart", "example/lib/android_sdk_smoke.dart"},
+    BASE: {"example/pubspec.yaml", "example/lib/main.dart", "example/lib/android_sdk_smoke.dart",
+           "example/lib/managed_softphone.dart", "doc/MANAGED-API.md", "doc/SOFTPHONE.md",
+           "doc/managed-contract.json", "llms.txt"},
     BASE + "_android": {"android/build.gradle.kts", "android/consumer-rules.pro",
                         "android/src/main/assets/linphone_sdk_flutter_android/public-sdk-catalog.json"},
     BASE + "_ios": {"ios/linphone_sdk_flutter_ios/Package.swift"},
@@ -133,7 +136,7 @@ def check_consumer(flutter, directory):
     (app / "pubspec.yaml").write_text(
         "name: linphone_release_consumer\npublish_to: none\nenvironment:\n"
         "  sdk: '>=3.14.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n"
-        f"  {BASE}: ^0.1.0\n"
+        f"  {BASE}: '{release()[1]}'\n"
     )
     (app / "pubspec_overrides.yaml").write_text(
         "dependency_overrides:\n" + "".join(

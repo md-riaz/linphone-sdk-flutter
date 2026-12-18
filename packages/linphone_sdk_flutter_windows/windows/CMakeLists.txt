@@ -19,7 +19,8 @@ add_library(${PLUGIN_NAME} SHARED
   include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h
 )
 apply_standard_settings(${PLUGIN_NAME})
-target_compile_features(${PLUGIN_NAME} PRIVATE cxx_std_17)
+# Flutter 3.50's Windows client wrapper streams unique_ptr details (C++20).
+target_compile_features(${PLUGIN_NAME} PRIVATE cxx_std_20)
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL NOMINMAX)
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -27,7 +28,14 @@ target_include_directories(${PLUGIN_NAME} INTERFACE
 target_include_directories(${PLUGIN_NAME} SYSTEM PRIVATE
   "${_linphone_windows_prefix}/include"
 )
+find_library(_linphone_windows_bctoolbox
+  NAMES bctoolbox libbctoolbox PATHS "${_linphone_windows_prefix}/lib"
+  NO_DEFAULT_PATH)
+if(NOT _linphone_windows_bctoolbox)
+  message(FATAL_ERROR "Pinned Liblinphone BCToolbox import library is missing.")
+endif()
 target_link_libraries(${PLUGIN_NAME} PRIVATE
+  "${_linphone_windows_bctoolbox}"
   flutter flutter_wrapper_plugin user32
   "${_linphone_windows_prefix}/lib/liblinphone.lib"
 )

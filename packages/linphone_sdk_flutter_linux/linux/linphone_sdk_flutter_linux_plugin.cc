@@ -2,10 +2,21 @@
 
 #include "sip_contract.h"
 
+#include <bctoolbox/list.h>
+#include <bctoolbox/port.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace {
 
@@ -13,6 +24,7 @@ constexpr char kMethods[] = "linphone_sdk_flutter/methods";
 constexpr char kEvents[] = "linphone_sdk_flutter/events";
 constexpr char kSdkVersion[] = "5.5.49";
 constexpr guint kIterateIntervalMs = 20;
+constexpr size_t kMaxCalls = 8;
 constexpr gint64 kUnregisterTimeoutUs = 8 * G_USEC_PER_SEC;
 
 template <typename T, void (*Unref)(T*)>
@@ -46,6 +58,107 @@ void Success(FlMethodCall* call) {
   fl_method_call_respond_success(call, nullptr, nullptr);
 }
 
+bool IsLive(LinphoneCallState state) {
+  switch (state) {
+    case LinphoneCallStateEnd:
+    case LinphoneCallStateError:
+    case LinphoneCallStateReleased:
+      return false;
+    default:
+      return true;
+  }
+}
+
+bool CanJoin(LinphoneCall* call) {
+  const auto state = linphone_call_get_state(call);
+  return state == LinphoneCallStateStreamsRunning || state == LinphoneCallStatePaused;
+}
+
+const char* ConferenceName(LinphoneConferenceState state) {
+#define CONF_STATE(name) case LinphoneConferenceState##name: return #name;
+  switch (state) {
+    CONF_STATE(None)
+    CONF_STATE(Instantiated)
+    CONF_STATE(CreationPending)
+    CONF_STATE(Created)
+    CONF_STATE(CreationFailed)
+    CONF_STATE(TerminationPending)
+    CONF_STATE(Terminated)
+    CONF_STATE(TerminationFailed)
+    CONF_STATE(Deleted)
+  }
+#undef CONF_STATE
+  return nullptr;
+}
+
+bool IsClosedConference(LinphoneConferenceState state) {
+  return state == LinphoneConferenceStateCreationFailed ||
+         state == LinphoneConferenceStateTerminated ||
+         state == LinphoneConferenceStateDeleted;
+}
+
+// Pinned 5.5.49's call-based removal looks up the participant by the exact
+// call session (not by SIP URI) and forwards a bool: 1 succeeded, 0 failed,
+// or -1 if no such participant exists. The deprecated address replacement
+// can select the wrong participant when more than one dialog shares a URI.
+bool RemoveExactConferenceCall(LinphoneConference* conference, LinphoneCall* call) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  const auto result = linphone_conference_remove_participant_3(conference, call);
+#pragma GCC diagnostic pop
+  return result == 1;
+}
+
+bool IsRecording(const LinphoneCall* call) {
+  // This is the pinned SDK's replacement for the deprecated Call getter.
+  // Call::getParams() and Call::isRecording() both read getMediaParams().
+  const auto* params = linphone_call_get_params(call);
+  return params && linphone_call_params_is_recording(params);
+}
+
+void AddRemoteIdentity(FlValue* event, LinphoneCall* call) {
+  const LinphoneAddress* remote = linphone_call_get_remote_address(call);
+  if (!remote) return;
+  const char* name = linphone_address_get_display_name(remote);
+  if (name && *name) {
+    fl_value_set_string_take(event, "remoteDisplayName", fl_value_new_string(name));
+  }
+  LinphonePtr<LinphoneAddress, linphone_address_unref> cleaned(
+      linphone_address_clone(remote), linphone_address_unref);
+  if (!cleaned) return;
+  linphone_address_set_password(cleaned.get(), nullptr);
+  linphone_address_clean(cleaned.get());
+  auto* uri = linphone_address_as_string_uri_only(cleaned.get());
+  if (uri && *uri) {
+    fl_value_set_string_take(event, "remoteUri", fl_value_new_string(uri));
+  }
+  if (uri) bctbx_free(uri);
+}
+
+bool IsRecordPath(const char* path) {
+  if (path == nullptr || !g_path_is_absolute(path)) return false;
+  const std::string_view value(path);
+  if (value.size() <= 4 || value.substr(value.size() - 4) != ".wav") return false;
+  g_autofree char* parent = g_path_get_dirname(path);
+  struct stat existing {};
+  return g_file_test(parent, G_FILE_TEST_IS_DIR) && access(parent, W_OK) == 0 &&
+         lstat(path, &existing) != 0 && errno == ENOENT;
+}
+
+bool RecordingHasPayload(const char* path) {
+  struct stat file {};
+  // Check the actual, finalized WAV rather than trusting the SDK state flag.
+  const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return false;
+  char header[12];
+  const bool result = fstat(fd, &file) == 0 && S_ISREG(file.st_mode) &&
+                      file.st_size > 44 && read(fd, header, sizeof(header)) == sizeof(header) &&
+                      std::memcmp(header, "RIFF", 4) == 0 &&
+                      std::memcmp(header + 8, "WAVE", 4) == 0;
+  close(fd);
+  return result;
+}
+
 // Reject Java/JNI even if the runtime loader substituted a same-soname SDK.
 bool HasStandaloneSdk() {
   Dl_info info{};
@@ -71,9 +184,23 @@ struct Session {
   gint64 unregister_deadline = 0;
   bool listened = false;
   bool replay = false;
+  bool do_not_disturb = false;
+  std::string saved_ring;
+  std::string id_prefix;
+  unsigned long long next_id = 1;
+  std::unordered_map<LinphoneCall*, std::string> call_ids;
+  std::unordered_set<LinphoneCall*> dnd_calls;
+  std::unordered_map<LinphoneCall*, std::string> recording_paths;
+  std::unordered_map<LinphoneCall*, std::string> active_recordings;
+  LinphonePtr<LinphoneConference, linphone_conference_unref> conference{
+      nullptr, linphone_conference_unref};
+  std::string conference_id;
+  LinphoneConferenceState last_conference = LinphoneConferenceStateNone;
   GWeakRef events;
 
   explicit Session(FlEventChannel* channel) {
+    g_autofree char* uuid = g_uuid_string_random();
+    id_prefix = uuid;
     g_weak_ref_init(&events, G_OBJECT(channel));
   }
 
@@ -86,33 +213,139 @@ struct Session {
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
-  void Emit(const char* kind, const char* state) {
+  void Emit(const char* kind, const char* state, const char* id_key = nullptr,
+            const char* id = nullptr, LinphoneCall* call = nullptr) {
     if (!listened || state == nullptr) return;
     g_autoptr(GObject) event_object = G_OBJECT(g_weak_ref_get(&events));
     if (event_object == nullptr) return;
     g_autoptr(FlValue) event = fl_value_new_map();
     fl_value_set_string_take(event, "kind", fl_value_new_string(kind));
     fl_value_set_string_take(event, "state", fl_value_new_string(state));
+    if (id_key != nullptr && id != nullptr) {
+      fl_value_set_string_take(event, id_key, fl_value_new_string(id));
+    }
+    if (call) {
+      AddRemoteIdentity(event, call);
+      if (conference && linphone_call_get_conference(call) == conference.get()) {
+        fl_value_set_string_take(event, "conferenceId", fl_value_new_string(conference_id.c_str()));
+      }
+    }
     fl_event_channel_send(FL_EVENT_CHANNEL(event_object), event, nullptr, nullptr);
+  }
+
+  std::string NextId(const char* type) {
+    return id_prefix + "-" + type + "-" + std::to_string(next_id++);
+  }
+
+  const std::string& CallId(LinphoneCall* call) {
+    auto found = call_ids.find(call);
+    if (found != call_ids.end()) return found->second;
+    return call_ids.emplace(call, NextId("call")).first->second;
+  }
+
+  std::vector<LinphoneCall*> LiveCalls() const {
+    std::vector<LinphoneCall*> result;
+    if (core == nullptr) return result;
+    for (const auto* node = linphone_core_get_calls(core); node; node = bctbx_list_next(node)) {
+      auto* call = static_cast<LinphoneCall*>(bctbx_list_get_data(node));
+      if (call && IsLive(linphone_call_get_state(call)) && !dnd_calls.count(call)) {
+        result.push_back(call);
+      }
+    }
+    return result;
   }
 
   LinphoneCall* ActiveCall() const {
     if (core == nullptr) return nullptr;
-    const bctbx_list_t* calls = linphone_core_get_calls(core);
-    while (calls != nullptr) {
-      auto* call = static_cast<LinphoneCall*>(bctbx_list_get_data(calls));
-      const LinphoneCallState state = linphone_call_get_state(call);
-      switch (state) {
-        case LinphoneCallStateEnd:
-        case LinphoneCallStateError:
-        case LinphoneCallStateReleased:
-          calls = bctbx_list_next(calls);
-          continue;
-        default:
-          return call;
-      }
+    auto* current = linphone_core_get_current_call(core);
+    if (current && IsLive(linphone_call_get_state(current)) && !dnd_calls.count(current)) {
+      return current;
+    }
+    const auto calls = LiveCalls();
+    return calls.empty() ? nullptr : calls.front();
+  }
+
+  LinphoneCall* RingingCall() const {
+    for (auto* call : LiveCalls()) {
+      if (linphone_call_get_state(call) == LinphoneCallStateIncomingReceived) return call;
     }
     return nullptr;
+  }
+
+  LinphoneCall* FindCall(std::string_view id) {
+    for (auto* call : LiveCalls()) {
+      if (CallId(call) == id) return call;
+    }
+    return nullptr;
+  }
+
+  LinphoneCall* RequireCall(FlMethodCall* message, FlValue* args) {
+    const char* id = StringArgument(args, "callId");
+    if (id == nullptr) {
+      Fail(message, "INVALID_ARGUMENT", "Provide a callId.");
+      return nullptr;
+    }
+    auto* call = FindCall(id);
+    if (!call) Fail(message, "NO_CALL", "This call does not belong to the active SIP session.");
+    return call;
+  }
+
+  void GetCalls(FlMethodCall* message) {
+    g_autoptr(FlValue) result = fl_value_new_list();
+    for (auto* call : LiveCalls()) {
+      const char* state = CallName(linphone_call_get_state(call));
+      if (state == nullptr) continue;
+      g_autoptr(FlValue) row = fl_value_new_map();
+      const char* direction = linphone_call_get_dir(call) == LinphoneCallIncoming
+                                  ? "incoming" : "outgoing";
+      fl_value_set_string_take(row, "id", fl_value_new_string(CallId(call).c_str()));
+      fl_value_set_string_take(row, "state", fl_value_new_string(state));
+      fl_value_set_string_take(row, "direction", fl_value_new_string(direction));
+      AddRemoteIdentity(row, call);
+      if (conference && linphone_call_get_conference(call) == conference.get()) {
+        fl_value_set_string_take(row, "conferenceId", fl_value_new_string(conference_id.c_str()));
+      }
+      fl_value_append_take(result, g_steal_pointer(&row));
+    }
+    fl_method_call_respond_success(message, result, nullptr);
+  }
+
+  void ApplyDoNotDisturb(bool enabled) {
+    if (core == nullptr) return;
+    if (enabled) {
+      const char* original = linphone_core_get_ring(core);
+      saved_ring = original ? original : "";
+      linphone_core_set_ring(core, nullptr);
+    } else {
+      linphone_core_set_ring(core, saved_ring.empty() ? nullptr : saved_ring.c_str());
+      saved_ring.clear();
+    }
+  }
+
+  void SetDoNotDisturb(FlMethodCall* message, FlValue* args) {
+    FlValue* value = Argument(args, "enabled");
+    if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_BOOL) {
+      Fail(message, "INVALID_ARGUMENT", "Provide a boolean enabled value.");
+      return;
+    }
+    const bool enabled = fl_value_get_bool(value);
+    if (enabled != do_not_disturb) ApplyDoNotDisturb(enabled);
+    do_not_disturb = enabled;
+    Success(message);
+  }
+
+  void PollConference(bool force = false) {
+    if (!conference) return;
+    const auto state = linphone_conference_get_state(conference.get());
+    if (force || state != last_conference) {
+      last_conference = state;
+      Emit("conference", ConferenceName(state), "conferenceId", conference_id.c_str());
+    }
+    if (IsClosedConference(state)) {
+      conference.reset();
+      conference_id.clear();
+      last_conference = LinphoneConferenceStateNone;
+    }
   }
 
   static Session* Get(LinphoneCore* core) {
@@ -134,9 +367,35 @@ struct Session {
     }
   }
 
-  static void OnCall(LinphoneCore* core, LinphoneCall*, LinphoneCallState state,
+  static void OnCall(LinphoneCore* core, LinphoneCall* call, LinphoneCallState state,
                      const char*) {
-    if (Session* self = Get(core)) self->Emit("call", CallName(state));
+    Session* self = Get(core);
+    if (!self || !call) return;
+    if (self->dnd_calls.count(call)) {
+      if (state == LinphoneCallStateReleased) self->dnd_calls.erase(call);
+      return;
+    }
+    if (self->do_not_disturb && state == LinphoneCallStateIncomingReceived) {
+      // Mark before declining: the SDK may emit End synchronously.
+      self->dnd_calls.insert(call);
+      linphone_call_decline(call, LinphoneReasonBusy);
+      return;
+    }
+    // Use a copy because callback-driven cleanup can invalidate a map entry.
+    const std::string id = self->CallId(call);
+    self->Emit("call", CallName(state), "callId", id.c_str(), call);
+    if (!IsLive(state) || state == LinphoneCallStatePausedByRemote) {
+      auto pending = self->active_recordings.find(call);
+      if (pending != self->active_recordings.end()) {
+        const std::string path = std::move(pending->second);
+        self->active_recordings.erase(pending);
+        if (IsRecording(call)) linphone_call_stop_recording(call);
+        self->Emit("recording", RecordingHasPayload(path.c_str())
+                                    ? "Stopped" : "Failed", "callId", id.c_str());
+      }
+      if (!IsLive(state)) self->recording_paths.erase(call);
+      if (state == LinphoneCallStateReleased) self->call_ids.erase(call);
+    }
   }
 
   static gboolean Tick(gpointer data) {
@@ -147,11 +406,17 @@ struct Session {
         self->Emit("registration",
                    RegistrationName(linphone_account_get_state(self->account)));
       }
-      if (auto* call = self->ActiveCall()) {
-        self->Emit("call", CallName(linphone_call_get_state(call)));
+      for (auto* call : self->LiveCalls()) {
+        const auto& id = self->CallId(call);
+        self->Emit("call", CallName(linphone_call_get_state(call)), "callId", id.c_str(), call);
+        if (self->active_recordings.count(call)) {
+          self->Emit("recording", "Started", "callId", id.c_str());
+        }
       }
+      self->PollConference(true);
     }
     linphone_core_iterate(self->core);
+    self->PollConference();
     if (self->unregister_deadline != 0 &&
         g_get_monotonic_time() >= self->unregister_deadline) {
       self->RemoveAccount();
@@ -166,7 +431,7 @@ struct Session {
     LinphonePtr<LinphoneConfig, linphone_config_unref> config(
         linphone_config_new_from_buffer(
             "[sip]\nverify_server_certs=1\nverify_server_cn=1\n"
-            "[storage]\nuri=null\n"),
+            "[storage]\nuri=null\n[misc]\nconference_type=local\n"),
         linphone_config_unref);
     if (!config) return false;
     core = linphone_factory_create_core_with_config_3(factory, config.get(), nullptr);
@@ -181,10 +446,11 @@ struct Session {
     linphone_core_cbs_set_account_registration_state_changed(callbacks, OnRegistration);
     linphone_core_cbs_set_call_state_changed(callbacks, OnCall);
     linphone_core_add_callbacks(core, callbacks);
-    linphone_core_set_max_calls(core, 1);
+    linphone_core_set_max_calls(core, static_cast<int>(kMaxCalls));
     linphone_core_enable_video_capture(core, FALSE);
     linphone_core_enable_video_display(core, FALSE);
     linphone_core_enable_push_notification(core, FALSE);
+    linphone_core_enable_native_ringing(core, FALSE);
     // Use the system trust bundle when available; never disable verification.
     constexpr char kSystemCa[] = "/etc/ssl/certs/ca-certificates.crt";
     if (g_file_test(kSystemCa, G_FILE_TEST_IS_REGULAR)) {
@@ -196,6 +462,7 @@ struct Session {
       Stop();
       return false;
     }
+    if (do_not_disturb) ApplyDoNotDisturb(true);
     // Flutter GTK delivers platform channel traffic on this same main context.
     // Liblinphone Core is not thread-safe; never iterate it on a worker thread.
     iterate = g_timeout_add(kIterateIntervalMs, Tick, this);
@@ -222,6 +489,8 @@ struct Session {
       g_source_remove(iterate);
       iterate = 0;
     }
+    do_not_disturb = false;
+    saved_ring.clear();
     if (core == nullptr) return;
     if (callbacks != nullptr) {
       linphone_core_remove_callbacks(core, callbacks);
@@ -240,6 +509,13 @@ struct Session {
       linphone_auth_info_unref(auth);
       auth = nullptr;
     }
+    conference.reset();
+    conference_id.clear();
+    last_conference = LinphoneConferenceStateNone;
+    call_ids.clear();
+    dnd_calls.clear();
+    recording_paths.clear();
+    active_recordings.clear();
     linphone_core_unref(core);
     core = nullptr;
     unregister_deadline = 0;
@@ -380,16 +656,22 @@ struct Session {
     Success(call);
   }
 
-  void Dial(FlMethodCall* call, FlValue* args) {
+  void Dial(FlMethodCall* call, FlValue* args, bool multiple = false) {
     const char* uri = StringArgument(args, "uri");
     if (!IsSipUri(uri)) {
       Fail(call, "INVALID_ARGUMENT", "Destination must be a SIP or SIPS URI.");
       return;
     }
-    if (ActiveCall() != nullptr) {
+    if (!multiple && ActiveCall() != nullptr) {
       Fail(call, "CALL_ACTIVE", "End the current call first.");
       return;
     }
+    if (multiple && LiveCalls().size() >= kMaxCalls) {
+      Fail(call, "CALL_LIMIT", "End a call before opening another call.");
+      return;
+    }
+    const char* record = OptionalRecordingPath(call, args);
+    if (Argument(args, "recordFilePath") != nullptr && record == nullptr) return;
     if (account == nullptr || unregister_deadline != 0 ||
         linphone_account_get_state(account) != LinphoneRegistrationOk) {
       Fail(call, "NOT_REGISTERED", "SIP registration must succeed before calling.");
@@ -411,15 +693,40 @@ struct Session {
     linphone_call_params_set_account(params.get(), account);
     linphone_call_params_enable_audio(params.get(), TRUE);
     linphone_call_params_enable_video(params.get(), FALSE);
-    if (linphone_core_invite_address_with_params(core, address.get(), params.get()) == nullptr) {
+    if (record) linphone_call_params_set_record_file(params.get(), record);
+    LinphoneCall* outgoing = linphone_core_invite_address_with_params(core, address.get(), params.get());
+    if (!outgoing) {
       Fail(call, "SDK_ERROR", "The SDK could not start this call.");
       return;
     }
-    Success(call);
+    if (!IsLive(linphone_call_get_state(outgoing))) {
+      Fail(call, "SDK_ERROR", "The outgoing call ended before it was established.");
+      return;
+    }
+    const auto& id = CallId(outgoing);
+    if (record) recording_paths[outgoing] = record;
+    if (multiple) {
+      g_autoptr(FlValue) result = fl_value_new_string(id.c_str());
+      fl_method_call_respond_success(call, result, nullptr);
+    } else {
+      Success(call);
+    }
   }
 
-  void Answer(FlMethodCall* call) {
-    LinphoneCall* ringing = ActiveCall();
+  const char* OptionalRecordingPath(FlMethodCall* call, FlValue* args) {
+    if (Argument(args, "recordFilePath") == nullptr) return nullptr;
+    const char* record = StringArgument(args, "recordFilePath");
+    if (!IsRecordPath(record)) {
+      Fail(call, "INVALID_RECORDING_PATH",
+           "Use a new absolute .wav path in a writable directory.");
+      return nullptr;
+    }
+    return record;
+  }
+
+  void Answer(FlMethodCall* call, FlValue* args = nullptr, bool targeted = false) {
+    LinphoneCall* ringing = targeted ? RequireCall(call, args) : RingingCall();
+    if (targeted && !ringing) return;
     if (ringing == nullptr ||
         linphone_call_get_state(ringing) != LinphoneCallStateIncomingReceived) {
       Fail(call, "CALL_NOT_RINGING", "There is no ringing call to answer.");
@@ -433,11 +740,317 @@ struct Session {
     }
     linphone_call_params_enable_audio(params.get(), TRUE);
     linphone_call_params_enable_video(params.get(), FALSE);
+    const char* record = OptionalRecordingPath(call, args);
+    if (Argument(args, "recordFilePath") != nullptr && record == nullptr) return;
+    LinphonePtr<LinphoneCall, linphone_call_unref> keep(ringing ? linphone_call_ref(ringing) : nullptr,
+                                                      linphone_call_unref);
+    if (record) linphone_call_params_set_record_file(params.get(), record);
     if (linphone_call_accept_with_params(ringing, params.get()) != 0) {
       Fail(call, "SDK_ERROR", "The SDK could not answer this call.");
       return;
     }
+    if (record && IsLive(linphone_call_get_state(ringing))) recording_paths[ringing] = record;
     Success(call);
+  }
+
+  void OperateCall(FlMethodCall* message, FlValue* args, std::string_view method) {
+    auto* call = RequireCall(message, args);
+    if (!call) return;
+    const auto state = linphone_call_get_state(call);
+    int rc = -1;
+    if (method == "rejectCall") {
+      if (state != LinphoneCallStateIncomingReceived) {
+        Fail(message, "CALL_NOT_RINGING", "Only a ringing call can be rejected.");
+        return;
+      }
+      rc = linphone_call_decline(call, LinphoneReasonDeclined);
+    } else if (method == "hangUpCall") {
+      rc = linphone_call_terminate(call);
+    } else if (method == "holdCall" || method == "resumeCall") {
+      const bool hold = method == "holdCall";
+      if (active_recordings.count(call)) {
+        Fail(message, "RECORDING_ACTIVE", "Stop recording before changing hold state.");
+        return;
+      }
+      if (linphone_call_get_conference(call) ||
+          (hold ? state != LinphoneCallStateStreamsRunning : state != LinphoneCallStatePaused)) {
+        Fail(message, "INVALID_CALL_STATE", "The call cannot change hold state now.");
+        return;
+      }
+      rc = hold ? linphone_call_pause(call) : linphone_call_resume(call);
+    } else if (method == "sendDtmf") {
+      const char* tone = StringArgument(args, "tone");
+      constexpr std::string_view valid = "0123456789*#ABCD";
+      if (!tone || tone[1] != '\0' || valid.find(tone[0]) == std::string_view::npos) {
+        Fail(message, "INVALID_ARGUMENT", "Provide one DTMF tone.");
+        return;
+      }
+      if (state != LinphoneCallStateStreamsRunning) {
+        Fail(message, "INVALID_CALL_STATE", "DTMF requires a running call.");
+        return;
+      }
+      rc = linphone_call_send_dtmf(call, tone[0]);
+    } else if (method == "transferCall" || method == "transferCallToCall") {
+      if (active_recordings.count(call) || !CanJoin(call) || linphone_call_get_conference(call)) {
+        Fail(message, "INVALID_CALL_STATE", "Transfer requires a running or held standalone call.");
+        return;
+      }
+      if (method == "transferCall") {
+        const char* uri = StringArgument(args, "uri");
+        if (!IsSipUri(uri)) {
+          Fail(message, "INVALID_ARGUMENT", "Transfer destination must be a SIP or SIPS URI.");
+          return;
+        }
+        LinphonePtr<LinphoneAddress, linphone_address_unref> address(
+            linphone_factory_create_address(linphone_factory_get(), uri), linphone_address_unref);
+        if (!address) {
+          Fail(message, "INVALID_ARGUMENT", "The SDK rejected the SIP destination.");
+          return;
+        }
+        rc = linphone_call_transfer_to(call, address.get());
+      } else {
+        const char* id = StringArgument(args, "targetCallId");
+        auto* target = id ? FindCall(id) : nullptr;
+        if (!target || target == call || active_recordings.count(target) || !CanJoin(target) ||
+            linphone_call_get_conference(target)) {
+          Fail(message, "INVALID_CALL_STATE", "Choose a different running or held standalone call.");
+          return;
+        }
+        rc = linphone_call_transfer_to_another(call, target);
+      }
+    }
+    if (rc != 0) {
+      Fail(message, "SDK_ERROR", "Liblinphone rejected this call operation.");
+      return;
+    }
+    Success(message);
+  }
+
+  void Recording(FlMethodCall* message, FlValue* args, bool start) {
+    auto* call = RequireCall(message, args);
+    if (!call) return;
+    const std::string id = CallId(call);
+    LinphonePtr<LinphoneCall, linphone_call_unref> keep(linphone_call_ref(call), linphone_call_unref);
+    if (start) {
+      const char* path = StringArgument(args, "filePath");
+      const auto armed = recording_paths.find(call);
+      if (!path || armed == recording_paths.end() || armed->second != path) {
+        Fail(message, "RECORDING_PATH_NOT_ARMED",
+             "Provide the same path you supplied when dialing or answering.");
+        return;
+      }
+      if (linphone_call_get_state(call) != LinphoneCallStateStreamsRunning ||
+          linphone_call_get_conference(call) || active_recordings.count(call)) {
+        Fail(message, "INVALID_CALL_STATE",
+             "Recording requires an unrecorded, running standalone call.");
+        return;
+      }
+      if (!IsRecordPath(path)) {
+        Fail(message, "INVALID_RECORDING_PATH", "The recording file cannot be created.");
+        return;
+      }
+      int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      if (fd < 0) {
+        Fail(message, "RECORDING_FILE_ERROR", "The recording file could not be reserved.");
+        return;
+      }
+      close(fd);
+      linphone_call_start_recording(call);
+      if (!IsLive(linphone_call_get_state(call)) || !IsRecording(call)) {
+        unlink(path);
+        Emit("recording", "Failed", "callId", id.c_str());
+        Fail(message, "RECORDING_START_FAILED", "The SDK recorder did not start.");
+        return;
+      }
+      active_recordings.emplace(call, path);
+      Emit("recording", "Started", "callId", id.c_str());
+      Success(message);
+      return;
+    }
+    const auto found = active_recordings.find(call);
+    if (found == active_recordings.end()) {
+      Fail(message, "NOT_RECORDING", "This call is not being recorded.");
+      return;
+    }
+    const std::string path = std::move(found->second);
+    active_recordings.erase(found);
+    linphone_call_stop_recording(call);
+    const bool written = RecordingHasPayload(path.c_str());
+    Emit("recording", written ? "Stopped" : "Failed", "callId", id.c_str());
+    if (!written) {
+      Fail(message, "RECORDING_FILE_ERROR", "The recorder produced no audio data.");
+      return;
+    }
+    Success(message);
+  }
+
+  void CreateConference(FlMethodCall* message, FlValue* args) {
+    PollConference();
+    if (conference) {
+      Fail(message, "CONFERENCE_ACTIVE", "End the current local conference first.");
+      return;
+    }
+    FlValue* ids = Argument(args, "callIds");
+    if (ids == nullptr || fl_value_get_type(ids) != FL_VALUE_TYPE_LIST ||
+        fl_value_get_length(ids) < 2 || fl_value_get_length(ids) > kMaxCalls) {
+      Fail(message, "INVALID_ARGUMENT", "Choose at least two existing calls.");
+      return;
+    }
+    std::vector<LinphonePtr<LinphoneCall, linphone_call_unref>> selected;
+    std::unordered_set<LinphoneCall*> seen;
+    for (size_t i = 0; i < fl_value_get_length(ids); ++i) {
+      auto* value = fl_value_get_list_value(ids, i);
+      if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_STRING) {
+        Fail(message, "INVALID_ARGUMENT", "Conference call IDs must be strings.");
+        return;
+      }
+      auto* call = FindCall(fl_value_get_string(value));
+      if (!call || !seen.insert(call).second || !CanJoin(call) ||
+          linphone_call_get_conference(call) || active_recordings.count(call) || IsRecording(call)) {
+        Fail(message, "INVALID_CALL_STATE",
+             "Choose distinct running or held calls that are not being recorded.");
+        return;
+      }
+      selected.emplace_back(linphone_call_ref(call), linphone_call_unref);
+    }
+    LinphonePtr<LinphoneConferenceParams, linphone_conference_params_unref> params(
+        linphone_core_create_conference_params_2(core, nullptr),
+        linphone_conference_params_unref);
+    if (!params) {
+      Fail(message, "SDK_ERROR", "The SDK could not prepare conference parameters.");
+      return;
+    }
+    linphone_conference_params_enable_audio(params.get(), TRUE);
+    linphone_conference_params_enable_video(params.get(), FALSE);
+    linphone_conference_params_enable_chat(params.get(), FALSE);
+    linphone_conference_params_enable_local_participant(params.get(), TRUE);
+    conference.reset(linphone_core_create_conference_with_params(core, params.get()));
+    if (!conference) {
+      Fail(message, "SDK_ERROR", "The SDK could not create a local conference.");
+      return;
+    }
+    conference_id = NextId("conference");
+    auto* conf = conference.get();
+    std::vector<LinphoneCall*> joined;
+    for (const auto& call : selected) {
+      if (!CanJoin(call.get()) || linphone_conference_add_participant(conf, call.get()) != 0) break;
+      joined.push_back(call.get());
+    }
+    if (joined.size() != selected.size() ||
+        (!linphone_conference_is_in(conf) && linphone_conference_enter(conf) != 0)) {
+      // Don't terminate a partially joined conference and end source calls.
+      // Roll back participant-by-participant. Keep a recoverable ID if native
+      // rollback fails, rather than hiding a live mixer from the app.
+      for (auto* call : joined) RemoveExactConferenceCall(conf, call);
+      if (linphone_conference_get_participant_count(conf) == 0 &&
+          !IsClosedConference(linphone_conference_get_state(conf))) {
+        linphone_conference_terminate(conf);
+      }
+      PollConference(true);
+      Fail(message, "CONFERENCE_START_FAILED", "The SDK could not merge all selected calls.");
+      return;
+    }
+    g_autoptr(FlValue) result = fl_value_new_string(conference_id.c_str());
+    fl_method_call_respond_success(message, result, nullptr);
+    PollConference(true);
+  }
+
+  void OperateConference(FlMethodCall* message, FlValue* args, std::string_view method) {
+    PollConference();
+    const char* id = StringArgument(args, "conferenceId");
+    if (!id || !conference || conference_id != id) {
+      Fail(message, "NO_CONFERENCE", "This local conference is not active.");
+      return;
+    }
+    auto* conf = conference.get();
+    bool ok = false;
+    if (method == "endConference") {
+      ok = linphone_conference_terminate(conf) == 0;
+    } else {
+      auto* call = RequireCall(message, args);
+      if (!call) return;
+      if (method == "addConferenceCall") {
+        if (!CanJoin(call) || linphone_call_get_conference(call) ||
+            active_recordings.count(call) || IsRecording(call)) {
+          Fail(message, "INVALID_CALL_STATE", "This call cannot join the conference.");
+          return;
+        }
+        ok = linphone_conference_add_participant(conf, call) == 0;
+      } else {
+        if (linphone_call_get_conference(call) != conf) {
+          Fail(message, "INVALID_CALL_STATE", "The call is not in this conference.");
+          return;
+        }
+        ok = RemoveExactConferenceCall(conf, call);
+      }
+    }
+    PollConference();
+    if (!ok) {
+      Fail(message, "SDK_ERROR", "The SDK rejected this conference operation.");
+      return;
+    }
+    Success(message);
+  }
+
+  void AudioDevices(FlMethodCall* message, FlValue* args, bool select) {
+    g_autoptr(FlValue) result = fl_value_new_list();
+    const char* input = StringArgument(args, "inputId");
+    const char* output = StringArgument(args, "outputId");
+    if (select && (!core || (!input && !output) ||
+        (Argument(args, "inputId") && !input) || (Argument(args, "outputId") && !output))) {
+      Fail(message, "INVALID_ARGUMENT", "Start the SIP session and choose an audio device.");
+      return;
+    }
+    if (select && !active_recordings.empty()) {
+      Fail(message, "RECORDING_ACTIVE", "Stop recording before switching audio devices.");
+      return;
+    }
+    LinphoneAudioDevice* selected_input = nullptr;
+    LinphoneAudioDevice* selected_output = nullptr;
+    const auto release_devices = [](bctbx_list_t* devices) {
+      bctbx_list_free_with_data(devices, [](void* device) {
+        linphone_audio_device_unref(static_cast<LinphoneAudioDevice*>(device));
+      });
+    };
+    std::unique_ptr<bctbx_list_t, decltype(release_devices)> list(
+        core ? linphone_core_get_extended_audio_devices(core) : nullptr, release_devices);
+    for (auto* node = list.get(); node; node = bctbx_list_next(node)) {
+      auto* dev = static_cast<LinphoneAudioDevice*>(bctbx_list_get_data(node));
+      if (!dev) continue;
+      const char* id = linphone_audio_device_get_id(dev);
+      const char* name = linphone_audio_device_get_device_name(dev);
+      if (!id || !*id) continue;
+      const bool can_record = linphone_audio_device_has_capability(dev, LinphoneAudioDeviceCapabilityRecord);
+      const bool can_play = linphone_audio_device_has_capability(dev, LinphoneAudioDeviceCapabilityPlay);
+      if (select) {
+        if (input && std::string_view(input) == id && can_record) selected_input = dev;
+        if (output && std::string_view(output) == id && can_play) selected_output = dev;
+      } else {
+        g_autoptr(FlValue) row = fl_value_new_map();
+        fl_value_set_string_take(row, "id", fl_value_new_string(id));
+        fl_value_set_string_take(row, "name", fl_value_new_string(name ? name : id));
+        fl_value_set_string_take(row, "canRecord", fl_value_new_bool(can_record));
+        fl_value_set_string_take(row, "canPlay", fl_value_new_bool(can_play));
+        fl_value_append_take(result, g_steal_pointer(&row));
+      }
+    }
+    if (!select) {
+      fl_method_call_respond_success(message, result, nullptr);
+      return;
+    }
+    if ((input && !selected_input) || (output && !selected_output)) {
+      Fail(message, "AUDIO_DEVICE_UNAVAILABLE", "The selected audio device is unavailable.");
+      return;
+    }
+    if (selected_input) {
+      linphone_core_set_default_input_audio_device(core, selected_input);
+      linphone_core_set_input_audio_device(core, selected_input);
+    }
+    if (selected_output) {
+      linphone_core_set_default_output_audio_device(core, selected_output);
+      linphone_core_set_output_audio_device(core, selected_output);
+    }
+    Success(message);
   }
 };
 
@@ -468,6 +1081,30 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   else if (method == "unregister") session->Unregister(call);
   else if (method == "dial") session->Dial(call, args);
   else if (method == "answer") session->Answer(call);
+  else if (method == "getManagedCapabilities") {
+    g_autoptr(FlValue) capabilities = fl_value_new_list();
+    for (const char* feature : {"multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer"}) {
+      fl_value_append_take(capabilities, fl_value_new_string(feature));
+    }
+    fl_method_call_respond_success(call, capabilities, nullptr);
+  } else if (method == "getCalls") session->GetCalls(call);
+  else if (method == "dialCall") session->Dial(call, args, true);
+  else if (method == "answerCall") session->Answer(call, args, true);
+  else if (method == "rejectCall" || method == "hangUpCall" ||
+           method == "holdCall" || method == "resumeCall" ||
+           method == "sendDtmf" ||
+           method == "transferCall" || method == "transferCallToCall") {
+    session->OperateCall(call, args, method);
+  } else if (method == "setDoNotDisturb") session->SetDoNotDisturb(call, args);
+  else if (method == "startRecording" || method == "stopRecording") {
+    session->Recording(call, args, method == "startRecording");
+  } else if (method == "createConference") session->CreateConference(call, args);
+  else if (method == "addConferenceCall" || method == "removeConferenceCall" ||
+           method == "endConference") {
+    session->OperateConference(call, args, method);
+  } else if (method == "getAudioDevices" || method == "setAudioDevices") {
+    session->AudioDevices(call, args, method == "setAudioDevices");
+  }
   else if (method == "shutdown") {
     session->Stop();
     Success(call);

@@ -41,6 +41,9 @@ checks = [
                                           r'linphone-sdk-android:([0-9.]+)'), version),
     ("Android strict Gradle pin", captured(ANDROID / "android/build.gradle.kts",
                                            r'strictly\("([0-9.]+)"\)'), version),
+    ("Android runtime version", captured(next(
+        (ANDROID / "android/src/main/java").rglob("AndroidPublicSdkCatalog.java")),
+        r'SDK_VERSION = "([^"]+)"'), version),
     ("Android Java generator version", captured(ANDROID / "tool/generate_android_public_sdk.py",
                                                r"^SDK_VERSION = '([^']+)'"), version),
     ("Android Java generator AAR hash", captured(ANDROID / "tool/generate_android_public_sdk.py",

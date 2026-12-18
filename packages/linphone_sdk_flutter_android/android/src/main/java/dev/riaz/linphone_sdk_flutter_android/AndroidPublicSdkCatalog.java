@@ -21,6 +21,7 @@ import java.util.Set;
 
 /** Callers only resolve exact Java signatures present in the pinned build asset. */
 final class AndroidPublicSdkCatalog {
+    static final String SDK_VERSION = "5.5.49";
     private static final String PACKAGE = "org.linphone.core.";
     private static final String ASSET = "linphone_sdk_flutter_android/public-sdk-catalog.json";
 
@@ -43,7 +44,7 @@ final class AndroidPublicSdkCatalog {
         }
         version = manifest.getString("sdkVersion");
         aarSha256 = manifest.getString("aarSha256");
-        if (!"5.5.49".equals(version)
+        if (!SDK_VERSION.equals(version)
                 || !"8e4af381eabe8e330f52dbad795aa0190b328878ecf4861088bd66ff6ecd8ff1".equals(aarSha256)) {
             throw new IOException("Android SDK catalog does not match its pinned artifact");
         }

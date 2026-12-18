@@ -60,6 +60,16 @@ void main() {
     addTearDown(() => LinphonePlatform.instance = original);
   });
 
+  test('exposes version diagnostics without opening a native Core', () {
+    final info = LinphoneSdk.buildInfo;
+    expect(info.pinnedNativeSdkVersion, matches(r'^\d+\.\d+\.\d+$'));
+    expect(
+      info.packageVersion.split(RegExp(r'[-+]')).first,
+      info.pinnedNativeSdkVersion,
+    );
+    expect(fake.commands, isEmpty);
+  });
+
   test('facade defaults to TLS and exposes typed platform events', () async {
     await register();
     expect(fake.transport, SipTransport.tls);

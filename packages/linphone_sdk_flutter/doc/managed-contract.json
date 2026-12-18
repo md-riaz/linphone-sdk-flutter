@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "entrypoint": "package:linphone_sdk_flutter/linphone_sdk_flutter.dart",
+  "owner": "one foreground managed SDK per Flutter engine; native adapters own iteration",
+  "methodChannel": "linphone_sdk_flutter/methods",
+  "eventChannel": "linphone_sdk_flutter/events",
+  "capabilityMethod": "getManagedCapabilities",
+  "capabilities": {
+    "multiCall": {
+      "getCalls": [],
+      "dialCall": [
+        "uri",
+        "recordFilePath?"
+      ],
+      "answerCall": [
+        "callId",
+        "recordFilePath?"
+      ],
+      "rejectCall": [
+        "callId"
+      ],
+      "hangUpCall": [
+        "callId"
+      ],
+      "holdCall": [
+        "callId"
+      ],
+      "resumeCall": [
+        "callId"
+      ],
+      "sendDtmf": [
+        "callId",
+        "tone"
+      ]
+    },
+    "recording": {
+      "startRecording": [
+        "callId",
+        "filePath"
+      ],
+      "stopRecording": [
+        "callId"
+      ]
+    },
+    "doNotDisturb": {
+      "setDoNotDisturb": [
+        "enabled"
+      ]
+    },
+    "conference": {
+      "createConference": [
+        "callIds"
+      ],
+      "addConferenceCall": [
+        "conferenceId",
+        "callId"
+      ],
+      "removeConferenceCall": [
+        "conferenceId",
+        "callId"
+      ],
+      "endConference": [
+        "conferenceId"
+      ]
+    },
+    "audioDevices": {
+      "getAudioDevices": [],
+      "setAudioDevices": [
+        "inputId?",
+        "outputId?"
+      ]
+    },
+    "transfer": {
+      "transferCall": [
+        "callId",
+        "uri"
+      ],
+      "transferCallToCall": [
+        "callId",
+        "targetCallId"
+      ]
+    }
+  },
+  "dartTypes": {
+    "callId": "SipCallId",
+    "conferenceId": "SipConferenceId",
+    "inputId": "SipAudioDeviceId",
+    "outputId": "SipAudioDeviceId",
+    "recordFilePath": "SipRecordingPath",
+    "filePath": "SipRecordingPath",
+    "uri": "Uri",
+    "tone": "SipDtmfTone",
+    "capabilities": "Set<SipCapability>"
+  },
+  "eventKinds": [
+    "registration",
+    "call",
+    "conference",
+    "recording"
+  ],
+  "availability": "Ask getManagedCapabilities at runtime. It describes native handlers, not device/media verification.",
+  "recording": "Pre-arm a fresh absolute WAV path when dialing or answering. A separate start is required. No conference-mix recording."
+}

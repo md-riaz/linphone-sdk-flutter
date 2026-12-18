@@ -13,9 +13,7 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
         self.methodChannel = methodChannel
         self.eventChannel = eventChannel
         super.init()
-        engine.onStateChanged = { [weak self] kind, state in
-            self?.emit(kind: kind, state: state)
-        }
+        engine.onEvent = { [weak self] event in self?.emit(event) }
     }
 
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -94,13 +92,21 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
                 engine.shutdown()
                 AppleNativeSdk.finishLegacyShutdown(for: self)
             default:
-                result(FlutterMethodNotImplemented)
+                guard ManagedCallControls.methods.contains(call.method) else {
+                    result(FlutterMethodNotImplemented)
+                    return
+                }
+                try AppleNativeSdk.requireLegacy(for: self)
+                if ["dialCall", "answerCall"].contains(call.method) { try requireMicrophone() }
+                result(try engine.manage(call.method, args: call.arguments as? [String: Any] ?? [:]))
                 return
             }
             result(nil)
         } catch let error as AppleNativeSdk.Failure {
             result(FlutterError(code: error.code, message: error.message, details: nil))
         } catch let error as BridgeFailure {
+            result(FlutterError(code: error.code, message: error.message, details: nil))
+        } catch let error as ManagedCallFailure {
             result(FlutterError(code: error.code, message: error.message, details: nil))
         } catch {
             // Native errors can expose SIP credentials or addresses. Do not forward them.
@@ -116,9 +122,7 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
         withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink
     ) -> FlutterError? {
         sink = events
-        for (kind, state) in engine.currentStates() {
-            emit(kind: kind, state: state)
-        }
+        for event in engine.currentStates() { emit(event) }
         return nil
     }
 
@@ -127,9 +131,9 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
         return nil
     }
 
-    private func emit(kind: String, state: String) {
+    private func emit(_ event: [String: Any]) {
         guard !detached else { return }
-        sink?(["kind": kind, "state": state])
+        sink?(event)
     }
 
     private func arguments(_ call: FlutterMethodCall) throws -> [String: Any] {

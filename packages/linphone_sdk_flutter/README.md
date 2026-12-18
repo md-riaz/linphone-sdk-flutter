@@ -5,7 +5,7 @@ desktop, macOS and Linux. Web is not in scope. This package is not yet published
 
 The managed Dart API uses the same interface on every supported target.
 Flutter selects the native implementation. The managed client covers one
-account and one foreground audio call; expert SDK access is separate.
+account and baseline audio calling; see the capability-gated softphone API below.
 
 ```dart
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
@@ -54,6 +54,26 @@ iteration; the app does not need a timer or an `iterate()` call. To run a
 writable copy of the example taken out of the pub archive, remove
 `resolution: workspace` from that copy's `pubspec.yaml` before resolving
 dependencies. The hosted adapter versions must already be published.
+
+## Build a managed softphone
+
+Start with the [softphone recipe](doc/SOFTPHONE.md), the
+[typed API reference](doc/MANAGED-API.md), or the
+[agent documentation index](llms.txt). Run
+`flutter run -t lib/managed_softphone.dart` from the example directory to test
+capability discovery, multiple calls, recording, DND, transfer and local
+conferences with disposable SIP accounts. These are managed native
+integration targets, not claims of device verification.
+
+
+## Versioning
+
+The numeric base matches the exact upstream Liblinphone SDK version,
+for example `5.5.49`. `-rc.N` marks a test candidate and `+N` is a compatible
+wrapper fix on the same native SDK pin. All endorsed packages release
+together; apps depend only on `linphone_sdk_flutter`.
+`LinphoneSdk.buildInfo` returns the Dart package version and expected native
+SDK pin without starting the native Core.
 
 ## Expert SDK access
 

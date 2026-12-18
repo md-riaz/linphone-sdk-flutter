@@ -1,9 +1,28 @@
 import 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_platform_interface.dart';
 
+import 'src/generated/sdk_build_info.dart';
 import 'src/session_mode.dart';
 
+export 'src/generated/sdk_build_info.dart' show LinphoneSdkBuildInfo;
+
 export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_platform_interface.dart'
-    show SipEvent, SipEventKind, SipTransport;
+    show
+        SipAudioDevice,
+        SipAudioDeviceId,
+        SipCallId,
+        SipConferenceId,
+        SipConferencePhase,
+        SipRecordingPhase,
+        SipRegistrationPhase,
+        SipDtmfTone,
+        SipRecordingPath,
+        SipCall,
+        SipCallDirection,
+        SipCallPhase,
+        SipCapability,
+        SipEvent,
+        SipEventKind,
+        SipTransport;
 
 /// Controls the host's foreground Liblinphone core.
 ///
@@ -13,6 +32,9 @@ export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_pla
 /// its managed Core; creating a facade does not create another SIP session.
 final class LinphoneSdk {
   const LinphoneSdk();
+
+  /// The package version and SDK pin, without starting or loading a Core.
+  static LinphoneSdkBuildInfo get buildInfo => linphoneSdkBuildInfo;
 
   static Future<void>? _shutdownInFlight;
 
@@ -55,6 +77,154 @@ final class LinphoneSdk {
   Future<void> hangUp() => _usingManaged((platform) => platform.hangUp());
   Future<void> setMicrophoneMuted(bool muted) =>
       _usingManaged((platform) => platform.setMicrophoneMuted(muted));
+
+  /// Discover which typed operation groups this native adapter implements.
+  Future<Set<SipCapability>> getManagedCapabilities() =>
+      _usingManaged((platform) => platform.getManagedCapabilities());
+
+  /// Returns a snapshot; listen to [events] and refresh after state changes.
+  Future<List<SipCall>> getCalls() =>
+      _usingManaged((platform) => platform.getCalls());
+
+  /// Starts an outgoing call and returns its session-local ID.
+  ///
+  /// If given, [recordFilePath] pre-arms a new WAV file before the media starts.
+  /// This does not start recording. Await [SipCallPhase.mediaRunning] and then
+  /// call [startRecording] explicitly using the same path.
+  Future<SipCallId> dialCall(Uri uri, {SipRecordingPath? recordFilePath}) =>
+      _usingManaged((platform) {
+        _requireSipUri(uri);
+        return platform.dialCall(uri, recordFilePath: recordFilePath);
+      });
+
+  /// Answers the specific incoming call; pre-arming is optional.
+  Future<void> answerCall(
+    SipCallId callId, {
+    SipRecordingPath? recordFilePath,
+  }) => _withCall(callId, (platform) {
+    return platform.answerCall(callId, recordFilePath: recordFilePath);
+  });
+
+  Future<void> rejectCall(SipCallId callId) =>
+      _withCall(callId, (platform) => platform.rejectCall(callId));
+  Future<void> hangUpCall(SipCallId callId) =>
+      _withCall(callId, (platform) => platform.hangUpCall(callId));
+  Future<void> holdCall(SipCallId callId) =>
+      _withCall(callId, (platform) => platform.holdCall(callId));
+  Future<void> resumeCall(SipCallId callId) =>
+      _withCall(callId, (platform) => platform.resumeCall(callId));
+
+  /// Sends one DTMF digit to the selected call.
+  Future<void> sendDtmf(SipCallId callId, SipDtmfTone tone) =>
+      _withCall(callId, (platform) => platform.sendDtmf(callId, tone));
+
+  /// Requests a blind transfer to a SIP address.
+  Future<void> transferCall(SipCallId callId, Uri uri) =>
+      _withCall(callId, (platform) {
+        _requireSipUri(uri);
+        return platform.transferCall(callId, uri);
+      });
+
+  /// Requests an attended transfer to another existing call.
+  Future<void> transferCallToCall(SipCallId callId, SipCallId targetCallId) =>
+      _withCall(callId, (platform) {
+        _requireValue(targetCallId.value, 'targetCallId');
+        if (callId == targetCallId)
+          throw ArgumentError('Select two distinct calls.');
+        return platform.transferCallToCall(callId, targetCallId);
+      });
+
+  /// Rejects new incoming calls for this local SDK session when enabled.
+  ///
+  /// Does not terminate an active call or change OS or PBX settings. The host
+  /// app may store its own preference and restore it after opening a new Core.
+  Future<void> setDoNotDisturb(bool enabled) =>
+      _usingManaged((platform) => platform.setDoNotDisturb(enabled));
+
+  /// Records one active, non-conference call to its pre-armed WAV path.
+  Future<void> startRecording(SipCallId callId, SipRecordingPath filePath) =>
+      _withCall(callId, (platform) {
+        return platform.startRecording(callId, filePath);
+      });
+
+  /// Stops an explicit recording and lets the native SDK finalize its file.
+  Future<void> stopRecording(SipCallId callId) =>
+      _withCall(callId, (platform) => platform.stopRecording(callId));
+
+  /// Creates a local audio conference from two or more existing call IDs.
+  ///
+  /// These calls must be eligible on the host SDK. A returned ID identifies the
+  /// local mixer; it is not a server-side room, SIP URI or persisted identity.
+  Future<SipConferenceId> createConference(List<SipCallId> callIds) =>
+      _usingManaged((platform) {
+        final ids = List<SipCallId>.unmodifiable(callIds);
+        if (ids.length < 2 || ids.toSet().length != ids.length) {
+          throw ArgumentError(
+            'A conference requires at least two distinct call IDs.',
+          );
+        }
+        for (final id in ids) {
+          _requireValue(id.value, 'callIds');
+        }
+        return platform.createConference(ids);
+      });
+
+  Future<void> addConferenceCall(
+    SipConferenceId conferenceId,
+    SipCallId callId,
+  ) => _withCall(callId, (platform) {
+    _requireValue(conferenceId.value, 'conferenceId');
+    return platform.addConferenceCall(conferenceId, callId);
+  });
+
+  Future<void> removeConferenceCall(
+    SipConferenceId conferenceId,
+    SipCallId callId,
+  ) => _withCall(callId, (platform) {
+    _requireValue(conferenceId.value, 'conferenceId');
+    return platform.removeConferenceCall(conferenceId, callId);
+  });
+
+  Future<void> endConference(SipConferenceId conferenceId) =>
+      _usingManaged((platform) {
+        _requireValue(conferenceId.value, 'conferenceId');
+        return platform.endConference(conferenceId);
+      });
+
+  Future<List<SipAudioDevice>> getAudioDevices() =>
+      _usingManaged((platform) => platform.getAudioDevices());
+
+  /// Selects currently available routes; omitted routes are left unchanged.
+  Future<void> setAudioDevices({
+    SipAudioDeviceId? inputId,
+    SipAudioDeviceId? outputId,
+  }) => _usingManaged((platform) {
+    if (inputId == null && outputId == null) {
+      throw ArgumentError('Specify an input or output device ID.');
+    }
+    if (inputId != null) _requireValue(inputId.value, 'inputId');
+    if (outputId != null) _requireValue(outputId.value, 'outputId');
+    return platform.setAudioDevices(inputId: inputId, outputId: outputId);
+  });
+
+  static void _requireValue(String value, String parameter) {
+    if (value.trim().isEmpty)
+      throw ArgumentError('$parameter cannot be empty.');
+  }
+
+  static void _requireSipUri(Uri uri) {
+    if (!const {'sip', 'sips'}.contains(uri.scheme) || uri.path.isEmpty) {
+      throw ArgumentError('Use a SIP or SIPS URI with a destination.');
+    }
+  }
+
+  Future<void> _withCall(
+    SipCallId callId,
+    Future<void> Function(LinphonePlatform) next,
+  ) => _usingManaged((platform) {
+    _requireValue(callId.value, 'callId');
+    return next(platform);
+  });
 
   LinphonePlatform _managedPlatform() {
     linphoneSdkMode.requireManagedAvailable();

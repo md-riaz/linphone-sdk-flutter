@@ -17,9 +17,7 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
         let events = FlutterEventChannel(
             name: "linphone_sdk_flutter/events", binaryMessenger: registrar.messenger
         )
-        plugin.engine.onState = { [weak plugin] kind, state in
-            plugin?.events?(["kind": kind, "state": state])
-        }
+        plugin.engine.onEvent = { [weak plugin] event in plugin?.events?(event) }
         registrar.addMethodCallDelegate(plugin, channel: methods)
         events.setStreamHandler(plugin)
         registrar.addApplicationDelegate(plugin)
@@ -76,7 +74,13 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
                 requestMicrophone(result)
                 return
             default:
-                result(FlutterMethodNotImplemented)
+                guard ManagedCallControls.methods.contains(call.method) else {
+                    result(FlutterMethodNotImplemented)
+                    return
+                }
+                try AppleNativeSdk.requireLegacy(for: self)
+                if ["dialCall", "answerCall"].contains(call.method) { try requireMicrophone() }
+                result(try engine.manage(call.method, args: arguments))
                 return
             }
             result(nil)
@@ -84,6 +88,8 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
             result(FlutterError(code: error.code, message: error.message, details: nil))
         } catch let error as SipFailure {
             result(error.flutterError)
+        } catch let error as ManagedCallFailure {
+            result(FlutterError(code: error.code, message: error.message, details: nil))
         } catch {
             // SDK exception text is not forwarded: it may expose SIP credentials or URIs.
             result(FlutterError(
@@ -99,9 +105,7 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
         if let state = engine.registrationState {
             events(["kind": "registration", "state": state])
         }
-        if let state = engine.callState {
-            events(["kind": "call", "state": state])
-        }
+        for state in engine.callStates { events(state) }
         return nil
     }
 
@@ -175,7 +179,7 @@ private struct SipFailure: Error {
     }
 }
 
-/// One account and one active audio call. The SDK runs only while a core is in use.
+/// One account and its managed calls. The SDK runs only while a Core is in use.
 private final class SipEngine {
     // Liblinphone process-wide resources should have only one Flutter engine owner.
     private static weak var owner: SipEngine?
@@ -188,10 +192,25 @@ private final class SipEngine {
     private var shutdownDeadline: UInt64?
     private var shutdownCompletions: [FlutterResult] = []
 
-    var onState: ((String, String) -> Void)?
+    var onEvent: (([String: Any]) -> Void)?
+    private let controls = ManagedCallControls()
 
     var registrationState: String? { account.map { String(describing: $0.state) } }
-    var callState: String? { activeCall.map { String(describing: $0.state) } }
+    var callStates: [[String: Any]] { controls.states(core) }
+
+    init() {
+        controls.onEvent = { [weak self] event in self?.onEvent?(event) }
+    }
+
+    func manage(_ method: String, args: [String: Any]) throws -> Any? {
+        guard shutdownDeadline == nil else {
+            throw SipFailure("SHUTDOWN_PENDING", "Wait for the SIP engine to finish shutting down.")
+        }
+        return try controls.handle(
+            method, args: args, sdk: core,
+            dial: { try self.startCall($0, recordPath: $1) },
+            answer: { try self.answerCall($0, recordPath: $1) })
+    }
 
     private var activeCall: Call? {
         core?.calls.first { call in
@@ -285,7 +304,7 @@ private final class SipEngine {
         switch account.state {
         case .None, .Cleared, .Failed:
             removeAccount(from: core)
-            onState?("registration", "None")
+            onEvent?(["kind": "registration", "state": "None"])
         default:
             // Keep AuthInfo available for a registrar's challenge to the unregister request.
             guard let params = account.params?.clone() else {
@@ -298,30 +317,46 @@ private final class SipEngine {
     }
 
     func dial(_ uri: String) throws {
+        guard activeCall == nil else {
+            throw SipFailure("CALL_ACTIVE", "Use dialCall to place a separate call.")
+        }
+        _ = try startCall(uri, recordPath: nil)
+    }
+
+    private func startCall(_ uri: String, recordPath: String?) throws -> Call {
         guard shutdownDeadline == nil, unregisterDeadline == nil,
               let core, let account, [.Ok, .Refreshing].contains(account.state) else {
             throw SipFailure("NOT_REGISTERED", "Wait for SIP registration before placing a call.")
-        }
-        guard activeCall == nil else {
-            throw SipFailure("CALL_ACTIVE", "End the active call first.")
         }
         let address = try sipAddress(uri)
         guard address.username?.isEmpty == false else {
             throw SipFailure("INVALID_ARGUMENT", "The call target needs a SIP username.")
         }
         let params = try audioCallParams(core: core, call: nil)
+        params.recordFile = recordPath
         core.micEnabled = true
-        guard core.inviteAddressWithParams(addr: address, params: params) != nil else {
+        guard let call = core.inviteAddressWithParams(addr: address, params: params) else {
             throw SipFailure("SDK_REJECTED", "Liblinphone did not create the call.")
         }
+        return call
     }
 
     func answer() throws {
-        guard shutdownDeadline == nil, let core, let call = activeCall,
+        guard let call = core?.calls.first(where: {
+            [.IncomingReceived, .IncomingEarlyMedia].contains($0.state)
+        }) else {
+            throw SipFailure("CALL_NOT_RINGING", "There is no incoming call to answer.")
+        }
+        try answerCall(call, recordPath: nil)
+    }
+
+    private func answerCall(_ call: Call, recordPath: String?) throws {
+        guard shutdownDeadline == nil, let core,
               [.IncomingReceived, .IncomingEarlyMedia].contains(call.state) else {
             throw SipFailure("CALL_NOT_RINGING", "There is no incoming call to answer.")
         }
         let params = try audioCallParams(core: core, call: call)
+        params.recordFile = recordPath
         core.micEnabled = true
         try call.acceptWithParams(params: params)
     }
@@ -359,7 +394,7 @@ private final class SipEngine {
     }
 
     func dispose() {
-        onState = nil
+        onEvent = nil
         finishShutdown()
     }
 
@@ -374,7 +409,7 @@ private final class SipEngine {
             configPath: nil, factoryConfigPath: nil, systemContext: nil
         )
         value.autoIterateEnabled = false
-        value.maxCalls = 1
+        controls.configure(value)
         value.pushNotificationEnabled = false
         value.videoCaptureEnabled = false
         value.videoDisplayEnabled = false
@@ -382,12 +417,15 @@ private final class SipEngine {
         value.verifyServerCn(yesno: true)
 
         let observer = CoreDelegateStub(
-            onCallStateChanged: { [weak self] _, _, state, _ in
-                self?.onState?("call", String(describing: state))
+            onCallStateChanged: { [weak self] sdk, call, state, _ in
+                self?.controls.callState(sdk, call, state)
+            },
+            onConferenceStateChanged: { [weak self] _, conference, state in
+                self?.controls.conferenceState(conference, state)
             },
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
                 guard let self, self.account === changed else { return }
-                self.onState?("registration", String(describing: state))
+                self.onEvent?(["kind": "registration", "state": String(describing: state)])
             }
         )
         value.addDelegate(delegate: observer)
@@ -425,7 +463,7 @@ private final class SipEngine {
         if let deadline = unregisterDeadline {
             if time >= deadline || account?.state == .Cleared || account?.state == .Failed {
                 if time >= deadline && account?.state != .Cleared {
-                    onState?("registration", "Failed")
+                    onEvent?(["kind": "registration", "state": "Failed"])
                 }
                 // Never remove the account from inside an SDK notification.
                 removeAccount(from: core)
@@ -452,6 +490,7 @@ private final class SipEngine {
         delegate = nil
         unregisterDeadline = nil
         shutdownDeadline = nil
+        controls.reset()
         let callbacks = shutdownCompletions
         shutdownCompletions.removeAll()
         callbacks.forEach { $0(error) }
