@@ -1,0 +1,65 @@
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import tarfile
+import unittest
+from unittest.mock import patch
+
+import publish_rc as rc
+
+
+def archive(content, name="README.md", mtime=0):
+    output = BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as tar:
+        member = tarfile.TarInfo(name)
+        member.size = len(content)
+        member.mtime = mtime
+        tar.addfile(member, BytesIO(content))
+    return output.getvalue()
+
+
+class PublishRcTest(unittest.TestCase):
+    def test_dry_run_allows_only_known_warning(self):
+        known = ("Package validation found the following potential issue:\n"
+                 f"* {rc.KNOWN_WARNING}\n"
+                 "The server may enforce additional checks.\n\nPackage has 1 warning.\n")
+        self.assertTrue(rc.acceptable_dry_run(0, "Package has 0 warnings."))
+        self.assertTrue(rc.acceptable_dry_run(65, known))
+        self.assertFalse(rc.acceptable_dry_run(65, known.replace(rc.KNOWN_WARNING, "unknown")))
+        self.assertFalse(rc.acceptable_dry_run(65, known + "Error: another issue"))
+        self.assertFalse(rc.acceptable_dry_run(1, known))
+        self.assertFalse(rc.acceptable_dry_run(0, "unexpected successful output"))
+
+    def test_publish_graph(self):
+        self.assertEqual(len(rc.ORDER), 8)
+        for index, name in enumerate(rc.ORDER):
+            self.assertLessEqual(set(rc.DEPS[name]), set(rc.ORDER[:index]))
+        self.assertEqual(rc.DEPS[rc.BASE], rc.ORDER[:-1])
+
+    def test_archive_equivalence_ignores_metadata_not_source_changes(self):
+        local = archive(b"original", mtime=1)
+        self.assertEqual(rc.members(local), rc.members(archive(b"original", mtime=2)))
+        self.assertNotEqual(rc.members(local), rc.members(archive(b"changed", mtime=1)))
+
+    def test_resume_rejects_unrelated_package_under_same_version(self):
+        bad = archive(b"different")
+        with TemporaryDirectory() as directory:
+            local = Path(directory) / "source.tar.gz"
+            local.write_bytes(archive(b"original"))
+            with patch.object(rc, "request", return_value=bad):
+                with self.assertRaisesRegex(ValueError, "differs from this checkout"):
+                    rc.verify_existing(rc.BASE, "5.5.49-rc.1",
+                                       {"archive_sha256": rc.sha256(bad).hexdigest()}, local)
+                with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                    rc.verify_existing(rc.BASE, "5.5.49-rc.1", {}, local)
+
+    def test_registry_absence_and_unexpected_id(self):
+        with patch.object(rc, "request", return_value=None):
+            self.assertIsNone(rc.hosted_version(rc.BASE, "5.5.49-rc.1"))
+        with patch.object(rc, "request", return_value=b'{"version":"wrong"}'):
+            with self.assertRaisesRegex(ValueError, "Unexpected registry metadata"):
+                rc.hosted_version(rc.BASE, "5.5.49-rc.1")
+
+
+if __name__ == "__main__":
+    unittest.main()

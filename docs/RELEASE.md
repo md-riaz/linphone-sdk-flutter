@@ -63,13 +63,45 @@ overrides. If the public registry is unreachable, use `--archives --consumer`
 for the offline archive and consumer checks only. Neither mode uploads a
 package or proves hosted dependency resolution.
 
-1. After the checks pass and publication is approved, publish in dependency order: platform interface and standalone FFI package, then
-   five native adapters, then the app-facing package. First-time dependent-package
-   validation can flag siblings not yet on the public registry; don't push a partial public release just
-   to test it.
-2. Submit the first version of each package manually under the approved
-   publisher; verify resolution from a blank Flutter app. Only release the
-   app-facing package after all native packages are available.
-3. For subsequent releases, configure pub.dev trusted publishing (OIDC) and protected per-package tags such as
-   `linphone_sdk_flutter_windows-v{{version}}`. Require a green matrix
-   and an approval gate; keep long-lived publishing credentials out of CI.
+### Publish an RC from Windows Git Bash
+
+Install Flutter 3.50.3 (with its bundled Dart 3.14.3) and Python 3.12 or
+newer. Put Flutter's `bin` directory on PATH. Use a normal Git Bash
+window on the PC where you will open Google sign-in:
+
+```bash
+git -c core.autocrlf=false clone https://github.com/md-riaz/linphone-sdk-flutter.git
+cd linphone-sdk-flutter
+bash tool/publish_rc.sh --check  # optional: no login or upload
+bash tool/publish_rc.sh
+```
+
+Review the eight archives and type the exact RC version to start. Follow
+Pub's per-package confirmation prompts. The first publish opens or prints
+a Google authorization link; open it in the **browser on the same PC**
+and choose the intended Google account. Do not paste passwords, codes,
+callback URLs, or tokens into chat. Pub manages credentials and reuses
+them for the other packages under that local user.
+
+The script uploads in dependency order: platform interface and standalone
+FFI package, five native adapters, then the app-facing package. It waits
+for each hosted version, rechecks the archive, and only accepts the known
+optional homepage/repository dry-run recommendation. It never forces
+publication or bypasses validation on the upload command. A native SDK
+binary in a package archive stops the release.
+
+For the next RC, pull the reviewed commit with the new synchronized version
+and run the same command. If a run stops halfway, rerun from the same clean
+checkout. The script skips an existing version only if the hosted archive
+matches by file contents. Do not publish changed files under a version that
+is already hosted. Use a checkout without line-ending conversions so the
+archives are comparable across machines.
+
+The script tests a new app outside the workspace with a clean cache and no
+overrides, confirming that all eight packages resolve from pub.dev. This is
+not a native runtime test. Consumers add only `linphone_sdk_flutter`.
+
+Stable releases still require the runtime sign-off above. For future CI
+publication, consider pub.dev trusted publishing (OIDC), protected
+per-package tags and approval gates. Keep long-lived publishing credentials
+out of CI.
