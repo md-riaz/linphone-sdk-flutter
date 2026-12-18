@@ -32,6 +32,7 @@ template <typename T, void (*Unref)(T*)>
 using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 
 using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 using linphone_sdk_flutter_linux::CallName;
 using linphone_sdk_flutter_linux::IsSipUri;
 using linphone_sdk_flutter_linux::RegistrationName;
@@ -377,11 +378,16 @@ struct Session {
       if (state == LinphoneCallStateReleased) self->dnd_calls.erase(call);
       return;
     }
-    if (self->do_not_disturb && IsRingingIncomingCall(state)) {
+    if (state == LinphoneCallStatePushIncomingReceived && self->do_not_disturb &&
+        !self->call_ids.count(call)) {
+      return;
+    }
+    if (ShouldAutoDeclineIncomingCall(self->do_not_disturb,
+                                      self->call_ids.count(call) != 0, state)) {
       // Mark before declining: the SDK may emit End synchronously.
       self->dnd_calls.insert(call);
-      linphone_call_decline(call, LinphoneReasonBusy);
-      return;
+      if (linphone_call_decline(call, LinphoneReasonBusy) == 0) return;
+      self->dnd_calls.erase(call);
     }
     // Use a copy because callback-driven cleanup can invalidate a map entry.
     const std::string id = self->CallId(call);

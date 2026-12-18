@@ -55,6 +55,7 @@ using ConferenceParams =
     LinphonePtr<LinphoneConferenceParams, linphone_conference_params_unref>;
 
 using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 
 constexpr UINT kIterateIntervalMs = 20;
 constexpr int kMaxCalls = 8;
@@ -376,8 +377,12 @@ class Plugin final : public flutter::Plugin {
       if (state == LinphoneCallStateReleased) plugin->hidden_calls_.erase(call);
       return;
     }
-    if (state == LinphoneCallStatePushIncomingReceived && plugin->dnd_) return;
-    if (IsRingingIncomingCall(state) && plugin->dnd_) {
+    if (state == LinphoneCallStatePushIncomingReceived && plugin->dnd_ &&
+        !plugin->call_ids_.count(call)) {
+      return;
+    }
+    if (ShouldAutoDeclineIncomingCall(plugin->dnd_,
+                                      plugin->call_ids_.count(call) != 0, state)) {
       plugin->hidden_calls_.insert(call);
       // Suppress the incoming UI event before the SDK can synchronously send
       // End/Released. BUSY leaves all existing call legs untouched.

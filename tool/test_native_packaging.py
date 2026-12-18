@@ -45,6 +45,7 @@ enum LinphoneCallState {
             write(root, "incoming.cc", """
 #include "incoming_call_policy.h"
 using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 static_assert(IsRingingIncomingCall(LinphoneCallStateIncomingReceived));
 static_assert(IsRingingIncomingCall(LinphoneCallStateIncomingEarlyMedia));
 static_assert(!IsRingingIncomingCall(LinphoneCallStatePushIncomingReceived));
@@ -56,6 +57,17 @@ static_assert(!IsRingingIncomingCall(LinphoneCallStatePaused));
 static_assert(!IsRingingIncomingCall(LinphoneCallStateError));
 static_assert(!IsRingingIncomingCall(LinphoneCallStateEnd));
 static_assert(!IsRingingIncomingCall(LinphoneCallStateReleased));
+// A previously surfaced call keeps the same visible lifecycle after DND
+// is enabled between IncomingReceived and IncomingEarlyMedia.
+static_assert(!ShouldAutoDeclineIncomingCall(false, false, LinphoneCallStateIncomingReceived));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateIncomingEarlyMedia));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateIncomingReceived));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateEnd));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateReleased));
+static_assert(ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStateIncomingReceived));
+static_assert(ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStateIncomingEarlyMedia));
+static_assert(!ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStatePushIncomingReceived));
+static_assert(!ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStateStreamsRunning));
 int main() { return 0; }
 """)
             headers = []
