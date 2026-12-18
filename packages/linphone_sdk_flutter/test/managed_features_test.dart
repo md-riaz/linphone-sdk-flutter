@@ -201,6 +201,16 @@ void main() {
     },
   );
 
+  test('incoming early media remains an actionable incoming phase', () {
+    const event = SipEvent(
+      SipEventKind.call,
+      'IncomingEarlyMedia',
+      callId: first,
+    );
+    expect(event.callPhase, SipCallPhase.incoming);
+    expect(event.callId, first);
+  });
+
   test(
     'invalid input is rejected before crossing the method channel',
     () async {

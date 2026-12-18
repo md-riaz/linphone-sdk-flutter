@@ -1,5 +1,6 @@
 #include "include/linphone_sdk_flutter_linux/linphone_sdk_flutter_linux_plugin.h"
 
+#include "incoming_call_policy.h"
 #include "sip_contract.h"
 
 #include <bctoolbox/list.h>
@@ -30,6 +31,7 @@ constexpr gint64 kUnregisterTimeoutUs = 8 * G_USEC_PER_SEC;
 template <typename T, void (*Unref)(T*)>
 using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 
+using linphone_sdk_flutter::IsRingingIncomingCall;
 using linphone_sdk_flutter_linux::CallName;
 using linphone_sdk_flutter_linux::IsSipUri;
 using linphone_sdk_flutter_linux::RegistrationName;
@@ -267,7 +269,7 @@ struct Session {
 
   LinphoneCall* RingingCall() const {
     for (auto* call : LiveCalls()) {
-      if (linphone_call_get_state(call) == LinphoneCallStateIncomingReceived) return call;
+      if (IsRingingIncomingCall(linphone_call_get_state(call))) return call;
     }
     return nullptr;
   }
@@ -375,7 +377,7 @@ struct Session {
       if (state == LinphoneCallStateReleased) self->dnd_calls.erase(call);
       return;
     }
-    if (self->do_not_disturb && state == LinphoneCallStateIncomingReceived) {
+    if (self->do_not_disturb && IsRingingIncomingCall(state)) {
       // Mark before declining: the SDK may emit End synchronously.
       self->dnd_calls.insert(call);
       linphone_call_decline(call, LinphoneReasonBusy);
@@ -728,7 +730,7 @@ struct Session {
     LinphoneCall* ringing = targeted ? RequireCall(call, args) : RingingCall();
     if (targeted && !ringing) return;
     if (ringing == nullptr ||
-        linphone_call_get_state(ringing) != LinphoneCallStateIncomingReceived) {
+        !IsRingingIncomingCall(linphone_call_get_state(ringing))) {
       Fail(call, "CALL_NOT_RINGING", "There is no ringing call to answer.");
       return;
     }
@@ -759,7 +761,7 @@ struct Session {
     const auto state = linphone_call_get_state(call);
     int rc = -1;
     if (method == "rejectCall") {
-      if (state != LinphoneCallStateIncomingReceived) {
+      if (!IsRingingIncomingCall(state)) {
         Fail(message, "CALL_NOT_RINGING", "Only a ringing call can be rejected.");
         return;
       }

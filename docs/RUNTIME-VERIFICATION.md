@@ -27,6 +27,13 @@ separate results.
 
 ## B. Foreground SIP and media
 
+To compare with a working client, use the same disposable account,
+explicit transport, network and audio devices. Run one client at a time
+so registrations do not compete. Confirm the negotiated codec and
+speech in both directions; a connected state is not an audio pass.
+On Windows and Linux, also exercise an incoming call during early media:
+answer it in one run, reject it in a second, then confirm DND leaves an
+existing call untouched.
 Use disposable lab accounts and an independent SIP endpoint. Never use
 production credentials or put credentials, participant identities or
 unsanitized SIP logs in this repository.
