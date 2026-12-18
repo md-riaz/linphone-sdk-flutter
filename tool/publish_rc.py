@@ -148,6 +148,21 @@ def hosted_consumer(dart, flutter, directory, version):
     print(f"PASS: fresh external app resolved all eight hosted packages at {version}.", flush=True)
 
 
+def fvm_toolchain():
+    """Return FVM's project-local Flutter and Dart commands, when installed."""
+    bin_dir = ROOT / ".fvm" / "flutter_sdk" / "bin"
+    # Git Bash may launch an MSYS Python (os.name == "posix") on Windows.
+    # Prefer FVM's Windows launchers when present rather than its CRLF shell scripts.
+    suffixes = (".bat", ".cmd", ".exe", "")
+
+    def command(name):
+        return next((str(bin_dir / f"{name}{suffix}") for suffix in suffixes
+                     if (bin_dir / f"{name}{suffix}").is_file()), None)
+
+    flutter, dart = command("flutter"), command("dart")
+    return (flutter, dart) if flutter and dart else None
+
+
 def run(check_only):
     if not check_only and not sys.stdin.isatty():
         raise ValueError(
@@ -160,9 +175,10 @@ def run(check_only):
     if os.environ.get("PUB_HOSTED_URL", REGISTRY).rstrip("/") != REGISTRY:
         raise ValueError("Unset PUB_HOSTED_URL; this script publishes only to pub.dev")
     os.environ["PUB_HOSTED_URL"] = REGISTRY
-    flutter, dart = shutil.which("flutter"), shutil.which("dart")
+    toolchain = fvm_toolchain()
+    flutter, dart = toolchain or (shutil.which("flutter"), shutil.which("dart"))
     if not flutter or not dart or Path(flutter).resolve().parent != Path(dart).resolve().parent:
-        raise ValueError("Put Flutter 3.50.3's bin directory on PATH (use its bundled dart)")
+        raise ValueError("Run `fvm install`, or put Flutter 3.50.3's bin directory on PATH (use its bundled dart)")
     flutter_info = json.loads(subprocess.check_output([flutter, "--version", "--machine"]))
     if (flutter_info.get("frameworkVersion"), flutter_info.get("dartSdkVersion")) != ("3.50.3", "3.14.3"):
         raise ValueError("Use the pinned Flutter 3.50.3 / Dart 3.14.3 toolchain")

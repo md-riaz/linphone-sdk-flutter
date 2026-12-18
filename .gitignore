@@ -31,3 +31,6 @@ pubspec_overrides.yaml
 *.pfx
 *.mobileprovision
 __pycache__/
+
+# FVM stores the selected Flutter SDK locally; keep the version in .fvmrc.
+.fvm/

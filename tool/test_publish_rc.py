@@ -39,6 +39,29 @@ class PublishRcTest(unittest.TestCase):
         self.assertFalse(rc.acceptable_dry_run(0, "Package has 10 warnings."))
         self.assertFalse(rc.acceptable_dry_run(0, "unexpected successful output"))
 
+    def test_fvm_toolchain_uses_project_sdk(self):
+        with TemporaryDirectory() as directory:
+            bin_dir = Path(directory) / ".fvm" / "flutter_sdk" / "bin"
+            bin_dir.mkdir(parents=True)
+            for name in ("flutter", "dart"):
+                (bin_dir / name).touch()
+            with patch.object(rc, "ROOT", Path(directory)):
+                self.assertEqual(rc.fvm_toolchain(),
+                                 (str(bin_dir / "flutter"), str(bin_dir / "dart")))
+            for name in ("flutter.bat", "dart.bat"):
+                (bin_dir / name).touch()
+            with patch.object(rc, "ROOT", Path(directory)):
+                self.assertEqual(rc.fvm_toolchain(),
+                                 (str(bin_dir / "flutter.bat"), str(bin_dir / "dart.bat")))
+
+    def test_fvm_toolchain_requires_both_commands(self):
+        with TemporaryDirectory() as directory:
+            bin_dir = Path(directory) / ".fvm" / "flutter_sdk" / "bin"
+            bin_dir.mkdir(parents=True)
+            (bin_dir / "flutter").touch()
+            with patch.object(rc, "ROOT", Path(directory)):
+                self.assertIsNone(rc.fvm_toolchain())
+
     def test_publish_graph(self):
         self.assertEqual(len(rc.ORDER), 8)
         for index, name in enumerate(rc.ORDER):

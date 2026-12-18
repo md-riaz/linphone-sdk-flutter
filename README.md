@@ -162,6 +162,19 @@ real devices are useful; follow the
 [runtime test protocol](docs/RUNTIME-VERIFICATION.md). Maintainers also use the
 [release checklist](docs/RELEASE.md) and [SDK upgrade guide](docs/UPGRADING-SDK.md).
 
+## Development
+
+Use the Flutter 3.50.3 / Dart 3.14.3 toolchain pinned in [`.fvmrc`](.fvmrc).
+With [FVM](https://fvm.app/) installed, run from the repository root:
+
+```sh
+fvm install
+fvm flutter pub get
+fvm flutter analyze
+(cd packages/linphone_sdk_flutter_platform_interface && fvm flutter test)
+(cd packages/linphone_sdk_flutter && fvm flutter test)
+```
+
 ## License
 
 The wrapper is licensed under [AGPL-3.0-only](LICENSE). Liblinphone and its

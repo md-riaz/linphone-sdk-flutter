@@ -65,13 +65,14 @@ package or proves hosted dependency resolution.
 
 ### Publish an RC from Windows Git Bash
 
-Install Flutter 3.50.3 (with its bundled Dart 3.14.3) and Python 3.12 or
-newer. Put Flutter's `bin` directory on PATH. Use a normal Git Bash
-window on the PC where you will open Google sign-in:
+Install [FVM](https://fvm.app/) and Python 3.12 or newer. Use a normal Git
+Bash window on the PC where you will open Google sign-in, then install the
+Flutter version pinned in [`.fvmrc`](../.fvmrc):
 
 ```bash
 git -c core.autocrlf=false clone https://github.com/md-riaz/linphone-sdk-flutter.git
 cd linphone-sdk-flutter
+fvm install
 bash tool/publish_rc.sh --check  # optional: no login or upload
 bash tool/publish_rc.sh
 ```
