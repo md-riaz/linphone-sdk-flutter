@@ -21,6 +21,14 @@ compatibility from a version string outside this policy.
 The app-facing package depends on its own adapters, platform interface and
 FFI package at exact matching versions. Third-party Dart dependencies are
 not pinned by this rule. An app still adds only `linphone_sdk_flutter`.
+
+Pub warns that internal exact constraints are narrow. This is expected for
+the coordinated native-ABI packages: widening the constraints would let the
+solver mix adapters and bindings from different releases. The standard
+`pub publish --dry-run` currently exits 65 for packages declaring those
+exact sibling pins. Keep reporting the warnings; review them separately
+from archive/consumer checks and do not automatically ignore warnings when
+publishing.
 To inspect the local plugin build without loading native code:
 
 ```dart
