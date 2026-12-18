@@ -160,6 +160,11 @@ def hosted_consumer(dart, flutter, directory, version):
 
 
 def run(check_only):
+    if not check_only and not sys.stdin.isatty():
+        raise ValueError(
+            "Publishing needs an interactive console. On Windows open Windows Terminal "
+            "PowerShell in this checkout and run: py -3 tool/publish_rc.py"
+        )
     os.environ["BOT"] = "true"  # Do not probe cloud instance metadata from Flutter.
     os.environ["FLUTTER_SUPPRESS_ANALYTICS"] = "true"
     os.environ["DART_SUPPRESS_ANALYTICS"] = "true"
@@ -201,8 +206,6 @@ def run(check_only):
         if check_only:
             print("Checked all 8 source-only archives and hosted status. No package uploaded.", flush=True)
             return
-        if not sys.stdin.isatty():
-            raise ValueError("Run from an interactive Git Bash terminal")
         if existing != set(ORDER) and input(f"Type {version} to proceed to Pub upload prompts: ").strip() != version:
             print("Cancelled; no package uploaded by this run.")
             return
