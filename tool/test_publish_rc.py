@@ -19,6 +19,13 @@ def archive(content, name="README.md", mtime=0):
 
 
 class PublishRcTest(unittest.TestCase):
+    def test_noninteractive_publish_stops_before_checks(self):
+        with patch.object(rc.sys.stdin, "isatty", return_value=False):
+            with patch.object(rc, "clean_head") as clean_head:
+                with self.assertRaisesRegex(ValueError, "Windows Terminal PowerShell"):
+                    rc.run(False)
+                clean_head.assert_not_called()
+
     def test_dry_run_allows_only_known_warning(self):
         known = ("Package validation found the following potential issue:\n"
                  f"* {rc.KNOWN_WARNING}\n"

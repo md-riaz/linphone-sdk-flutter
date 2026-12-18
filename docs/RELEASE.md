@@ -76,7 +76,16 @@ bash tool/publish_rc.sh --check  # optional: no login or upload
 bash tool/publish_rc.sh
 ```
 
-Review the eight archives and type the exact RC version to start. Follow
+Some Git Bash (mintty) configurations do not expose stdin as a Windows
+console. The launcher uses `winpty` when necessary and available. Otherwise,
+open Windows Terminal PowerShell in the same checkout and run:
+
+```powershell
+py -3 tool/publish_rc.py
+```
+
+A successful `--check` does not test interactive input. Review the eight
+archives and type the exact RC version to start. Follow
 Pub's per-package confirmation prompts. The first publish opens or prints
 a Google authorization link; open it in the **browser on the same PC**
 and choose the intended Google account. Do not paste passwords, codes,
