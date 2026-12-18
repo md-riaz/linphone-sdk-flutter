@@ -32,6 +32,27 @@ BLOCKED_EXTENSION = re.compile(
     r"(?i)(?:\.a|\.aab|\.aar|\.apk|\.dll|\.dylib|\.ipa|\.jar|\.jks|\.keystore|\.lib|"
     r"\.p12|\.pfx|\.mobileprovision|\.so(?:\.[0-9]+)*|\.tar\.gz|\.zip)$"
 )
+BINARY_SIGNATURES = (
+    b"\x7fELF", b"!<arch>\n", b"!<thin>\n", b"\xca\xfe\xba\xbe",
+    b"\xca\xfe\xba\xbf", b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca",
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe", b"PK\x03\x04", b"PK\x05\x06",
+    b"\x1f\x8b", b"7z\xbc\xaf'\x1c", b"\x00asm",
+)
+
+
+def is_binary(stream):
+    header = stream.read(64)
+    if header.startswith(BINARY_SIGNATURES):
+        return True
+    if len(header) == 64 and header.startswith(b"MZ"):
+        offset = int.from_bytes(header[60:64], "little")
+        if offset >= 64:
+            stream.seek(offset)
+            return stream.read(4) == b"PE\0\0"
+    return False
+
+
 BLOCKED_COMPONENT = {
     ".dart_tool", ".gradle", ".git", "ephemeral", "DerivedData", "Pods",
     "local.properties", "key.properties", "pubspec_overrides.yaml", "__pycache__",
@@ -60,13 +81,9 @@ def check_source(package):
     ).decode().split("\0")
     errors = file_errors(package, {name for name in files if name})
     spec = (root / "pubspec.yaml").read_text()
-    for key in ("repository", "issue_tracker"):
-        if not re.search(
-            rf"^{key}: https://github\.com/md-riaz/linphone-sdk-flutter(?:/[^\s]*)?$",
-            spec,
-            re.MULTILINE,
-        ):
-            errors.append(f"missing or unexpected {key} URL")
+    if re.search(r"(?im)^(?:homepage|repository|issue_tracker|documentation):"
+                 r"[^\n]*github\.com/md-riaz/linphone-sdk-flutter(?:[/'\"#?]|\s|$)", spec):
+        errors.append("private project URL in publication metadata")
     if re.search(r"^(publish_to|dependency_overrides):", spec, re.MULTILINE):
         errors.append("publish_to or dependency_overrides found in release package")
     if re.search(r"^\s+(?:path|git):", spec, re.MULTILINE):
@@ -108,6 +125,11 @@ def check_archive(package, dart, directory, dry_run):
             for entry in entries if not entry.isfile() and not entry.isdir()
         )
         errors.extend(file_errors(package, [entry.name for entry in entries if entry.isfile()]))
+        for entry in entries:
+            if entry.isfile():
+                with tar.extractfile(entry) as stream:
+                    if is_binary(stream):
+                        errors.append(f"binary content in archive: {entry.name}")
     print(f"{package}: archive {archive.stat().st_size:,} compressed bytes", flush=True)
     return errors
 

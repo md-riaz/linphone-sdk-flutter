@@ -3,6 +3,11 @@
 The first public release is one coordinated release for Android, iOS,
 Windows x64 desktop, macOS and Linux. There is no Android-only first release.
 
+A source-only public RC can precede the device sign-off if explicitly
+approved. It must disclose the outstanding live checks, pass release package
+checks, and use the same upstream pins as the proposed stable release.
+The full runtime protocol still gates stable publication.
+
 ## Before live testing
 
 Follow [Versioning](VERSIONING.md) for the coordinated package release and
@@ -10,8 +15,9 @@ native SDK pin. Keep an unvalidated candidate on the `-rc.N` version line.
 
 - Pin one upstream SDK release on all five platforms. Record origin,
   revision, digest or SwiftPM checksum, linked module licenses and notices.
-  Validate claimed minimum OS versions and architectures. Don't bundle
-  native archives in pub.dev packages without permission and a source plan.
+  Validate claimed minimum OS versions and architectures before claiming
+  tested support. Publish wrapper sources, not native SDK artifacts. Keep
+  fetches on the official pinned endpoints listed in [provenance](PROVENANCE.md).
 - Build the example from a clean checkout on each native toolchain. Check
   package discovery, fresh SDK install, desktop runtime library loading,
   Apple signing/entitlements and Android permission handling.
@@ -22,7 +28,8 @@ native SDK pin. Keep an unvalidated candidate on the `-rc.N` version line.
 - Verify installed-package use, not only workspace resolution. Replace
   git/path overrides with hosted version constraints for publishing.
 - Verify pub.dev package names and publisher ownership; add final repo,
-  documentation and issue links in each pubspec. Include LICENSE, README,
+  documentation and issue links only when publicly reachable. Omit private
+  repo/support URLs from pub metadata. Include LICENSE, README,
   CHANGELOG and a runnable app-facing example. Review package archive contents.
 
 Dispatch `apple-build-check.yml` on the candidate branch once GitHub runners
@@ -43,7 +50,7 @@ advertisement or successful build is not a pass for a native behavior.
 
 ## Device and media sign-off
 
-Complete the [runtime protocol](RUNTIME-VERIFICATION.md) on all five targets
+Before the stable release, complete the [runtime protocol](RUNTIME-VERIFICATION.md) on all five targets
 at the candidate SHA. Do not promote a successful compile, export audit,
 fixture test or offline Core smoke into a claim about real SIP audio.
 

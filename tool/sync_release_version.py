@@ -38,7 +38,14 @@ def release():
     return sdk, package
 
 
-def desired_manifests(version):
+def sibling_constraint(sdk, version):
+    major, minor, patch = map(int, sdk.split("."))
+    # The -0 ceiling also excludes prereleases of the next native SDK.
+    return f"'>={version} <{major}.{minor}.{patch + 1}-0'"
+
+
+def desired_manifests(sdk, version):
+    constraint = sibling_constraint(sdk, version)
     for package in PACKAGES:
         path = ROOT / "packages" / package / "pubspec.yaml"
         content = path.read_text()
@@ -53,7 +60,7 @@ def desired_manifests(version):
         pins = [entry[1] for entry in INTERNAL_PIN.findall(content)]
         if set(pins) != expected or len(pins) != len(expected):
             raise ValueError(f"Unexpected internal dependency set in {path}: {pins}")
-        yield path, INTERNAL_PIN.sub(lambda m: m[1] + version, content)
+        yield path, INTERNAL_PIN.sub(lambda m: m[1] + constraint, content)
     path = ROOT / "packages" / BASE / "example/pubspec.yaml"
     example, count = INTERNAL_PIN.subn(lambda m: m[1] + version, path.read_text())
     if count != 1 or INTERNAL_PIN.findall(example)[0][1] != BASE:
@@ -86,7 +93,7 @@ def main():
     parser.add_argument("--write", action="store_true", help="apply the release manifest")
     args = parser.parse_args()
     sdk, version = release()
-    targets = [*desired_manifests(version), (GENERATED, dart_build_info(sdk, version))]
+    targets = [*desired_manifests(sdk, version), (GENERATED, dart_build_info(sdk, version))]
     mismatches = []
     for path, expected in targets:
         actual = path.read_text() if path.exists() else None
@@ -105,7 +112,7 @@ def main():
             headings = re.findall(r"(?m)^## (.+)$", path.read_text())
             if not headings or headings[0].strip() != version:
                 raise SystemExit(f"Add the {version} release entry to {path.relative_to(ROOT)}.")
-    print(f"PASS {len(PACKAGES)} packages and exact internal pins: {version} (Liblinphone {sdk}).")
+    print(f"PASS {len(PACKAGES)} packages and same-SDK internal constraints: {version} (Liblinphone {sdk}).")
 
 
 if __name__ == "__main__":
