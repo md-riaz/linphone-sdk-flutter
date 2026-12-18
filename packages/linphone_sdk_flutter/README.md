@@ -1,7 +1,19 @@
 # Linphone SDK Flutter
 
 Unofficial Flutter bindings to Liblinphone SIP audio on Android, iOS, Windows
-desktop, macOS and Linux. Web is not in scope. This package is not yet published.
+desktop, macOS and Linux. Web is not in scope. This is an independent project,
+not affiliated with or endorsed by Belledonne Communications or Google.
+
+## Release candidate status
+
+This RC contains wrapper source only. It doesn't bundle or rehost Liblinphone:
+Linux builds the official Git commit; iOS and macOS use the pinned upstream
+SwiftPM tags; Android uses upstream Maven and Windows uses the checksummed
+upstream x64 SDK archive. See [third-party notices](THIRD_PARTY_NOTICES.md).
+
+Live SIP registration, incoming/outgoing calls and two-way audio are still
+pending release sign-off on Android, iOS, Windows, macOS and Linux. A build,
+API inventory or offline Core check is not a live call test.
 
 The managed Dart API uses the same interface on every supported target.
 Flutter selects the native implementation. The managed client covers one

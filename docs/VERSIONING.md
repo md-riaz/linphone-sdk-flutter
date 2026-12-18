@@ -18,17 +18,13 @@ be avoided, revisit the version policy explicitly before shipping it.
 other SemVer tools may ignore them for ordering, so do not deduce native
 compatibility from a version string outside this policy.
 
-The app-facing package depends on its own adapters, platform interface and
-FFI package at exact matching versions. Third-party Dart dependencies are
-not pinned by this rule. An app still adds only `linphone_sdk_flutter`.
+The app-facing package and its adapters accept only sibling releases built
+against the same exact native SDK. For RC 1 the range is
+`>=5.5.49-rc.1 <5.5.50-0`. The upper bound excludes even prereleases of
+the next SDK. Compatible wrapper fixes on the same SDK can resolve together;
+do not make breaking sibling API changes within that range. The native SDK
+pin itself remains exact on all targets. Apps add only `linphone_sdk_flutter`.
 
-Pub warns that internal exact constraints are narrow. This is expected for
-the coordinated native-ABI packages: widening the constraints would let the
-solver mix adapters and bindings from different releases. The standard
-`pub publish --dry-run` currently exits 65 for packages declaring those
-exact sibling pins. Keep reporting the warnings; review them separately
-from archive/consumer checks and do not automatically ignore warnings when
-publishing.
 To inspect the local plugin build without loading native code:
 
 ```dart

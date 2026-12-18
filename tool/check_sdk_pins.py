@@ -37,6 +37,15 @@ checks = [
     ("native audit commit", audit["commit"], commit),
     ("Android catalog version", android["sdkVersion"], version),
     ("Android catalog AAR hash", android["aarSha256"], android_hash),
+    ("Android official Maven origin", captured(ANDROID / "android/build.gradle.kts",
+                                               r'url = uri\("([^"]+)"\)'),
+     "https://download.linphone.org/releases/android/maven_repository"),
+    ("Linux official Git origin", captured(LINUX / "tool/build_sdk_linux.sh",
+                                            r'^readonly UPSTREAM=(\S+)$'),
+     "https://gitlab.linphone.org/BC/public/linphone-sdk.git"),
+    ("Windows official SDK origin", captured(WINDOWS / "windows/linphone_sdk.cmake",
+                                              r'"(https://[^"]+)".*\)'),
+     "https://download.linphone.org/releases/windows/sdk/${_linphone_windows_archive}"),
     ("Android Maven dependency", captured(ANDROID / "android/build.gradle.kts",
                                           r'linphone-sdk-android:([0-9.]+)'), version),
     ("Android strict Gradle pin", captured(ANDROID / "android/build.gradle.kts",
@@ -69,6 +78,9 @@ for host in ("ios", "macos"):
     package = BASE + host
     swift = ROOT / package / host / package
     checks.extend((
+        (f"{host} official SwiftPM Git origin", captured(swift / "Package.swift",
+                                                        r'url: "([^"]+)"'),
+         f"https://gitlab.linphone.org/BC/public/linphone-sdk-swift-{host}.git"),
         (f"{host} SwiftPM SDK version", captured(swift / "Package.swift",
                                                   r'exact: "([^"]+)"'), version),
         (f"{host} runtime SDK version", captured(swift / "Sources" / package / "AppleNativeSdk.swift",

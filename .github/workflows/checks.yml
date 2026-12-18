@@ -25,7 +25,8 @@ jobs:
       - run: python3 tool/sync_release_version.py
       - run: python3 tool/check_managed_types.py
       - run: python3 tool/check_managed_wire.py
-      - run: python3 tool/check_publish.py
+      - run: python3 -m unittest discover -s tool -p test_publish_policy.py
+      - run: python3 tool/check_publish.py --archives --consumer
       - run: python3 tool/test_native_packaging.py
       - run: dart format --output=none --set-exit-if-changed packages
       - run: flutter analyze

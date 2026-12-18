@@ -1,6 +1,10 @@
 # Native SDK provenance
 
-This project wraps official Liblinphone **5.5.49** rather than a Siprix binary or a fork.
+This project wraps official Liblinphone **5.5.49** rather than a Siprix binary or a fork. The upstream Git tag identifies the
+SDK source at commit `2e0df66a7805a1ccb7f4e27dcc6c36de215069b1`.
+Linux builds that Git revision directly; Apple resolves the official SwiftPM
+Git release tags. Android and Windows consume the matching vendor artifacts
+from their official hosts, not a build or mirror we publish.
 
 | Target | Source and integrity |
 |---|---|
