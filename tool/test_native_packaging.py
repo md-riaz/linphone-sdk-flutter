@@ -21,6 +21,65 @@ def write(root, path, value=""):
 
 
 class NativePackagingTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
+    def test_desktop_incoming_policy_accepts_early_media_only_while_ringing(self):
+        native_dirs = {
+            "linux": ROOT / "packages/linphone_sdk_flutter_linux/linux",
+            "windows": ROOT / "packages/linphone_sdk_flutter_windows/windows",
+        }
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            external_headers = os.environ.get("LINPHONE_TEST_INCLUDE")
+            include = Path(external_headers) if external_headers else root
+            if not external_headers:
+                # This fixture needs state names, not SDK libraries or sockets.
+                write(root, "linphone/enums/call-enums.h", """
+enum LinphoneCallState {
+  LinphoneCallStateIdle, LinphoneCallStateIncomingReceived,
+  LinphoneCallStateIncomingEarlyMedia, LinphoneCallStatePushIncomingReceived,
+  LinphoneCallStateOutgoingEarlyMedia, LinphoneCallStateConnected,
+  LinphoneCallStateStreamsRunning, LinphoneCallStatePaused,
+  LinphoneCallStateError, LinphoneCallStateEnd, LinphoneCallStateReleased,
+};
+""")
+            write(root, "incoming.cc", """
+#include "incoming_call_policy.h"
+using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
+static_assert(IsRingingIncomingCall(LinphoneCallStateIncomingReceived));
+static_assert(IsRingingIncomingCall(LinphoneCallStateIncomingEarlyMedia));
+static_assert(!IsRingingIncomingCall(LinphoneCallStatePushIncomingReceived));
+static_assert(!IsRingingIncomingCall(LinphoneCallStateOutgoingEarlyMedia));
+static_assert(!IsRingingIncomingCall(LinphoneCallStateIdle));
+static_assert(!IsRingingIncomingCall(LinphoneCallStateConnected));
+static_assert(!IsRingingIncomingCall(LinphoneCallStateStreamsRunning));
+static_assert(!IsRingingIncomingCall(LinphoneCallStatePaused));
+static_assert(!IsRingingIncomingCall(LinphoneCallStateError));
+static_assert(!IsRingingIncomingCall(LinphoneCallStateEnd));
+static_assert(!IsRingingIncomingCall(LinphoneCallStateReleased));
+// A previously surfaced call keeps the same visible lifecycle after DND
+// is enabled between IncomingReceived and IncomingEarlyMedia.
+static_assert(!ShouldAutoDeclineIncomingCall(false, false, LinphoneCallStateIncomingReceived));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateIncomingEarlyMedia));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateIncomingReceived));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateEnd));
+static_assert(!ShouldAutoDeclineIncomingCall(true, true, LinphoneCallStateReleased));
+static_assert(ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStateIncomingReceived));
+static_assert(ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStateIncomingEarlyMedia));
+static_assert(!ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStatePushIncomingReceived));
+static_assert(!ShouldAutoDeclineIncomingCall(true, false, LinphoneCallStateStreamsRunning));
+int main() { return 0; }
+""")
+            headers = []
+            for platform, directory in native_dirs.items():
+                headers.append((directory / "incoming_call_policy.h").read_bytes())
+                exe = root / f"incoming-{platform}"
+                run("c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(include), "-I", str(directory),
+                    str(root / "incoming.cc"), "-o", str(exe))
+                run(str(exe))
+            self.assertEqual(*headers)
+
     def test_windows_resources_resolve_to_runner_directory(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

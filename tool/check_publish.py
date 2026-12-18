@@ -25,8 +25,8 @@ REQUIRED = {
                         "android/src/main/assets/linphone_sdk_flutter_android/public-sdk-catalog.json"},
     BASE + "_ios": {"ios/linphone_sdk_flutter_ios/Package.swift"},
     BASE + "_macos": {"macos/linphone_sdk_flutter_macos/Package.swift"},
-    BASE + "_linux": {"linux/CMakeLists.txt", "tool/build_sdk_linux.sh"},
-    BASE + "_windows": {"windows/CMakeLists.txt", "windows/linphone_sdk.cmake"},
+    BASE + "_linux": {"linux/CMakeLists.txt", "linux/incoming_call_policy.h", "tool/build_sdk_linux.sh"},
+    BASE + "_windows": {"windows/CMakeLists.txt", "windows/incoming_call_policy.h", "windows/linphone_sdk.cmake"},
 }
 BLOCKED_EXTENSION = re.compile(
     r"(?i)(?:\.a|\.aab|\.aar|\.apk|\.dll|\.dylib|\.ipa|\.jar|\.jks|\.keystore|\.lib|"

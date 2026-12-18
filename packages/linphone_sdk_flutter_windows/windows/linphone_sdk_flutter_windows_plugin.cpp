@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include "include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h"
+#include "incoming_call_policy.h"
 
 #include <flutter/event_channel.h>
 #include <flutter/event_stream_handler_functions.h>
@@ -52,6 +53,9 @@ using CallRef = LinphonePtr<LinphoneCall, linphone_call_unref>;
 using Conference = LinphonePtr<LinphoneConference, linphone_conference_unref>;
 using ConferenceParams =
     LinphonePtr<LinphoneConferenceParams, linphone_conference_params_unref>;
+
+using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 
 constexpr UINT kIterateIntervalMs = 20;
 constexpr int kMaxCalls = 8;
@@ -369,8 +373,16 @@ class Plugin final : public flutter::Plugin {
                      LinphoneCallState state, const char*) {
     auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
     if (!plugin) return;
-    if (state == LinphoneCallStatePushIncomingReceived && plugin->dnd_) return;
-    if (state == LinphoneCallStateIncomingReceived && plugin->dnd_) {
+    if (plugin->hidden_calls_.count(call)) {
+      if (state == LinphoneCallStateReleased) plugin->hidden_calls_.erase(call);
+      return;
+    }
+    if (state == LinphoneCallStatePushIncomingReceived && plugin->dnd_ &&
+        !plugin->call_ids_.count(call)) {
+      return;
+    }
+    if (ShouldAutoDeclineIncomingCall(plugin->dnd_,
+                                      plugin->call_ids_.count(call) != 0, state)) {
       plugin->hidden_calls_.insert(call);
       // Suppress the incoming UI event before the SDK can synchronously send
       // End/Released. BUSY leaves all existing call legs untouched.
@@ -380,10 +392,6 @@ class Plugin final : public flutter::Plugin {
         plugin->Emit("call", "DndDeclineFailed", "callId", id, call);
         plugin->Emit("call", CallState(state), "callId", id, call);
       }
-      return;
-    }
-    if (plugin->hidden_calls_.count(call)) {
-      if (state == LinphoneCallStateReleased) plugin->hidden_calls_.erase(call);
       return;
     }
     const auto id = plugin->CallId(call);
@@ -783,7 +791,7 @@ class Plugin final : public flutter::Plugin {
   void Answer(LinphoneCall* call,
               const flutter::MethodCall<EncodableValue>& args,
               MethodResult& result) {
-    if (linphone_call_get_state(call) != LinphoneCallStateIncomingReceived) {
+    if (!IsRingingIncomingCall(linphone_call_get_state(call))) {
       result.Error("CALL_NOT_RINGING", "There is no ringing call.");
       return;
     }
@@ -814,7 +822,7 @@ class Plugin final : public flutter::Plugin {
     const auto state = linphone_call_get_state(call);
     int status = -1;
     if (method == "rejectCall") {
-      if (state != LinphoneCallStateIncomingReceived) {
+      if (!IsRingingIncomingCall(state)) {
         result.Error("CALL_NOT_RINGING", "Only an incoming ringing call can be rejected.");
         return;
       }
@@ -1158,7 +1166,7 @@ class Plugin final : public flutter::Plugin {
       if (method == "answer") {
         const auto calls = ActiveCalls();
         const auto incoming = std::find_if(calls.begin(), calls.end(), [](const auto* call) {
-          return linphone_call_get_state(call) == LinphoneCallStateIncomingReceived;
+          return IsRingingIncomingCall(linphone_call_get_state(call));
         });
         if (incoming == calls.end()) {
           result.Error("CALL_NOT_RINGING", "There is no ringing call.");
