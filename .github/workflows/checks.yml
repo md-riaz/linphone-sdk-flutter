@@ -22,6 +22,7 @@ jobs:
       - run: flutter pub get
       - run: python3 tool/generate_android_dart_api.py --check
       - run: python3 tool/check_sdk_pins.py
+      - run: python3 tool/sync_release_version.py
       - run: python3 tool/check_managed_types.py
       - run: python3 tool/check_managed_wire.py
       - run: python3 tool/check_publish.py

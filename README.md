@@ -52,6 +52,9 @@ conferences with disposable SIP accounts. These are managed native
 integration targets, not claims of device verification.
 
 
+The [release version](docs/VERSIONING.md) mirrors the exact Liblinphone SDK
+pin. All endorsed packages ship in lockstep, with one app dependency.
+
 ## Architecture
 
 One app-facing dependency, one typed platform interface, one standalone Dart

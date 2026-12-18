@@ -25,3 +25,6 @@ unless the supported behavior genuinely changes.
    [runtime verification](RUNTIME-VERIFICATION.md) on the intended candidate.
    Document behavior changes in release notes. Bump package/API versions using
    SemVer; the wrapper's version and the SDK pin are different identifiers.
+
+Use the [release manifest and version rules](VERSIONING.md) to synchronize
+the eight Dart packages after native pins have been updated.

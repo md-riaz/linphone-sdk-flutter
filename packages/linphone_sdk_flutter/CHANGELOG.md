@@ -1,4 +1,6 @@
-## 0.1.0
+## 5.5.49-rc.1
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
 
 - Initial five-platform federated implementation.
 - Add opt-in C bindings and typed Android Java SDK access pinned to 5.5.49.

@@ -66,6 +66,15 @@ conferences with disposable SIP accounts. These are managed native
 integration targets, not claims of device verification.
 
 
+## Versioning
+
+The numeric base matches the exact upstream Liblinphone SDK version,
+for example `5.5.49`. `-rc.N` marks a test candidate and `+N` is a compatible
+wrapper fix on the same native SDK pin. All endorsed packages release
+together; apps depend only on `linphone_sdk_flutter`.
+`LinphoneSdk.buildInfo` returns the Dart package version and expected native
+SDK pin without starting the native Core.
+
 ## Expert SDK access
 
 All imports below are opt-in and separate from the managed client:

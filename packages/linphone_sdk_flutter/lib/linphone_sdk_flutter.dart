@@ -1,6 +1,9 @@
 import 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_platform_interface.dart';
 
+import 'src/generated/sdk_build_info.dart';
 import 'src/session_mode.dart';
+
+export 'src/generated/sdk_build_info.dart' show LinphoneSdkBuildInfo;
 
 export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_platform_interface.dart'
     show
@@ -29,6 +32,9 @@ export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_pla
 /// its managed Core; creating a facade does not create another SIP session.
 final class LinphoneSdk {
   const LinphoneSdk();
+
+  /// The package version and SDK pin, without starting or loading a Core.
+  static LinphoneSdkBuildInfo get buildInfo => linphoneSdkBuildInfo;
 
   static Future<void>? _shutdownInFlight;
 

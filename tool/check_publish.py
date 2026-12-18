@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate Linphone Flutter release packages without uploading."""
 from pathlib import Path, PurePosixPath
+from sync_release_version import release
 import argparse
 import json
 import os
@@ -135,7 +136,7 @@ def check_consumer(flutter, directory):
     (app / "pubspec.yaml").write_text(
         "name: linphone_release_consumer\npublish_to: none\nenvironment:\n"
         "  sdk: '>=3.14.0 <4.0.0'\ndependencies:\n  flutter:\n    sdk: flutter\n"
-        f"  {BASE}: ^0.1.0\n"
+        f"  {BASE}: '{release()[1]}'\n"
     )
     (app / "pubspec_overrides.yaml").write_text(
         "dependency_overrides:\n" + "".join(

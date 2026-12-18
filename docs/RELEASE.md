@@ -5,6 +5,9 @@ Windows x64 desktop, macOS and Linux. There is no Android-only first release.
 
 ## Before live testing
 
+Follow [Versioning](VERSIONING.md) for the coordinated package release and
+native SDK pin. Keep an unvalidated candidate on the `-rc.N` version line.
+
 - Pin one upstream SDK release on all five platforms. Record origin,
   revision, digest or SwiftPM checksum, linked module licenses and notices.
   Validate claimed minimum OS versions and architectures. Don't bundle
