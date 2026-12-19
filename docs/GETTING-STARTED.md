@@ -1,0 +1,58 @@
+# Getting started
+
+Install the [published release candidate](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.1)
+in a Flutter app:
+
+```sh
+flutter pub add linphone_sdk_flutter:5.5.49-rc.1
+```
+
+Install only this package. Its dependencies select the native adapter.
+Flutter 3.50.3 / Dart 3.14.3 is the reproducible RC test toolchain, not a
+guarantee that every engine in the declared version range is suitable.
+
+| Target | Native SDK setup |
+| --- | --- |
+| Android | [Maven dependency and permissions](../packages/linphone_sdk_flutter_android/README.md) |
+| iOS | [SwiftPM, signing and microphone permission](../packages/linphone_sdk_flutter_ios/README.md) |
+| macOS | [SwiftPM and app sandbox configuration](../packages/linphone_sdk_flutter_macos/README.md) |
+| Windows x64 | [Official SDK provisioning and desktop build](../packages/linphone_sdk_flutter_windows/README.md) |
+| Linux | [Build and point to the standalone SDK](../packages/linphone_sdk_flutter_linux/README.md) |
+
+Subscribe to events before registering a disposable SIP account. Wait for
+registration `Ok` before dialing. Use `StreamsRunning` rather than a
+successful method return to tell when media is active. Call `shutdown()`
+when done with the Core. Start with the [managed API](MANAGED-API.md) and
+[softphone recipe](SOFTPHONE.md); use [expert bindings](NATIVE-API.md) only
+when you need direct SDK access.
+
+## Linux: Flutter 3.50.x dial crash
+
+If desktop Linux aborts on dial with `std::out_of_range`, check the Flutter
+engine version first. This was reproduced on Flutter 3.50.3 with the published
+RC. A Flutter engine symbol conflict prevents Liblinphone from catching an
+internal C++ exception; changing a SIP identity, password, or transport does
+not address this crash. See [Flutter #196402](https://github.com/flutter/flutter/issues/196402)
+and [the upstream fix](https://github.com/flutter/flutter/pull/196451).
+
+Prefer a stable Flutter version that includes the fix, and retest before
+shipping. For developers who need to test on 3.50.3 meanwhile, the following
+**optional app-local workaround** passed the loopback SIP test on Linux x64.
+Add it after `add_executable` in your app's `linux/runner/CMakeLists.txt`,
+so the system unwinder loads before Flutter. Rebuild the Linux runner.
+
+```cmake
+target_link_options(${BINARY_NAME} PRIVATE
+  "LINKER:--push-state,--no-as-needed,-lgcc_s,--pop-state")
+```
+
+Do not apply this to mobile, macOS, or Windows. The wrapper does not inject
+the workaround, patch Liblinphone, or change other applications' toolchains.
+
+## Report a problem
+
+Open a [GitHub issue](https://github.com/md-riaz/linphone-sdk-flutter/issues/new)
+with the Flutter and Liblinphone versions, OS and architecture, RC version,
+API entry point, and sanitized state events. Do not include SIP credentials,
+production endpoints, or call recordings. See the [validation matrix](VALIDATION.md)
+for what has and has not been tested.

@@ -39,10 +39,13 @@ include or redistribute native binaries.
    export LINPHONE_SDK_ROOT="$HOME/.local/linphone-sdk/5.5.49"
    ```
 
-4. Register that prefix's runtime library directory with your deployment's
-   loader. For local testing with the default `lib` directory:
+4. Return to your Flutter application's root (the directory containing your
+   app's `pubspec.yaml` and `linux/` runner), not this plugin package. Keep
+   `LINPHONE_SDK_ROOT` exported in the same shell. For local testing with the
+   SDK's default `lib` directory:
 
    ```sh
+   cd /path/to/your/flutter-app
    export LD_LIBRARY_PATH="$LINPHONE_SDK_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
    flutter run -d linux
    ```
