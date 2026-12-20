@@ -3,6 +3,7 @@
 The first public release is one coordinated release for Android, iOS,
 Windows x64 desktop, macOS and Linux. There is no Android-only first release.
 
+[5.5.49-rc.1 is published](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.1).
 A source-only public RC can precede the device sign-off if explicitly
 approved. It must disclose the outstanding live checks, pass release package
 checks, and use the same upstream pins as the proposed stable release.

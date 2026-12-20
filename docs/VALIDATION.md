@@ -10,7 +10,7 @@ checks used production SIP services or credentials.
 | iOS | 5.5.49 SwiftPM, device/simulator Mach-O exports and Swift syntax checked | Native Apple CI did not start because of GitHub billing; Xcode/device runtime unverified |
 | Windows x64 | Official ZIP, provisioning, adapter cross-compile and PE exports checked | Real MSVC Flutter build, Windows load and two-way audio unverified |
 | macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
-| Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Real Dart FFI load, version, Core start/iterate and clean stop passed with network disabled; no call or audio |
+| Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
 
 ## Expert SDK verification
 
@@ -47,12 +47,12 @@ checks used production SIP services or credentials.
   runner bundle, and Linux rejects a same-version JNI library both at
   configure time and before managed Core startup. These are not MSVC or Linux
   example rebuild results for the new code.
-- All eight packages passed `dart pub publish --dry-run` without warnings.
-  Their local Pub archives passed the required-file and binary/credential
-  checks. A blank Flutter app resolved from those archives with just the
-  app-facing dependency declared, selected all five endorsed adapters and
-  passed analysis. That check uses temporary local overrides before the first
-  public release; it does not claim successful hosted dependency resolution.
+- All eight `5.5.49-rc.1` versions are public on pub.dev. Registry checks
+  returned HTTP 200 for all eight, and all downloaded archive SHA-256 values
+  matched the registry. A clean Flutter consumer with no overrides resolved
+  all eight versions and passed app-facing import analysis. On prepublication
+  dry-run the known optional homepage/repository advisory was present.
+
 - The SDK pin consistency gate checks version, source commit and artifact
   hashes across adapters and generators. Build-only jobs are prepared, not
   evidence that the candidate was built on Apple or Windows.
@@ -76,11 +76,22 @@ fixture checks still pass.
 - iOS and macOS: Swift syntax checked and APIs compared to the exact shared
   SDK wrapper. No Xcode build or device execution was performed.
 
-None of these checks validate real registration, conferencing media, DND
-responses from a live endpoint, transfers, recording audio, or audio routing
-on a device. The managed recorder is a fresh pre-armed WAV for one ordinary
-call; mixed conference recording is not part of this facade.
+These facade preparation checks do not establish hardware audio, transfer,
+recording, DND, or mixer behavior on an actual device.
 
-Before publication, follow [the release checklist](RELEASE.md) and test all
-five supported hosts, including callback delivery and media with disposable
-test SIP accounts. No package has been published.
+## Published RC: Linux loopback results
+
+- Debian 13 x64, Flutter 3.50.3 / Dart 3.14.3, Liblinphone 5.5.49 standalone
+  from the pinned upstream commit, built with a limited audio profile.
+- The hosted FFI and managed entry points used a disposable loopback SIP peer.
+  Tests checked Digest registration, outgoing and incoming call events, RTP,
+  hangup, and unregister. Synthetic tones and virtual devices verified audio,
+  not microphone/speaker hardware or production PBX interoperability.
+- Stock Flutter 3.50.3 reproduced a managed dial abort. Linking system
+  `libgcc_s` before the Flutter engine in the test app's Linux runner let
+  the same call flow pass without `LD_PRELOAD`. See
+  [Linux troubleshooting](GETTING-STARTED.md#linux-flutter-350x-dial-crash).
+  No workaround is applied automatically by the SDK.
+- The Linux workaround result is not unmodified-runner or cross-platform
+  sign-off. Recheck on a stable Flutter engine with the upstream fix and follow
+  the [runtime protocol](RUNTIME-VERIFICATION.md) before stable publication.
