@@ -54,6 +54,26 @@ include or redistribute native binaries.
    actual install directory. After changing the SDK location, use
    `flutter clean` to clear any cached CMake package location.
 
+### Production runtime for 5.5.49-rc.1
+
+`LINPHONE_SDK_ROOT` is a CMake build-time hint. The `LD_LIBRARY_PATH` export
+above applies to the development shell and its child processes. The plugin
+links to the external SDK but does not bundle its libraries. Install the
+matching Liblinphone 5.5.49 runtime on the target, including its shared-library
+dependencies, media plugins, and resources.
+
+Make the actual SDK library directory visible to the deployed app's dynamic
+loader. On a managed glibc host, register the directory via
+`/etc/ld.so.conf.d/` and run `ldconfig`. For an app-specific installation, set
+`LD_LIBRARY_PATH` in the production launcher, not in a developer's shell
+profile. If the app is sandboxed, the runtime and its library path must be
+visible inside the sandbox.
+
+Test the installed app through its normal launcher on a clean target. For a
+trusted build, `ldd` on `liblinphone_sdk_flutter_linux_plugin.so` under the same
+runtime configuration can flag missing linked libraries; it does not check
+media plugins or resources loaded later.
+
 The app's audio server and desktop session control device access.
 `requestMicrophonePermission()` reports that this native desktop plugin has no
 runtime prompt. It is not a test of hardware availability or of Flatpak/Snap
