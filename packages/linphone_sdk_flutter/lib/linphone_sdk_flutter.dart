@@ -129,8 +129,9 @@ final class LinphoneSdk {
   Future<void> transferCallToCall(SipCallId callId, SipCallId targetCallId) =>
       _withCall(callId, (platform) {
         _requireValue(targetCallId.value, 'targetCallId');
-        if (callId == targetCallId)
+        if (callId == targetCallId) {
           throw ArgumentError('Select two distinct calls.');
+        }
         return platform.transferCallToCall(callId, targetCallId);
       });
 
@@ -208,8 +209,9 @@ final class LinphoneSdk {
   });
 
   static void _requireValue(String value, String parameter) {
-    if (value.trim().isEmpty)
+    if (value.trim().isEmpty) {
       throw ArgumentError('$parameter cannot be empty.');
+    }
   }
 
   static void _requireSipUri(Uri uri) {

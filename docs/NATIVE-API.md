@@ -1,13 +1,15 @@
 # Expert SDK access
 
-The project has four SDK access paths:
+Most apps should use the managed `LinphoneSdk` client. The other access paths
+are for features it does not cover, and leave ownership, threading and
+permissions to you.
 
-1. **`LinphoneSdk` managed Flutter client**: existing five-platform foreground
-   SIP call interface. Host adapters own core startup, audio permissions, and
-   events. Existing users retain this API.
-2. **Typed Dart session**: a convenience layer for supported desktop FFI hosts.
-   It does not rename or replace Liblinphone internals or claim Siprix feature
-   parity. Keep the session on its owner isolate and drive iteration as documented.
+1. **Managed client** (`linphone_sdk_flutter.dart`): foreground SIP audio on all
+   five platforms. The adapters own Core startup, iteration and events. See the
+   [managed API reference](MANAGED-API.md).
+2. **Typed desktop session** (`typed.dart`): a smaller Dart API over FFI for
+   Linux and Windows only. Keep the session on its owner isolate and drive
+   iteration as documented below.
 3. **`linphone_sdk_flutter_ffi`**: standalone Dart C ABI declarations with
    upstream names. A Flutter app can opt in via
    `package:linphone_sdk_flutter/native.dart`. The caller can access more of
@@ -18,7 +20,6 @@ The project has four SDK access paths:
    Factory and SDK objects and enums. Import `android_sdk.dart` for the
    lower-level catalog and exact-descriptor dispatch. The Android plugin
    supplies the application Context and marshals calls to the SDK owner.
-
 
 To select the expert backend from one Flutter app, import `public_sdk.dart`
 and call `await LinphonePublicSdk.open()`. It returns a `LinphoneJavaSdk` with
@@ -49,24 +50,20 @@ APIs. Symbol availability is not device execution or audio support.
 
 ## Platform verification
 
-- **Windows/Linux:** supported loader paths are defined in the FFI package,
-  with the SDK provisioned separately as before. Read each adapter's install
+- **Windows/Linux:** supported loader paths are defined in the FFI package.
+  CMake provisions the Windows SDK; you install the Linux SDK yourself. Read each adapter's install
   and runtime resource notes. A local fixture or symbol check does not replace
   building/running on the real host and verifying a SIP call.
 - **Apple:** `native.dart` requires the root Flutter isolate on the host
   main thread. It uses the exact app-embedded frameworks verified by native
   startup, not a process-wide search. Keep the default
   [merged UI/platform threads](https://docs.flutter.dev/release/breaking-changes/macos-windows-merged-threads).
-  iOS 15+ and macOS 13+ are the supported targets. The hosted Apple build was
-  blocked before Xcode ran; device/runtime and media checks remain required.
+  iOS 15+ and macOS 13+ are the supported targets. No Xcode build or device
+  test has been completed.
 - **Android:** the advanced layer uses the vendor's public Java API. Direct
   Dart C FFI cannot provide the Android Core context and host integration,
   even when the AAR exports a C symbol. Use the Android SDK bridge instead.
 - **Web/UWP:** not in scope.
-
-No code or native binaries are borrowed from Siprix. Its approach informs the
-public API design, not the SIP engine. Neither this layer nor the older example
-includes PBXBD code, credentials, or service endpoints.
 
 ## Typed desktop workflow
 
@@ -99,7 +96,7 @@ try {
 
 Import `dart:async` for `Timer`. The typed session owns its native references.
 It currently exposes snapshots and state getters, not native callback streams.
-The existing managed client still provides registration and call event streams.
+Use the managed client if you need event streams.
 
 ## Typed Android workflow
 

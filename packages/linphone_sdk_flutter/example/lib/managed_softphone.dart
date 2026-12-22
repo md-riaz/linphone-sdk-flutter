@@ -109,13 +109,15 @@ class _ManagedSoftphoneState extends State<ManagedSoftphone> {
       await operation();
       await refresh();
     } on PlatformException catch (error) {
-      if (mounted)
+      if (mounted) {
         setState(
           () => message = 'SDK could not complete the action: ${error.code}',
         );
+      }
     } on Object catch (error) {
-      if (mounted)
+      if (mounted) {
         setState(() => message = 'Action unavailable: ${error.runtimeType}');
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }

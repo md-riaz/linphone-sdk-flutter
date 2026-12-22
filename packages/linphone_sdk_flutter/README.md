@@ -1,31 +1,92 @@
 # Linphone SDK Flutter
 
-Unofficial Flutter bindings to Liblinphone SIP audio on Android, iOS, Windows
-desktop, macOS and Linux. Web is not in scope. This is an independent project,
-not affiliated with or endorsed by Belledonne Communications or Google.
+[![pub package](https://img.shields.io/pub/v/linphone_sdk_flutter?include_prereleases)](https://pub.dev/packages/linphone_sdk_flutter)
+[![Flutter checks](https://img.shields.io/github/actions/workflow/status/md-riaz/linphone-sdk-flutter/checks.yml?branch=main&label=Flutter%20checks)](https://github.com/md-riaz/linphone-sdk-flutter/actions/workflows/checks.yml)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](LICENSE)
 
-## Release candidate status
+Flutter plugin for SIP audio calling on Android, iOS, macOS, Windows and Linux,
+built on [Liblinphone](https://www.linphone.org/en/liblinphone-voip-sdk/) 5.5.49.
+One typed Dart API covers registration, calls and call control; the plugin owns
+the native SDK and its event loop.
 
-This RC contains wrapper source only. It doesn't bundle or rehost Liblinphone:
-Linux builds the official Git commit; iOS and macOS use the pinned upstream
-SwiftPM tags; Android uses upstream Maven and Windows uses the checksummed
-upstream x64 SDK archive. See [third-party notices](THIRD_PARTY_NOTICES.md).
+This is an unofficial, independent project. It is not affiliated with or
+endorsed by Belledonne Communications.
 
-Live SIP registration, incoming/outgoing calls and two-way audio are still
-pending release sign-off on Android, iOS, Windows, macOS and Linux. A build,
-API inventory or offline Core check is not a live call test.
+> **Release candidate.** `5.5.49-rc.1` is for evaluation, not production. Only
+> Linux has completed a SIP call test, over loopback with virtual audio
+> devices. No target has been tested with real audio hardware. See
+> [platform support](#platform-support).
 
-The managed Dart API uses the same interface on every supported target.
-Flutter selects the native implementation. The managed client covers one
-account and baseline audio calling; see the capability-gated softphone API below.
+## Features
+
+- SIP registration for one account over UDP, TCP or TLS (TLS is the default)
+- Outgoing and incoming audio calls, up to eight at a time
+- Hold, resume, reject, microphone mute and DTMF
+- Blind and attended transfer
+- Local audio conference mixed on the device
+- WAV recording of individual calls
+- Audio input and output selection
+- Do not disturb for new incoming calls
+- Typed registration, call, conference and recording events
+
+All five adapters implement these features. `getManagedCapabilities()` reports
+which feature groups the running adapter provides. A reported capability means
+the code is present, not that it was verified on a device.
+
+## Platform support
+
+| Platform | Minimum | Native SDK source | Verified so far |
+|---|---|---|---|
+| Android | API 24 | Maven, downloaded by Gradle | APK built; never run on a device |
+| iOS | 15.0 | Swift Package Manager | Static checks only; never built with Xcode |
+| macOS | 13.0 | Swift Package Manager | Static checks only; never built with Xcode |
+| Windows | x64 desktop | Official archive, downloaded by CMake | Adapter cross-compiled; no MSVC build |
+| Linux | x64 (tested architecture) | You build and install it | Loopback SIP calls with virtual audio |
+
+The plugin requires Flutter 3.50 and Dart 3.14 or newer. On Linux, stock Flutter
+3.50.3 aborts when a managed call is dialled unless the app applies a
+[documented runner workaround](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md#linux-flutter-350x-dial-crash).
+Web and Windows UWP are not supported. The [validation record](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/VALIDATION.md)
+lists the checks and their evidence.
+
+## Install
+
+```sh
+flutter pub add linphone_sdk_flutter:5.5.49-rc.1
+```
+
+Add only this package; Flutter selects the platform adapter. The packages do
+not contain Liblinphone binaries.
+
+## Platform setup
+
+| Platform | Required in your app |
+|---|---|
+| Android | `minSdk` 24 or newer. Projects with centralized Gradle repositories must allow the [Linphone Maven repository](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter_android/README.md#gradle-repositories). |
+| iOS | `NSMicrophoneUsageDescription`, deployment target 15.0 and Swift Package Manager. [Details](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter_ios/README.md) |
+| macOS | `NSMicrophoneUsageDescription`, sandbox entitlements for microphone and network, and Swift Package Manager. [Details](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter_macos/README.md) |
+| Windows | Visual Studio C++ desktop toolchain, x64. [Details](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter_windows/README.md) |
+| Linux | A Liblinphone 5.5.49 installation, `LINPHONE_SDK_ROOT` at build time, and its libraries on the loader path at run time. [Details](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter_linux/README.md) |
+
+## Quick start
+
+Subscribe to events before registering, and use a disposable SIP account while
+testing.
 
 ```dart
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
 
 const sip = LinphoneSdk();
-final events = sip.events.listen((event) {
-  // Keep event monitoring alive for the life of your client.
+
+final subscription = sip.events.listen((event) {
+  if (event.registrationPhase == SipRegistrationPhase.registered) {
+    // Enable the dial button.
+  }
+  if (event.callPhase == SipCallPhase.incoming) {
+    // Show the incoming call UI and keep event.callId.
+  }
 });
+
 await sip.register(
   identity: 'sip:100@example.test',
   registrar: 'sip:example.test:5061',
@@ -34,71 +95,60 @@ await sip.register(
 );
 ```
 
-Once the registration event reports state `Ok`, enable calling in your UI:
+After registration succeeds:
 
 ```dart
 if (await sip.requestMicrophonePermission()) {
-  await sip.dial('sip:101@example.test');
+  final callId = await sip.dialCall(Uri.parse('sip:101@example.test'));
+  // Later: await sip.hangUpCall(callId);
 }
-// During final teardown: await sip.shutdown(); await events.cancel();
 ```
 
-Registration defaults to signalling over TLS, with ordinary certificate
-validation. This does not by itself ensure encrypted media. The example app
-lets you configure transport and test register, ring, answer, two-way audio
-and mute on your own test SIP server. Do not enter production credentials.
+When the session ends:
 
-The wrapper is AGPL-3.0-only. The pinned upstream SDK and optional modules
-have separate terms and notices; see the repository and
-[Liblinphone SDK](https://www.linphone.org/en/liblinphone-voip-sdk/).
-
-## Installation
-
-After the coordinated release is on pub.dev, add only the app-facing package:
-
-```sh
-flutter pub add linphone_sdk_flutter
+```dart
+await sip.shutdown();
+await subscription.cancel();
 ```
 
-In an unreleased checkout, run the included Flutter example instead. Flutter
-selects the appropriate endorsed adapter. The managed client owns native
-iteration; the app does not need a timer or an `iterate()` call. To run a
-writable copy of the example taken out of the pub archive, remove
-`resolution: workspace` from that copy's `pubspec.yaml` before resolving
-dependencies. The hosted adapter versions must already be published.
+A completed future means the native SDK accepted the command, not that the
+registrar or the other party did. Follow the events for the outcome. Do not add
+a timer or call `iterate()`.
 
-## Build a managed softphone
+The [example app](https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter/example) includes a basic client
+and a [multi-call softphone](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter/example/lib/managed_softphone.dart).
 
-Start with the [softphone recipe](doc/SOFTPHONE.md), the
-[typed API reference](doc/MANAGED-API.md), or the
-[agent documentation index](llms.txt). Run
-`flutter run -t lib/managed_softphone.dart` from the example directory to test
-capability discovery, multiple calls, recording, DND, transfer and local
-conferences with disposable SIP accounts. These are managed native
-integration targets, not claims of device verification.
+## Limitations
 
+- Foreground use only: no push notifications, CallKit or other system call UI,
+  background service or background ringing.
+- Audio only. The managed API has no video, chat or presence.
+- One SIP account and one local conference at a time.
+- TLS protects signalling, not media. The managed API has no setting to require
+  SRTP or ZRTP, and none for STUN, TURN or codecs.
+- Conference mixes cannot be recorded; record individual calls instead.
+- Call history, credential storage and recording storage belong to your app.
 
-## Versioning
+## Documentation
 
-The numeric base matches the exact upstream Liblinphone SDK version,
-for example `5.5.49`. `-rc.N` marks a test candidate and `+N` is a compatible
-wrapper fix on the same native SDK pin. All endorsed packages release
-together; apps depend only on `linphone_sdk_flutter`.
-`LinphoneSdk.buildInfo` returns the Dart package version and expected native
-SDK pin without starting the native Core.
+- [Getting started](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md): setup by platform and troubleshooting
+- [Softphone guide](doc/SOFTPHONE.md): calls, recording, transfer and conferences
+- [Managed API reference](doc/MANAGED-API.md): methods, events and errors
+- [API documentation](https://pub.dev/documentation/linphone_sdk_flutter/5.5.49-rc.1/): generated Dart reference
+- [Expert SDK access](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/NATIVE-API.md): raw C bindings and the Android Java API
+- [Versioning](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/VERSIONING.md): how package versions follow the SDK version
+- [SDK provenance](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/PROVENANCE.md): native sources and checksums
 
-## Expert SDK access
+Report problems in the
+[issue tracker](https://github.com/md-riaz/linphone-sdk-flutter/issues). For
+vulnerabilities, follow the [security policy](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/SECURITY.md).
 
-All imports below are opt-in and separate from the managed client:
+## License
 
-- `android_typed.dart` exposes pinned Android Java objects and enums as Dart
-  methods, with an owned Core and listener bridge.
-- `native.dart` exposes the pinned Liblinphone C ABI on Apple and desktop.
-  It does not own the Core on your behalf.
-- `typed.dart` is a smaller convenience API for desktop SIP workflows.
-- `public_sdk.dart` selects the expert Java or C backend for the current host.
+The wrapper is licensed under [AGPL-3.0-only](LICENSE). Liblinphone and its
+components have their own licenses; see the
+[third-party notices](THIRD_PARTY_NOTICES.md).
 
-Await managed shutdown before using an expert backend. Do not run a managed
-and expert Core together. Available SDK operations and device verification are
-not the same: inspect the pinned catalogs and platform validation before
-relying on individual media, push or background features.
+If you plan to ship a closed-source app, resolve the licensing of **both** this
+wrapper and Liblinphone first. A commercial license for Liblinphone does not
+cover this wrapper, and this project does not grant one for Liblinphone.

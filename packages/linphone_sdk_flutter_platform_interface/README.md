@@ -1,10 +1,39 @@
-# Liblinphone Flutter platform interface
+# linphone_sdk_flutter_platform_interface
 
-Native adapter authors depend on this package and implement the shared
-channel contract. Flutter app authors use `linphone_sdk_flutter`.
+Common platform interface for
+[`linphone_sdk_flutter`](https://pub.dev/packages/linphone_sdk_flutter), an
+unofficial Flutter plugin for SIP audio calling with Liblinphone. Apps should
+depend on `linphone_sdk_flutter`; this package is for authors of platform
+adapters.
 
-Channels: `linphone_sdk_flutter/methods`, `linphone_sdk_flutter/events`.
-An event is `{kind: registration|call, state: <native enum name>}`.
-Platform methods execute on the owning UI thread and never send credentials
-in event data or exception details. Only permission requests return a value
-(bool); other commands return null on acceptance and report SIP results as events.
+**Status:** release candidate, versioned together with the other packages.
+
+## Implementing an adapter
+
+Extend `LinphonePlatform` and set `LinphonePlatform.instance`, or handle the two
+channels that the default `MethodChannelLinphone` uses:
+
+| Channel | Name |
+|---|---|
+| Methods | `linphone_sdk_flutter/methods` |
+| Events | `linphone_sdk_flutter/events` |
+
+- **Methods:** most return `null` once the SDK accepts the command; SIP outcomes
+  arrive as events. These return a value: `requestMicrophonePermission`,
+  `getManagedCapabilities`, `getCalls`, `dialCall`, `createConference` and
+  `getAudioDevices`.
+- **Events:** a map with `kind` (`registration`, `call`, `conference` or
+  `recording`) and `state`, a native state name. Optional keys are `callId`,
+  `conferenceId`, `remoteUri` and `remoteDisplayName`.
+- **Capabilities:** report only the groups that the adapter fully implements.
+  An adapter without `getManagedCapabilities` is treated as having none.
+- **Threading:** run SDK operations on the thread that owns the Core.
+- **Privacy:** never include credentials in events or errors.
+
+The [managed contract](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter/doc/managed-contract.json)
+lists the operations and arguments in each capability group.
+
+## License
+
+[AGPL-3.0-only](LICENSE). Liblinphone has separate terms; see
+[third-party notices](THIRD_PARTY_NOTICES.md).

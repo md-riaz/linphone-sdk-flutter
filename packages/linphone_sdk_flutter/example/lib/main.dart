@@ -34,14 +34,16 @@ class _SipDemoState extends State<SipDemo> {
       (event) {
         if (!mounted) return;
         setState(() {
-          if (event.kind == SipEventKind.registration)
+          if (event.kind == SipEventKind.registration) {
             registration = event.state;
+          }
           if (event.kind == SipEventKind.call) callState = event.state;
         });
       },
       onError: (Object _) {
-        if (mounted)
+        if (mounted) {
           setState(() => error = 'Could not subscribe to SDK events.');
+        }
       },
     );
   }

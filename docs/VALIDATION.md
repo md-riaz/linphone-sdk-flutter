@@ -1,6 +1,7 @@
 # Validation status
 
-These are development checks, not a release certification. Build, runtime,
+This page records what has been tested for `5.5.49-rc.1` and what has not. These
+are development checks, not a release certification. Build, runtime,
 SIP registration, audio and feature coverage are separate gates. None of the
 checks used production SIP services or credentials.
 

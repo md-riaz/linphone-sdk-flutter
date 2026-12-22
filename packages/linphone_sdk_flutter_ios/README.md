@@ -1,94 +1,106 @@
-# Linphone SDK Flutter: iOS
+# linphone_sdk_flutter_ios
 
-This is the endorsed iOS implementation of `linphone_sdk_flutter`. Add the
-main package to your app; Flutter selects this package automatically. The
-plugin is independent and is not an official Belledonne Communications product.
+iOS implementation of
+[`linphone_sdk_flutter`](https://pub.dev/packages/linphone_sdk_flutter), an
+unofficial Flutter plugin for SIP audio calling with Liblinphone. Add
+`linphone_sdk_flutter` to your app, not this package; Flutter selects this
+adapter automatically.
 
-## Build requirements
+**Status:** release candidate. The Swift syntax and SDK interfaces have been
+checked, but the adapter has never been built with Xcode or run. Building,
+registration, calls and audio on iOS are unverified.
 
-- Flutter 3.50 or newer with Swift Package Manager integration, and its
-  recommended Xcode version. The app's minimum iOS deployment target must
-  be 15.0 or newer.
-- Xcode resolves the official
-  [Liblinphone iOS package, exactly 5.5.49](https://gitlab.linphone.org/BC/public/linphone-sdk-swift-ios/-/tags/5.5.49).
-  Flutter's generated `FlutterFramework` package supplies the Flutter module.
-  Do not add another copy of `linphonesw` in the application target.
-- SwiftPM verifies the upstream XCFramework checksums in the official
-  [5.5.49 manifest](https://download.linphone.org/releases/ios/spm/linphone-sdk-swift-ios-5.5.49/Package.swift).
-  No SDK binaries are distributed in this Dart package. CocoaPods is not a
-  supported integration path for this adapter.
+## Requirements
 
-Add a user-facing `NSMicrophoneUsageDescription` to the host app's
-`ios/Runner/Info.plist`. For a SIP server or RTP target on the local network,
-include a user-facing `NSLocalNetworkUsageDescription` and allow the
-permission if iOS asks. Public SIP hosts do not require that local-network
-permission merely because they use SIP. Request microphone permission from
-a user action before dial or answer; the plugin checks it again on each action.
+- iOS 15.0 or newer as the app's deployment target
+- Flutter 3.50 or newer with Swift Package Manager enabled, and the Xcode version
+  that Flutter release recommends
 
-## Scope and test checklist
+CocoaPods is not supported.
 
-This adapter targets a single Flutter engine and supports one SIP account,
-one foreground audio call, incoming
-and outgoing call states, answering, hang-up and microphone mute. Server and
-identity take explicit SIP/SIPS URIs; use an explicit port when it differs
-from the protocol default. There is no background call delivery, CallKit,
-PushKit, video, conferencing or recording. The app should not advertise
-iOS background VoIP capabilities for this foreground-only release.
+## Setup
 
-For release testing, build the example on macOS:
+Add `NSMicrophoneUsageDescription` to `ios/Runner/Info.plist`. If the app talks to
+a SIP server or media endpoint on the local network, also add
+`NSLocalNetworkUsageDescription`.
+
+Request microphone permission from a user action before dialing or answering. The
+adapter checks it again for each call.
+
+Do not enable background VoIP modes for this release; the adapter works in the
+foreground only.
+
+## Features and behavior
+
+The adapter implements and reports every managed capability: `multiCall`,
+`recording`, `doNotDisturb`, `conference`, `audioDevices` and `transfer`. It
+allows one account, eight concurrent calls and one local conference, owned by a
+single Flutter engine.
+
+- The SDK configuration is held in memory, so credentials are not written to a
+  configuration file.
+- After `unregister()`, the credentials are kept until the SDK reports a result,
+  for up to six seconds. The adapter does not invent a `Cleared` event.
+- TLS protects signalling, not media.
+
+There is no video, PushKit, CallKit or background call delivery.
+
+## Native SDK
+
+Xcode resolves the official [Liblinphone iOS package](https://gitlab.linphone.org/BC/public/linphone-sdk-swift-ios/-/tags/5.5.49), pinned to
+5.5.49. Swift Package Manager verifies the framework checksums in the
+[upstream manifest](https://download.linphone.org/releases/ios/spm/linphone-sdk-swift-ios-5.5.49/Package.swift).
+No SDK binaries are included in this package. Do not add a second copy of
+`linphonesw` to the app target.
+
+## Expert access to the C API
+
+`package:linphone_sdk_flutter/native.dart` opens the C API of the embedded
+framework through `openNativeLinphone()`. The call checks the linked SDK version
+and its resources; it does not start a Core.
+
+- Await the managed `shutdown()` first, then keep using expert mode for the
+  life of the process. The two modes cannot run together.
+- Call the API from the root isolate on the main thread, with Flutter's default
+  merged UI and platform threads.
+- If you call `linphone_core_iterate` yourself, disable the SDK's automatic
+  iteration before starting the Core.
+- Let Xcode embed the upstream frameworks whole. `linphone`, `belle-sip`,
+  `belcard` and `bctoolbox` carry resources or helpers that the SDK needs, so
+  do not rename, duplicate or copy them separately.
+- Audio session, push, background modes and signing stay the app's
+  responsibility.
+
+The embedded image is
+`Frameworks/linphone.framework/linphone`. To check
+its export after a build:
+
+```sh
+xcrun nm -gU <sdk-image> | grep _linphone_factory_create_core_3
+```
+
+See [expert SDK access](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/NATIVE-API.md)
+for details.
+
+## Verify on a device
 
 ```sh
 cd packages/linphone_sdk_flutter/example
 flutter build ios --no-codesign
 ```
 
-Run the example on a supported physical iPhone with test credentials and a
-disposable SIP peer. Confirm registration and unregistration, denied microphone
-permission, outbound and inbound audio in both directions, mute/unmute,
-hang-up from either end, and a successful second call after cleanup. Test TLS
-with a trusted server certificate. Do not use a production line. No calls or
-credentials are bundled with this adapter.
+Then run the example on an iPhone with a disposable SIP account and a second
+client. Check permission denial, registration, calls and audio in both
+directions, mute, hang-up from either end, unregister and a second call. Test
+TLS with a trusted certificate.
+The
+[runtime test protocol](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/RUNTIME-VERIFICATION.md)
+has the full list.
 
-Liblinphone commands report local acceptance, not completion on the network;
-consume its registration and call state events. During unregistration the
-adapter briefly holds the auth record to permit the SDK to complete the
-unregister transaction. It never invents a `Cleared` event when the SDK did
-not report one.
+## License
 
-## Direct FFI from a Flutter app
-
-Build with SwiftPM and let Xcode embed the upstream dynamic frameworks, not
-just their executables. The iOS app-relative SDK image is
-`Frameworks/linphone.framework/linphone`. The pinned upstream XCFrameworks include CA
-and grammar resources in `linphone.framework`, `belle-sip.framework`, and
-`belcard.framework`. `bctoolbox.framework` supplies the matching allocator and
-list helpers. Do not rename, duplicate, or separately copy these frameworks.
-
-The app-facing package's `openNativeLinphone()` verifies the linked 5.5.49
-framework, required resources, and loader exports, then opens that exact
-image. It does not search for an alternate SDK in the app process or start
-another Core. Await a completed managed
-`shutdown()` before opting in. After opening direct mode, keep it for the
-life of the app process. Call direct APIs from the Flutter root isolate on
-the merged Apple platform/UI thread; do not use them from a background
-isolate or mix them with the managed Flutter client. If your code calls
-`linphone_core_iterate` itself, disable SDK auto-iteration before starting
-that Core so that only one loop drives it. Ask for microphone permission
-with `LinphoneSdk().requestMicrophonePermission()` (this does not create
-a managed Core). Raw API access does not configure the host's audio session,
-background calling, push handling, or signing entitlements.
-
-On the Apple build host, confirm the app contains the image above and verify
-the export with `xcrun nm -gU <sdk-image> | grep _linphone_factory_create_core_3`.
-Then cold-start the built app in direct mode and check that
-`linphone_core_get_version` reports 5.5.49, a Core can start/iterate/stop, and
-a subsequent managed registration is rejected. Inspecting official artifacts
-on Linux does not verify Xcode integration, iOS simulator or device behavior,
-or audio. Keep device-side SIP and two-way audio checks as release gates.
-
-## Licensing
-
-This adapter is provided under AGPL-3.0-only; see [LICENSE](LICENSE). The
-[upstream SDK license](https://github.com/BelledonneCommunications/linphone-sdk/blob/5.5.49/LICENSE.txt)
-and notices apply separately to Liblinphone and its components. This package
-does not grant a commercial or proprietary SDK license.
+The adapter is [AGPL-3.0-only](LICENSE). Liblinphone has its own
+[license](https://github.com/BelledonneCommunications/linphone-sdk/blob/5.5.49/LICENSE.txt)
+and component notices; this project does not grant a commercial SDK license.
+Closed-source apps must resolve licensing for both the wrapper and Liblinphone.
+See [third-party notices](THIRD_PARTY_NOTICES.md).

@@ -21,10 +21,10 @@ unless the supported behavior genuinely changes.
    binaries with the [native export gate](../packages/linphone_sdk_flutter_ffi/tool/NATIVE-EXPORT-GATE.md).
    Record unavailable symbols or platform features rather than silently stubbing
    them. Keep optional expert APIs out of the managed facade.
-4. Run `python3 tool/check_sdk_pins.py`, workspace checks, validate publication archives, then repeat the
-   [runtime verification](RUNTIME-VERIFICATION.md) on the intended candidate.
-   Document behavior changes in release notes. Bump package/API versions using
-   SemVer; the wrapper's version and the SDK pin are different identifiers.
+4. Run `python3 tool/check_sdk_pins.py` and the workspace checks, validate the
+   publication archives, then repeat the [runtime verification](RUNTIME-VERIFICATION.md) on the intended candidate.
+   Document behavior changes in release notes. The package version uses the
+   new SDK version as its base; follow the [version rules](VERSIONING.md).
 
 Use the [release manifest and version rules](VERSIONING.md) to synchronize
 the eight Dart packages after native pins have been updated.

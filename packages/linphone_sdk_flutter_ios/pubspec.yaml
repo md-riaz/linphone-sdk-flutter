@@ -1,6 +1,9 @@
 name: linphone_sdk_flutter_ios
 description: iOS implementation of the unofficial Linphone SDK Flutter plugin.
 version: 5.5.49-rc.1
+homepage: https://github.com/md-riaz/linphone-sdk-flutter
+repository: https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter_ios
+issue_tracker: https://github.com/md-riaz/linphone-sdk-flutter/issues
 resolution: workspace
 environment:
   sdk: ^3.14.0

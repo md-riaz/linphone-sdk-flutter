@@ -1,7 +1,7 @@
 # Managed API reference
 
-This is the host-neutral SIP audio facade for Flutter apps and coding agents.
-Import only:
+`LinphoneSdk` is the typed Dart API for SIP audio calls. It is the same on every
+supported platform. Import only:
 
 ```dart
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
@@ -19,8 +19,8 @@ the same managed session.
 control only when the matching capability is present, then still validate
 the relevant call or device state. The returned capability means the adapter
 advertises the contract; it does **not** mean a hardware/media test passed.
-A platform supporting basic SIP but not the extension may report an empty
-set. A missing capability must not be silently treated as a successful
+All five adapters in `5.5.49-rc.1` report all six capabilities. An adapter
+that supports only basic calling may report an empty set. A missing capability must not be silently treated as a successful
 unused operation.
 
 | Capability | Advertised operation group |
@@ -35,8 +35,9 @@ unused operation.
 Check the running capability set rather than hard-coding a desktop/mobile
 allowlist. SDK symbol presence, an adapter build, a smoke start, real SIP
 signalling and verified two-way audio are different levels of evidence.
-Do not claim all targets support an operation until the exact release
-candidate passes its native and device checks.
+See the
+[validation status](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/VALIDATION.md)
+for what has been tested on each platform.
 
 ## Lifecycle and events
 
@@ -45,7 +46,9 @@ optional `transport` parameters; TLS is the default signalling transport.
 `unregister()` requests that the account stop registering. `shutdown()`
 stops the managed Core and invalidates its live call/conference IDs.
 `requestMicrophonePermission()` returns the host adapter's permission result.
-`setMicrophoneMuted(bool)` targets the managed Core's local microphone.
+`setMicrophoneMuted(bool)` mutes the local microphone; call it while a call is
+live, because most adapters reject it otherwise. On Linux it affects the current
+call only; on the other platforms it affects the whole Core.
 
 Subscribe to the `events` stream before invoking registration or call
 commands. A successful future reports local processing/request acceptance
@@ -53,10 +56,11 @@ unless the method documents a stronger result. It does not prove that a
 registrar accepted credentials, a peer answered, a conference leg joined,
 or media is audible.
 
-`SipEvent` carries a typed `kind`, the preserved native `state`, optional
-`SipCallId` and `SipConferenceId` values, a nullable typed
-`callPhase` projection, and optional `remoteUri` (`Uri`) or
-`remoteDisplayName` for UI. Treat remote identity as untrusted display data
+`SipEvent` carries a typed `kind` (`registration`, `call`, `conference` or
+`recording`), the native `state` name, optional `callId` and `conferenceId`
+values, and optional `remoteUri` (`Uri`) or `remoteDisplayName` for UI. The
+getters `registrationPhase`, `callPhase`, `conferencePhase` and `recordingPhase`
+map the native state to a typed phase; each is null for other event kinds. Treat remote identity as untrusted display data
 and always use typed IDs to target operations.
 Use the typed phase when available and keep a safe UI fallback for future
 SDK states. Registration reports states such as `Ok` or `Failed`;
@@ -101,7 +105,26 @@ The compatibility calls `dial(uri)`, `answer()` and `hangUp()` remain for a
 single-call client. To build a multi-call UI, consistently use the ID-based
 methods rather than invoking compatibility calls to pick an implicit leg.
 
+## Limits and platform differences
+
+- Up to eight calls can be live at once, with one local conference.
+- `dial(uri)` fails while another call is live; use `dialCall` for a second call.
+- Stop a recording before you hold, transfer or merge the call.
+- Hold and resume apply to standalone calls, not to conference participants.
+- Windows requires each call in a conference to have a different remote address.
+- Do not disturb declines with a "busy" reason on iOS, macOS, Windows and Linux,
+  and with a "do not disturb" reason on Android. Apply the setting again after
+  `shutdown()`.
+- There is no setting for media encryption, codecs, STUN or TURN.
+
 ## Errors and app responsibilities
+
+Native failures arrive as a `PlatformException`. Its `code` is useful for
+diagnosis, but codes are not the same on every adapter: the same wrong call
+state is `INVALID_CALL_STATE`, `CALL_STATE` or `CALL_WRONG_STATE` depending on
+the platform. Do not build app logic on a specific code. Invalid Dart arguments
+throw `ArgumentError`, and using the managed client after opening expert access
+throws `StateError`.
 
 Catch argument and platform errors at the UI boundary. Missing or stale IDs,
 unsupported features, invalid state, denied receive/transmit permissions and

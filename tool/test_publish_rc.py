@@ -26,15 +26,17 @@ class PublishRcTest(unittest.TestCase):
                     rc.run(False)
                 clean_head.assert_not_called()
 
-    def test_dry_run_allows_only_known_warning(self):
-        known = ("Package validation found the following potential issue:\n"
-                 f"* {rc.KNOWN_WARNING}\n"
-                 "The server may enforce additional checks.\n\nPackage has 1 warning.\n")
+    def test_dry_run_requires_zero_warnings(self):
+        missing_links = (
+            "Package validation found the following potential issue:\n"
+            '* It\'s strongly recommended to include a "homepage" or '
+            '"repository" field in your pubspec.yaml\n'
+            "The server may enforce additional checks.\n\nPackage has 1 warning.\n")
         self.assertTrue(rc.acceptable_dry_run(0, "Package has 0 warnings."))
-        self.assertTrue(rc.acceptable_dry_run(65, known))
-        self.assertFalse(rc.acceptable_dry_run(65, known.replace(rc.KNOWN_WARNING, "unknown")))
-        self.assertFalse(rc.acceptable_dry_run(65, known + "Error: another issue"))
-        self.assertFalse(rc.acceptable_dry_run(1, known))
+        self.assertFalse(rc.acceptable_dry_run(65, missing_links))
+        self.assertFalse(rc.acceptable_dry_run(0, missing_links))
+        self.assertFalse(rc.acceptable_dry_run(65, "Package has 0 warnings."))
+        self.assertFalse(rc.acceptable_dry_run(0, "Package has 10 warnings."))
         self.assertFalse(rc.acceptable_dry_run(0, "unexpected successful output"))
 
     def test_publish_graph(self):

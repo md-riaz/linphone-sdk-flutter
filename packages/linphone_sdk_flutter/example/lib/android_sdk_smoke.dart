@@ -15,8 +15,9 @@ Future<void> main() async {
       final address = await sdk.javaFactory.createAddress(
         'sip:demo@example.test',
       );
-      if (address == null)
+      if (address == null) {
         throw StateError('Could not parse test SIP address.');
+      }
       final uri = await address.asStringUriOnly();
       await address.disposeHandle();
       if (uri != 'sip:demo@example.test') {
