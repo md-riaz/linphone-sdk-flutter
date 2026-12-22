@@ -1,6 +1,6 @@
 name: linphone_sdk_flutter_windows
 description: Windows x64 implementation of the unofficial Linphone SDK Flutter plugin.
-version: 5.5.49-rc.1
+version: 5.5.49-rc.2
 homepage: https://github.com/md-riaz/linphone-sdk-flutter
 repository: https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter_windows
 issue_tracker: https://github.com/md-riaz/linphone-sdk-flutter/issues
@@ -13,7 +13,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  linphone_sdk_flutter_platform_interface: '>=5.5.49-rc.1 <5.5.50-0'
+  linphone_sdk_flutter_platform_interface: '>=5.5.49-rc.2 <5.5.50-0'
 
 flutter:
   plugin:

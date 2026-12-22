@@ -1,3 +1,12 @@
+## 5.5.49-rc.2
+
+Pre-release candidate pinned to Liblinphone 5.5.49. No native code or API changes since rc.1.
+
+- Add homepage, source repository and issue tracker links to the package metadata.
+- Rewrite the README, softphone guide and API reference to match the implemented
+  features, and state what has not been tested on each platform.
+- Enclose single-statement conditionals in blocks. No behavior change.
+
 ## 5.5.49-rc.1
 
 Pre-release candidate pinned to Liblinphone 5.5.49.
