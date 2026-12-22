@@ -19,7 +19,7 @@ the same managed session.
 control only when the matching capability is present, then still validate
 the relevant call or device state. The returned capability means the adapter
 advertises the contract; it does **not** mean a hardware/media test passed.
-All five adapters in `5.5.49-rc.1` report all six capabilities. An adapter
+All five adapters in `5.5.49-rc.2` report all six capabilities. An adapter
 that supports only basic calling may report an empty set. A missing capability must not be silently treated as a successful
 unused operation.
 

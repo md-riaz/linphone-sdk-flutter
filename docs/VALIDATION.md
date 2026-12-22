@@ -1,6 +1,6 @@
 # Validation status
 
-This page records what has been tested for `5.5.49-rc.1` and what has not. These
+This page records what has been tested for the 5.5.49 release candidates and what has not. These
 are development checks, not a release certification. Build, runtime,
 SIP registration, audio and feature coverage are separate gates. None of the
 checks used production SIP services or credentials.
@@ -12,6 +12,14 @@ checks used production SIP services or credentials.
 | Windows x64 | Official ZIP, provisioning, adapter cross-compile and PE exports checked | Real MSVC Flutter build, Windows load and two-way audio unverified |
 | macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
 | Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
+
+## Release candidate 2
+
+`5.5.49-rc.2` changes documentation, package metadata and code formatting only.
+Its native adapter code and SDK pins are the same as in rc.1. The SIP and runtime
+results on this page come from rc.1 and were not repeated for rc.2. Two Android
+arm64 debug APKs, including the SDK smoke app, were built from the same source
+before the version change; neither was run on a device.
 
 ## Expert SDK verification
 

@@ -7,7 +7,7 @@ final class LinphoneSdkBuildInfo {
   const LinphoneSdkBuildInfo._();
 
   /// App-facing Flutter package version.
-  String get packageVersion => '5.5.49-rc.1';
+  String get packageVersion => '5.5.49-rc.2';
 
   /// Exact Liblinphone SDK expected by this plugin release.
   String get pinnedNativeSdkVersion => '5.5.49';

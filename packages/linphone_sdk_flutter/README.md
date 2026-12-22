@@ -12,7 +12,7 @@ the native SDK and its event loop.
 This is an unofficial, independent project. It is not affiliated with or
 endorsed by Belledonne Communications.
 
-> **Release candidate.** `5.5.49-rc.1` is for evaluation, not production. Only
+> **Release candidate.** `5.5.49-rc.2` is for evaluation, not production. Only
 > Linux has completed a SIP call test, over loopback with virtual audio
 > devices. No target has been tested with real audio hardware. See
 > [platform support](#platform-support).
@@ -52,7 +52,7 @@ lists the checks and their evidence.
 ## Install
 
 ```sh
-flutter pub add linphone_sdk_flutter:5.5.49-rc.1
+flutter pub add linphone_sdk_flutter:5.5.49-rc.2
 ```
 
 Add only this package; Flutter selects the platform adapter. The packages do
@@ -134,7 +134,7 @@ and a [multi-call softphone](https://github.com/md-riaz/linphone-sdk-flutter/blo
 - [Getting started](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md): setup by platform and troubleshooting
 - [Softphone guide](doc/SOFTPHONE.md): calls, recording, transfer and conferences
 - [Managed API reference](doc/MANAGED-API.md): methods, events and errors
-- [API documentation](https://pub.dev/documentation/linphone_sdk_flutter/5.5.49-rc.1/): generated Dart reference
+- [API documentation](https://pub.dev/documentation/linphone_sdk_flutter/5.5.49-rc.2/): generated Dart reference
 - [Expert SDK access](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/NATIVE-API.md): raw C bindings and the Android Java API
 - [Versioning](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/VERSIONING.md): how package versions follow the SDK version
 - [SDK provenance](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/PROVENANCE.md): native sources and checksums

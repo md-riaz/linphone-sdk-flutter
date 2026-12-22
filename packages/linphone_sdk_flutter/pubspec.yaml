@@ -1,6 +1,6 @@
 name: linphone_sdk_flutter
 description: Unofficial Flutter API for SIP audio calling with Liblinphone on Android, iOS, Windows, macOS and Linux.
-version: 5.5.49-rc.1
+version: 5.5.49-rc.2
 homepage: https://github.com/md-riaz/linphone-sdk-flutter
 repository: https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter
 issue_tracker: https://github.com/md-riaz/linphone-sdk-flutter/issues
@@ -11,14 +11,14 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  linphone_sdk_flutter_platform_interface: '>=5.5.49-rc.1 <5.5.50-0'
-  linphone_sdk_flutter_ffi: '>=5.5.49-rc.1 <5.5.50-0'
+  linphone_sdk_flutter_platform_interface: '>=5.5.49-rc.2 <5.5.50-0'
+  linphone_sdk_flutter_ffi: '>=5.5.49-rc.2 <5.5.50-0'
   ffi: ^2.2.0
-  linphone_sdk_flutter_android: '>=5.5.49-rc.1 <5.5.50-0'
-  linphone_sdk_flutter_ios: '>=5.5.49-rc.1 <5.5.50-0'
-  linphone_sdk_flutter_windows: '>=5.5.49-rc.1 <5.5.50-0'
-  linphone_sdk_flutter_macos: '>=5.5.49-rc.1 <5.5.50-0'
-  linphone_sdk_flutter_linux: '>=5.5.49-rc.1 <5.5.50-0'
+  linphone_sdk_flutter_android: '>=5.5.49-rc.2 <5.5.50-0'
+  linphone_sdk_flutter_ios: '>=5.5.49-rc.2 <5.5.50-0'
+  linphone_sdk_flutter_windows: '>=5.5.49-rc.2 <5.5.50-0'
+  linphone_sdk_flutter_macos: '>=5.5.49-rc.2 <5.5.50-0'
+  linphone_sdk_flutter_linux: '>=5.5.49-rc.2 <5.5.50-0'
 dev_dependencies:
   flutter_test:
     sdk: flutter
