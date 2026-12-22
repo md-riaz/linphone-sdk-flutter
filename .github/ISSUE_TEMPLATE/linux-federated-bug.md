@@ -1,6 +1,6 @@
 ---
-name: SDK bug report
-about: Report an issue with a supported native platform or public SDK API
+name: Linux bug report
+about: Report a problem with the Linux adapter or the native SDK setup
 title: ""
 labels: ""
 assignees: ""
@@ -10,8 +10,9 @@ assignees: ""
 
 - Flutter / Dart version:
 - Plugin version and Liblinphone version:
-- OS version and architecture:
-- Managed Flutter API, native FFI, or Android typed API:
+- Distribution, version and architecture:
+- How Liblinphone was built or installed (`full` or `audio` profile):
+- Managed Flutter API, native FFI, or typed desktop API:
 
 ## Steps to reproduce
 
@@ -21,7 +22,7 @@ Dart snippet, the expected result, and the actual result.
 ## Verification
 
 Was the issue reproduced with the example app or a clean Flutter consumer?
-If it affects Linux on Flutter 3.50.x, review the
+On Flutter 3.50.x, review the
 [Linux troubleshooting guide](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md#linux-flutter-350x-dial-crash)
 and say whether you tested with the documented runner workaround.
 

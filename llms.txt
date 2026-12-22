@@ -6,8 +6,12 @@
 - [App-facing package index](packages/linphone_sdk_flutter/llms.txt): documentation included in the package archive.
 - [Build a softphone](packages/linphone_sdk_flutter/doc/SOFTPHONE.md): registration, per-call controls, DND, recording, local conference and transfer.
 - [Managed public API](packages/linphone_sdk_flutter/doc/MANAGED-API.md): contract, capability checks and error handling.
+- [Expert SDK access](docs/NATIVE-API.md): raw C bindings and the Android Java API, for features outside the managed client.
 - [Validation status](docs/VALIDATION.md): actual evidence and open verification gates.
 
 Prefer the managed facade for app work. Do not start a second Core, poll
 iterate(), or use expert bindings to bypass missing managed capabilities.
-Use the validation matrix for tested runtime scope; do not assume stable or device sign-off.
+This is a release candidate. Linux passed a loopback SIP test with virtual audio;
+no other platform has made a call. Managed dial on Linux with stock Flutter 3.50.3
+aborts without the runner workaround in docs/GETTING-STARTED.md.
+No push, CallKit, background ringing or managed video.

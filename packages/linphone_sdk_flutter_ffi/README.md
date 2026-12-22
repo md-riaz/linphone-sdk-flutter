@@ -1,38 +1,63 @@
-# Liblinphone C ABI for Dart
+# linphone_sdk_flutter_ffi
 
-This package contains Dart FFI declarations generated from the pinned public
-Liblinphone **5.5.49** C headers. It is an unofficial wrapper, not a new
-SIP/media stack. Native SDK libraries are installed by the host or platform
-adapter and are not shipped in this Dart package.
+Dart FFI bindings for the public C API of Liblinphone **5.5.49**, used by
+[`linphone_sdk_flutter`](https://pub.dev/packages/linphone_sdk_flutter). This is
+an unofficial project, not affiliated with Belledonne Communications.
+
+Most apps should use `linphone_sdk_flutter`, which manages the SDK for you. For
+raw access from Flutter, import `package:linphone_sdk_flutter/native.dart` and
+call `openNativeLinphone()`; it adds the platform and ownership checks that this
+package cannot make.
+
+**Status:** release candidate. The bindings are generated from the pinned
+headers and compared with the exports of official SDK binaries. That does not
+show that each function works on a device.
+
+## Usage
+
+You must provide the native SDK; this package does not include it.
 
 ```dart
 import 'package:linphone_sdk_flutter_ffi/linphone_sdk_flutter_ffi.dart';
 
-final api = openLinphoneBindings(libraryPath: absoluteSdkLibraryPath);
-final information = linphoneRuntimeInfo(api);
-print(information);
+void inspect(String absoluteSdkLibraryPath) {
+  final api = openLinphoneBindings(libraryPath: absoluteSdkLibraryPath);
+  print(linphoneRuntimeInfo(api).version);
+
+  if (linphoneHasSymbol(api, 'linphone_core_create_chat_room_6')) {
+    // Safe to look up this optional function.
+  }
+}
 ```
 
-Calling raw functions requires reading the matching upstream documentation.
-FFI does not manage pointer ownership, callbacks, string lifetimes, SDK
-initialization, thread affinity, or media/OS permissions for you. Installing
-an SDK is not proof each optional symbol is exported on a given target.
-The symbol and ABI coverage notes describe the auditable scope.
+`openLinphoneBindings` rejects any SDK version other than 5.5.49. To inspect an
+installed SDK without creating a Core:
 
-Most Flutter apps should use `linphone_sdk_flutter`. For expert usage from
-Flutter, import `package:linphone_sdk_flutter/native.dart` and use
-`openNativeLinphone()` so the platform and managed-core checks run. A raw
-loader alone cannot provide the Java Android Context or guarantee the SDK's
-Looper contracts; do not construct/use an Android core through the raw loader.
+```sh
+dart run example/main.dart /absolute/path/to/liblinphone.so
+```
 
-The wrapper is AGPL-3.0-only. Native SDK and optional component redistribution
-rules still apply. See each adapter and the repo's SDK provenance notes.
+## Limitations
 
-Run `dart run example/main.dart /absolute/path/to/liblinphone` to inspect a
-trusted installed SDK without constructing a Core. For a feature declared in
-the headers but conditionally unavailable from a binary, guard calls with
-`linphoneHasSymbol(api, 'linphone_…')`. The binding does not substitute a
-different SDK build or silently emulate a missing symbol.
+- FFI does not manage pointer ownership, callbacks, string lifetimes, thread
+  affinity or OS permissions. Follow the
+  [upstream documentation](https://download.linphone.org/releases/docs/liblinphone/5.5/c/).
+- SDK builds can omit functions that the headers declare. Check optional ones
+  with `linphoneHasSymbol`.
+- Do not create an Android Core through this package. It needs a Java `Context`
+  and the SDK's owner thread; use `linphone_sdk_flutter` on Android.
 
-Regenerating the bindings requires the separate pinned ffigen project in the
-repository checkout. That build-time project is not included in the pub archive.
+## Coverage and regeneration
+
+[tool/README.md](tool/README.md) lists the declarations covered and excluded,
+and [tool/NATIVE-EXPORT-GATE.md](tool/NATIVE-EXPORT-GATE.md) describes the export
+audit. Regenerating the bindings needs the ffigen project from a
+[repository checkout](https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter_ffi/tool/ffigen);
+it is not part of the published package.
+
+## License
+
+The bindings are [AGPL-3.0-only](LICENSE). Liblinphone and its optional
+components have separate terms. Closed-source apps must resolve licensing for
+both the wrapper and Liblinphone. See
+[third-party notices](THIRD_PARTY_NOTICES.md).

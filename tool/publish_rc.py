@@ -20,8 +20,6 @@ from check_publish import BASE, ORDER, ROOT, check_archive, check_source
 from sync_release_version import release
 
 REGISTRY = "https://pub.dev"
-KNOWN_WARNING = ('It\'s strongly recommended to include a "homepage" or '
-                 '"repository" field in your pubspec.yaml')
 # A package only depends on predecessors in this map. Verify hosted state, not
 # workspace resolution, before publishing any dependent package.
 DEPS = {name: (ORDER[:2] if name == BASE else (ORDER[0],))
@@ -106,16 +104,7 @@ def wait_for_version(name, version, archive):
 
 
 def acceptable_dry_run(code, output):
-    if code == 0:
-        return bool(re.search(r"(?m)^Package has 0 warnings?\.", output))
-    if code != 65 or not re.search(r"(?m)^Package has 1 warning\.", output):
-        return False
-    start = "Package validation found the following potential issue:"
-    _, marker, details = output.partition(start)
-    lines = [line.strip() for line in details.splitlines() if line.strip()]
-    return bool(marker) and lines == [
-        f"* {KNOWN_WARNING}", "The server may enforce additional checks.", "Package has 1 warning.",
-    ]
+    return code == 0 and bool(re.search(r"(?m)^Package has 0 warnings\.", output))
 
 
 def preflight(dart, name, version, allow_propagation=False):

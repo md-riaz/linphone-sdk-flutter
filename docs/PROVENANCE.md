@@ -1,7 +1,7 @@
 # Native SDK provenance
 
-This project wraps official Liblinphone **5.5.49** rather than a Siprix binary or a fork. The upstream Git tag identifies the
-SDK source at commit `2e0df66a7805a1ccb7f4e27dcc6c36de215069b1`.
+This project wraps the official Liblinphone **5.5.49** release, not a fork. The
+upstream Git tag identifies the SDK source at commit `2e0df66a7805a1ccb7f4e27dcc6c36de215069b1`.
 Linux builds that Git revision directly; Apple resolves the official SwiftPM
 Git release tags. Android and Windows consume the matching vendor artifacts
 from their official hosts, not a build or mirror we publish.
@@ -19,3 +19,6 @@ The Android POM's license metadata labels GPLv3 while the corresponding
 Check the exact distributed artifact and its component notices before shipping
 a binary app. Pinning is not a substitute for reviewing distribution rights.
 No native SDK binary is part of the source distribution.
+
+The public Dart API design was informed by the Siprix SDK. No Siprix code or
+binaries are used.

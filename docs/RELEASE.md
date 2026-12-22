@@ -1,11 +1,10 @@
 # Release checklist
 
-The first public release is one coordinated release for Android, iOS,
-Windows x64 desktop, macOS and Linux. There is no Android-only first release.
+For maintainers. Every release covers Android, iOS, Windows x64 desktop, macOS
+and Linux together; there are no single-platform releases.
 
 [5.5.49-rc.1 is published](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.1).
-A source-only public RC can precede the device sign-off if explicitly
-approved. It must disclose the outstanding live checks, pass release package
+A source-only release candidate can precede device sign-off. It must disclose the outstanding live checks, pass release package
 checks, and use the same upstream pins as the proposed stable release.
 The full runtime protocol still gates stable publication.
 
@@ -28,21 +27,21 @@ native SDK pin. Keep an unvalidated candidate on the `-rc.N` version line.
   cover event delivery and cleanup separately from SDK symbol availability.
 - Verify installed-package use, not only workspace resolution. Replace
   git/path overrides with hosted version constraints for publishing.
-- Verify pub.dev package names and publisher ownership; add final repo,
-  documentation and issue links only when publicly reachable. Omit private
-  repo/support URLs from pub metadata. Include LICENSE, README,
+- Verify pub.dev package names and publisher ownership. Each pubspec links the
+  public repository, package directory and issue tracker; `check_publish.py`
+  verifies those links. Include LICENSE, README,
   CHANGELOG and a runnable app-facing example. Review package archive contents.
 
 Dispatch `apple-build-check.yml` on the candidate branch once GitHub runners
 are available. The existing workflow filename permits a feature-branch run
-without first merging; on the candidate it covers Apple, Android and Windows.
+without first merging; it covers Apple, Android and Windows.
 Confirm the run's head SHA. GitHub reruns keep the original SHA and ref, so
 start a fresh run instead of rerunning an old main-branch attempt. A hosted
 failure before job start is not a native build result.
 
 ## Managed facade release scope
 
-The first release must demonstrate the public [managed softphone flow](SOFTPHONE.md)
+The first stable release must demonstrate the public [managed softphone flow](SOFTPHONE.md)
 without using expert bindings: call control for addressed calls, DTMF, audio
 routing, local DND, explicit ordinary-call WAV recording, blind and attended
 transfer, and a local audio conference. Applications still own UI, persisted
@@ -95,8 +94,8 @@ them for the other packages under that local user.
 
 The script uploads in dependency order: platform interface and standalone
 FFI package, five native adapters, then the app-facing package. It waits
-for each hosted version, rechecks the archive, and only accepts the known
-optional homepage/repository dry-run recommendation. It never forces
+for each hosted version, rechecks the archive, and requires a dry run with no
+warnings. It never forces
 publication or bypasses validation on the upload command. A native SDK
 binary in a package archive stops the release.
 

@@ -7,18 +7,24 @@ account settings, secure storage, recording destinations and product policy.
 You do not need native handles, a polling timer, `iterate()`, an FFI import,
 or a platform-specific Dart branch for a supported feature.
 
-This is a development guide for the expanded managed facade. The project has
-not published a package. A method documented here is not proof of device,
-media or release parity; check the
-[managed API reference](MANAGED-API.md) and the validation records for the
-exact repository revision you are testing.
+This guide covers the `5.5.49-rc.1` release candidate. A documented method is
+not proof that it has been tested on a device. See the
+[managed API reference](MANAGED-API.md) for each operation and the
+[validation status](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/VALIDATION.md)
+for what has been tested.
 
 ## 1. Use one dependency and one managed client
 
-After publication the app needs only `linphone_sdk_flutter`. For an unreleased
-checkout use the repository example or a local dependency on the same revision
-as all adapter packages. Follow the native installation instructions for your
-host, especially for Windows, Linux and Apple framework setup.
+Your app depends only on `linphone_sdk_flutter`:
+
+```sh
+flutter pub add linphone_sdk_flutter:5.5.49-rc.1
+```
+
+Then follow the
+[platform setup](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md)
+for each target. Linux needs a separately installed SDK, and Flutter 3.50.x on
+Linux needs a runner workaround before calls can be dialled.
 
 ```dart
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
@@ -40,7 +46,8 @@ Attach an event listener **before** registering. Pass credentials obtained
 from your own settings or protected storage; never hard-code production
 credentials or put them in logs. The method future confirms request
 acceptance, not successful SIP registration. Enable calling only after the
-registration event reports `Ok`. Handle failure, timeouts, reconnects and
+registration event reports `Ok`
+(`event.registrationPhase == SipRegistrationPhase.registered`). Handle failure, timeouts, reconnects and
 permission denial in your UI.
 
 ```dart
@@ -124,7 +131,8 @@ app-controlled writable directory. Use a `SipRecordingPath` for the fresh
 absolute `.wav` path and pass it as `recordFilePath` when calling
 `dialCall` or `answerCall`, before media starts. This prepares the
 path but **does not start recording**. The app chooses retention, access
-control, sharing, and the user controls around recording. Do not trust a
+control, sharing, and the user controls around recording, and obtains any
+consent the law requires. Do not trust a
 remote URI or filename as part of a local storage path.
 
 ```dart
@@ -140,13 +148,15 @@ Future<void> stop() => sip.stopRecording(callId);
 ```
 
 Use `answerCall(incomingId, recordFilePath: recordingPath)` for an incoming
-call you intend to record. The destination is not overwritten; choose a
+call you intend to record. Keep `.wav` only at the end of the path; Android
+rejects a path that contains it anywhere else. The destination is not overwritten; choose a
 new path for a different call. If the call wasn't prepared with a path,
 do not assume a later `startRecording` can change the media configuration.
 
 The file is not ready to play or share merely because the start request
 succeeded. Stop recording, then check that the file exists, is nonempty and
-opens as expected. Use an app-provided player and storage layer. Handle
+opens as expected. Use an app-provided player and storage layer. Stop the
+recording before holding, transferring or merging the call. Handle
 recording errors without treating them as SIP hang-up. Do not reuse the same
 file for a second recorder, or assume a per-call recording automatically
 continues as a conference mix.
@@ -157,7 +167,9 @@ Check `SipCapability.conference` before offering merge controls.
 Keep the first call in a supported state (for example, explicitly hold it),
 then place or answer a second call. Wait for call events and use the IDs of
 two existing eligible audio calls. Start from direct audio calls, not an
-already merged conference or a group/conference URI.
+already merged conference or a group/conference URI. Only one local conference
+can exist at a time, and Windows requires each merged call to have a different
+remote SIP address.
 
 ```dart
 final conferenceId = await sip.createConference([firstCallId, secondCallId]);
@@ -225,7 +237,6 @@ Do not hold call IDs or native audio device IDs across a successful shutdown.
 This guide does not supply a complete production app. Push/CallKit or
 background wake, local history, settings storage, file playback and release
 signing need their own app integration. Unavailable managed operations
-must not be silently emulated with expert bindings. If migrating an existing
-app, treat that as a separate workstream after the new plugin's capabilities
-and live behavior have been verified. Compare the old and new behavior in a
-disposable lab before switching the app's dependency or production users.
+must not be silently emulated with expert bindings. If you are replacing
+another SIP library, compare both in a test environment before moving
+production users.

@@ -13,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "linphone_sdk_flutter"
+PROJECT_URL = "https://github.com/md-riaz/linphone-sdk-flutter"
 ORDER = tuple(BASE + p for p in (
     "_platform_interface", "_ffi", "_android", "_ios", "_macos", "_linux", "_windows", "",
 ))
@@ -73,6 +74,20 @@ def file_errors(package, names):
     return errors
 
 
+def metadata_errors(package, spec):
+    """Require the exact public project links that pub.dev shows and verifies."""
+    expected = {
+        "homepage": PROJECT_URL,
+        "repository": f"{PROJECT_URL}/tree/main/packages/{package}",
+        "issue_tracker": f"{PROJECT_URL}/issues",
+    }
+    return [
+        f"pubspec must contain exactly one '{key}: {url}'"
+        for key, url in expected.items()
+        if re.findall(rf"(?m)^{key}[ \t]*:[ \t]*(.*?)[ \t]*$", spec) != [url]
+    ]
+
+
 def check_source(package):
     root = ROOT / "packages" / package
     files = subprocess.check_output(
@@ -81,9 +96,7 @@ def check_source(package):
     ).decode().split("\0")
     errors = file_errors(package, {name for name in files if name})
     spec = (root / "pubspec.yaml").read_text()
-    if re.search(r"(?im)^(?:homepage|repository|issue_tracker|documentation):"
-                 r"[^\n]*github\.com/md-riaz/linphone-sdk-flutter(?:[/'\"#?]|\s|$)", spec):
-        errors.append("private project URL in publication metadata")
+    errors.extend(metadata_errors(package, spec))
     if re.search(r"^(publish_to|dependency_overrides):", spec, re.MULTILINE):
         errors.append("publish_to or dependency_overrides found in release package")
     if re.search(r"^\s+(?:path|git):", spec, re.MULTILINE):

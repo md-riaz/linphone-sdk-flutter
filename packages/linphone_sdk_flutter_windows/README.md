@@ -1,62 +1,79 @@
-# Linphone SDK Flutter for Windows
+# linphone_sdk_flutter_windows
 
-Endorsed Windows x64 desktop implementation of `linphone_sdk_flutter`.
-Applications add the main Flutter dependency; do not add this package directly.
+Windows implementation of
+[`linphone_sdk_flutter`](https://pub.dev/packages/linphone_sdk_flutter), an
+unofficial Flutter plugin for SIP audio calling with Liblinphone. Add
+`linphone_sdk_flutter` to your app, not this package; Flutter selects this
+adapter automatically.
 
-## Build requirements
+**Status:** release candidate. The adapter has been cross-compiled, but never
+built with MSVC or run on Windows. Building, registration, calls and audio on
+Windows are unverified.
 
-- Windows x64 desktop with the current Flutter Windows and Visual Studio
-  C++ desktop toolchain. No ARM64, x86, or UWP build is advertised. The runner
-  needs the current x64 Visual C++ Redistributable and Windows Media Foundation
-  (install the Media Feature Pack if using a Windows N edition).
-- Flutter 3.50 or newer and Dart 3.14 or newer.
-- The [official upstream Liblinphone 5.5.49 Windows x64 SDK][artifact].
-  Its native binaries are not stored in this package. CMake downloads the pinned
-  archive over HTTPS and checks the SHA-256, extracts it into the build cache,
-  and copies the needed DLLs, SIP grammars, CA bundle, and other runtime data
-  into the runnable app.
+## Requirements
 
-For an offline or pre-provisioned build, download the same SDK, check its
-SHA-256 against `windows/linphone_sdk.cmake`, and extract it. In PowerShell,
-set the location of the extracted SDK before running Flutter:
+- Windows x64 desktop. ARM64, x86 and UWP are not supported.
+- Flutter 3.50 or newer and the Visual Studio C++ desktop toolchain
+- On the target machine: the x64 Visual C++ Redistributable and Windows Media
+  Foundation (install the Media Feature Pack on Windows N editions)
+
+## Setup
+
+No configuration is needed for an online build. CMake downloads the
+[official Liblinphone 5.5.49 x64 SDK](https://download.linphone.org/releases/windows/sdk/linphone-sdk-win64-5.5.49.zip),
+checks its SHA-256 and copies the DLLs, SIP grammars, CA bundle and other
+runtime files into the app bundle. Distribute the whole bundle; the executable
+does not work on its own.
+
+For an offline build, download the same archive, check it against the SHA-256 in
+[`windows/linphone_sdk.cmake`](windows/linphone_sdk.cmake) and extract it. The
+directory must contain `include`, `lib`, `bin` and `share`:
 
 ```powershell
 $env:LINPHONE_WINDOWS_SDK_ROOT = 'C:\deps\linphone-sdk\win64'
-flutter build windows --target-platform windows-x64
+flutter build windows
 ```
 
-The SDK directory must contain `include`, `lib`, `bin`, and `share`. The CMake
-variable `LINPHONE_WINDOWS_SDK_DOWNLOAD=OFF` disables the automatic fetch
-for users driving CMake directly. Pre-provisioning confers no redistribution rights.
+If you run CMake directly, `LINPHONE_WINDOWS_SDK_DOWNLOAD=OFF` disables the
+download.
 
-## Calls and microphone
+### Microphone access
 
-Supports one SIP account and one foreground audio call. Use the default desktop
-microphone and speaker. Configure microphone access under Windows'
-**Settings > Privacy & security > Microphone**, including **Let desktop apps
-access your microphone**. There is no per-call desktop permission prompt;
-`requestMicrophonePermission` returning true means no app-level prompt is
-needed, not that Windows detected hardware or enabled access.
+Users control access in Settings > Privacy & security > Microphone, including
+"Let desktop apps access your microphone". Windows shows no prompt for desktop
+apps, so `requestMicrophonePermission()` always returns `true`. That does not
+mean a microphone is present or allowed.
 
-SIP registration, unregistration and call commands report command acceptance;
-the event stream reports native state. Unregistration retains the credential
-until the operation settles or the local timeout expires. An expiry does not
-emit a fabricated registration success. The native SDK does not store SIP
-account configuration in a persistent linphonerc for this plugin. TLS checks
-the registrar's certificate and hostname; signalling TLS is not media encryption.
+## Features and behavior
 
-## Windows verification before first release
+The adapter implements and reports every managed capability: `multiCall`,
+`recording`, `doNotDisturb`, `conference`, `audioDevices` and `transfer`. It
+allows one account, eight concurrent calls and one local conference.
 
-Build and start the example from a clean Win64 checkout. Run it once from a
-different working directory to catch missing CA, SIP grammar and media files.
-With two disposable accounts on an isolated SIP test server, check register,
-outgoing audio, incoming answer, two-way audio, mute, hang-up, unregister, and
-re-register. Check microphone denial and TLS with an untrusted CA. Keep the full
-runnable bundle; a copied executable on its own is not supported.
+- The SDK configuration is held in memory, so credentials are not written to a
+  configuration file.
+- After `unregister()`, the credentials are kept until the SDK reports a result,
+  for up to eight seconds. A timeout is not reported as a successful unregister.
+- Every call merged into a conference must have a different remote SIP address.
+- The SDK checks the registrar's TLS certificate and hostname. TLS protects
+  signalling, not media.
 
-The wrapper uses AGPL-3.0-only. Check the [SDK source and license][source]
-and its component notices before redistributing any built app or SDK binary.
-This wrapper is unofficial and not affiliated with Belledonne Communications.
+There is no video, push or background call delivery.
 
-[artifact]: https://download.linphone.org/releases/windows/sdk/linphone-sdk-win64-5.5.49.zip
-[source]: https://github.com/BelledonneCommunications/linphone-sdk/tree/5.5.49
+## Verify on Windows
+
+Build the example from a clean checkout and start it once from a different
+working directory, to catch missing runtime files. With two disposable accounts
+on a test SIP server, check registration, calls and audio in both directions,
+mute, hang-up, unregister and a second registration. Also check denied
+microphone access and an untrusted TLS certificate. The
+[runtime test protocol](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/RUNTIME-VERIFICATION.md)
+has the full list.
+
+## License
+
+The adapter is [AGPL-3.0-only](LICENSE). Liblinphone has its own
+[license](https://github.com/BelledonneCommunications/linphone-sdk/blob/5.5.49/LICENSE.txt)
+and component notices. Supplying the SDK yourself does not change the
+redistribution terms. Closed-source apps must resolve licensing for both the
+wrapper and Liblinphone. See [third-party notices](THIRD_PARTY_NOTICES.md).

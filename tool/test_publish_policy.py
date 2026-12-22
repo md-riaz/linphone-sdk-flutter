@@ -2,7 +2,7 @@
 from io import BytesIO
 import unittest
 
-from check_publish import BASE, file_errors, is_binary
+from check_publish import BASE, ORDER, PROJECT_URL, ROOT, file_errors, is_binary, metadata_errors
 from sync_release_version import sibling_constraint
 
 
@@ -27,3 +27,20 @@ class PublishPolicyTest(unittest.TestCase):
     def test_next_native_sdk_prereleases_are_outside_our_range(self):
         self.assertEqual(sibling_constraint("5.5.49", "5.5.49-rc.1"),
                          "'>=5.5.49-rc.1 <5.5.50-0'")
+
+    def test_every_package_links_to_its_own_public_source(self):
+        for package in ORDER:
+            with self.subTest(package=package):
+                spec = (ROOT / "packages" / package / "pubspec.yaml").read_text()
+                self.assertEqual(metadata_errors(package, spec), [])
+
+    def test_missing_wrong_or_duplicate_project_links_are_rejected(self):
+        spec = (f"homepage: {PROJECT_URL}\n"
+                f"repository: {PROJECT_URL}/tree/main/packages/{BASE}\n"
+                f"issue_tracker: {PROJECT_URL}/issues\n")
+        self.assertEqual(metadata_errors(BASE, spec), [])
+        self.assertEqual(len(metadata_errors(BASE, "")), 3)
+        # A valid link to a sibling package is still wrong for this package.
+        self.assertEqual(len(metadata_errors(BASE + "_ffi", spec)), 1)
+        self.assertEqual(len(metadata_errors(BASE, spec + "homepage: https://example.com\n")), 1)
+        self.assertEqual(len(metadata_errors(BASE, spec.replace("homepage:", "# homepage:"))), 1)
