@@ -86,8 +86,17 @@ py -3 tool/publish_rc.py
 ```
 
 A successful `--check` does not test interactive input. Review the eight
-archives and type the exact RC version to start. Follow
-Pub's per-package confirmation prompts. The first publish opens or prints
+archives and type the exact RC version to start. Follow Pub's per-package
+confirmation prompts. To deliberately publish from a non-interactive terminal,
+use the exact candidate version as an explicit guard:
+
+```powershell
+py -3 tool/publish_rc.py --non-interactive --confirm-version 5.5.49-rc.2
+```
+
+This uses Pub's `--force` only after the script's archive, version, Git-clean,
+and hosted-version checks pass; it never uses `--skip-validation`. The first
+publish opens or prints
 a Google authorization link; open it in the **browser on the same PC**
 and choose the intended Google account. Do not paste passwords, codes,
 callback URLs, or tokens into chat. Pub manages credentials and reuses

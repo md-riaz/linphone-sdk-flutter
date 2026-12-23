@@ -19,12 +19,22 @@ def archive(content, name="README.md", mtime=0):
 
 
 class PublishRcTest(unittest.TestCase):
-    def test_noninteractive_publish_stops_before_checks(self):
+    def test_noninteractive_publish_requires_explicit_confirmation(self):
+        with patch.object(rc, "clean_head") as clean_head:
+            with self.assertRaisesRegex(ValueError, "--confirm-version"):
+                rc.run(False, non_interactive=True)
+            clean_head.assert_not_called()
+
+    def test_confirm_publication_requires_exact_version(self):
+        existing = set()
+        with self.assertRaisesRegex(ValueError, "--confirm-version 5.5.49-rc.2"):
+            rc.confirm_publication("5.5.49-rc.2", existing, True, "5.5.49-rc.1")
+        self.assertTrue(rc.confirm_publication("5.5.49-rc.2", existing, True, "5.5.49-rc.2"))
+
+    def test_interactive_publish_requires_terminal(self):
         with patch.object(rc.sys.stdin, "isatty", return_value=False):
-            with patch.object(rc, "clean_head") as clean_head:
-                with self.assertRaisesRegex(ValueError, "Windows Terminal PowerShell"):
-                    rc.run(False)
-                clean_head.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "--non-interactive"):
+                rc.confirm_publication("5.5.49-rc.2", set(), False, None)
 
     def test_dry_run_requires_zero_warnings(self):
         missing_links = (

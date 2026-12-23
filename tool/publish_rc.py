@@ -128,6 +128,27 @@ def preflight(dart, name, version, allow_propagation=False):
         raise ValueError(f"Dry-run did not pass for {name} {version}; no upload attempted for it")
 
 
+def confirm_publication(version, existing, non_interactive, confirm_version):
+    """Require explicit authorization before any missing package is uploaded."""
+    if existing == set(ORDER):
+        return True
+    if non_interactive:
+        if confirm_version != version:
+            raise ValueError(
+                f"Non-interactive publishing requires --confirm-version {version}"
+            )
+        return True
+    if not sys.stdin.isatty():
+        raise ValueError(
+            "Publishing needs an interactive console, or use --non-interactive "
+            f"--confirm-version {version}"
+        )
+    if input(f"Type {version} to proceed to Pub upload prompts: ").strip() != version:
+        print("Cancelled; no package uploaded by this run.")
+        return False
+    return True
+
+
 def hosted_consumer(dart, flutter, directory, version):
     app = directory / "hosted_consumer"
     app.mkdir()
@@ -163,12 +184,13 @@ def fvm_toolchain():
     return (flutter, dart) if flutter and dart else None
 
 
-def run(check_only):
-    if not check_only and not sys.stdin.isatty():
-        raise ValueError(
-            "Publishing needs an interactive console. On Windows open Windows Terminal "
-            "PowerShell in this checkout and run: py -3 tool/publish_rc.py"
-        )
+def run(check_only, non_interactive=False, confirm_version=None):
+    if check_only and (non_interactive or confirm_version is not None):
+        raise ValueError("--non-interactive and --confirm-version cannot be used with --check")
+    if non_interactive and confirm_version is None:
+        raise ValueError("--non-interactive requires --confirm-version")
+    if confirm_version is not None and not non_interactive:
+        raise ValueError("--confirm-version requires --non-interactive")
     os.environ["BOT"] = "true"  # Do not probe cloud instance metadata from Flutter.
     os.environ["FLUTTER_SUPPRESS_ANALYTICS"] = "true"
     os.environ["DART_SUPPRESS_ANALYTICS"] = "true"
@@ -211,8 +233,7 @@ def run(check_only):
         if check_only:
             print("Checked all 8 source-only archives and hosted status. No package uploaded.", flush=True)
             return
-        if existing != set(ORDER) and input(f"Type {version} to proceed to Pub upload prompts: ").strip() != version:
-            print("Cancelled; no package uploaded by this run.")
+        if not confirm_publication(version, existing, non_interactive, confirm_version):
             return
         for name in ORDER:
             if name in existing:
@@ -222,9 +243,12 @@ def run(check_only):
             archive = directory / f"{name}.tar.gz"
             preflight(dart, name, version, allow_propagation=bool(DEPS[name]))
             clean_head(head)
-            # Keep native Pub confirmation and browser OAuth; no --force or
-            # --skip-validation in the upload path. Pub owns credential storage.
-            result = subprocess.run([dart, "pub", "publish"], cwd=ROOT / "packages" / name)
+            # The opt-in non-interactive path still validates every package; it
+            # only replaces Pub's confirmation prompt. Pub owns credential storage.
+            command = [dart, "pub", "publish"]
+            if non_interactive:
+                command.append("--force")
+            result = subprocess.run(command, cwd=ROOT / "packages" / name)
             if result.returncode:
                 raise ValueError(f"{name} upload stopped. Rerun to verify and resume.")
             wait_for_version(name, version, archive)
@@ -236,9 +260,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true",
                         help="inspect archives and registry state without login or upload")
+    parser.add_argument("--non-interactive", action="store_true",
+                        help="publish without terminal prompts; requires --confirm-version")
+    parser.add_argument("--confirm-version",
+                        help="exact RC version that authorizes --non-interactive publishing")
     args = parser.parse_args()
     try:
-        run(args.check)
+        run(args.check, args.non_interactive, args.confirm_version)
     except (ValueError, OSError, URLError, tarfile.TarError, subprocess.SubprocessError, EOFError) as error:
         print(f"Stopped: {error}", file=sys.stderr)
         return 1
