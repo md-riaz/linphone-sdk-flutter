@@ -115,8 +115,17 @@ A completed future means the native SDK accepted the command, not that the
 registrar or the other party did. Follow the events for the outcome. Do not add
 a timer or call `iterate()`.
 
-The [example app](https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter/example) includes a basic client
-and a [multi-call softphone](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter/example/lib/managed_softphone.dart).
+## Example app
+
+The [example](https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter/example) is a small softphone for phones and desktops. It covers
+sign-in, dialing, incoming calls, hold, DTMF, audio devices, transfer, several
+calls, conference, recording and do not disturb. All plugin code is in
+[one controller](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter/example/lib/sip_controller.dart)
+that you can copy. A separate
+[lab client](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter/example/lib/managed_softphone.dart)
+shows raw SDK states and errors for testing.
+
+<img src="https://raw.githubusercontent.com/md-riaz/linphone-sdk-flutter/main/packages/linphone_sdk_flutter/example/screenshots/call.png" width="240" alt="Active call and a held call in the example app"> <img src="https://raw.githubusercontent.com/md-riaz/linphone-sdk-flutter/main/packages/linphone_sdk_flutter/example/screenshots/incoming-light.png" width="240" alt="Incoming call in the example app">
 
 ## Limitations
 
