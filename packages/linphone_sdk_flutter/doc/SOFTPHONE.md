@@ -7,7 +7,7 @@ account settings, secure storage, recording destinations and product policy.
 You do not need native handles, a polling timer, `iterate()`, an FFI import,
 or a platform-specific Dart branch for a supported feature.
 
-This guide covers the `5.5.49-rc.2` release candidate. A documented method is
+This guide covers the `5.5.49-rc.3` release candidate. A documented method is
 not proof that it has been tested on a device. See the
 [managed API reference](MANAGED-API.md) for each operation and the
 [validation status](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/VALIDATION.md)
@@ -18,7 +18,7 @@ for what has been tested.
 Your app depends only on `linphone_sdk_flutter`:
 
 ```sh
-flutter pub add linphone_sdk_flutter:5.5.49-rc.2
+flutter pub add linphone_sdk_flutter:5.5.49-rc.3
 ```
 
 Then follow the
