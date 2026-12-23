@@ -1,0 +1,154 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+/// Stands in for the native adapter on the plugin's own channels, so the tests
+/// run the real `LinphoneSdk`. It imitates the event order, not SIP or audio.
+class FakeSip {
+  FakeSip() {
+    _messenger
+      ..setMockMethodCallHandler(_methods, _handle)
+      ..setMockMethodCallHandler(const MethodChannel(_events), (_) async {
+        return null;
+      });
+    addTearDown(() {
+      _messenger
+        ..setMockMethodCallHandler(_methods, null)
+        ..setMockMethodCallHandler(const MethodChannel(_events), null);
+    });
+  }
+
+  static const _methods = MethodChannel('linphone_sdk_flutter/methods');
+  static const _events = 'linphone_sdk_flutter/events';
+
+  TestDefaultBinaryMessenger get _messenger =>
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  final log = <MethodCall>[];
+  final calls = <String, Map<String, Object?>>{};
+
+  /// Method name to the error that it returns.
+  final failures = <String, PlatformException>{};
+  bool microphone = true;
+  bool acceptPassword = true;
+  bool confirmHold = true;
+  bool _account = false;
+  int _nextId = 0;
+
+  List<String> get methods => [for (final call in log) call.method];
+  Object? argumentsOf(String method) =>
+      log.lastWhere((call) => call.method == method).arguments;
+
+  Future<void> emit(Map<String, Object?> event) =>
+      _messenger.handlePlatformMessage(
+        _events,
+        const StandardMethodCodec().encodeSuccessEnvelope(event),
+        (_) {},
+      );
+
+  Future<void> registration(String state) =>
+      emit({'kind': 'registration', 'state': state});
+
+  Future<void> setState(String id, String state) async {
+    final call = calls[id]!..['state'] = state;
+    final event = {...call, 'kind': 'call', 'callId': id};
+    if (const {'End', 'Error'}.contains(state)) calls.remove(id);
+    await emit(event);
+  }
+
+  Future<String> receive(String uri, {String? name}) async {
+    final id = _add('incoming', uri, name);
+    await setState(id, 'IncomingReceived');
+    return id;
+  }
+
+  Future<void> connect(String id) async {
+    await setState(id, 'Connected');
+    await setState(id, 'StreamsRunning');
+  }
+
+  String _add(String direction, String uri, [String? name]) {
+    final id = 'call-${++_nextId}';
+    calls[id] = {
+      'id': id,
+      'direction': direction,
+      'state': 'Idle',
+      'remoteUri': uri,
+      'remoteDisplayName': ?name,
+    };
+    return id;
+  }
+
+  Future<Object?> _handle(MethodCall call) async {
+    log.add(call);
+    if (failures[call.method] case final failure?) throw failure;
+    final arguments = (call.arguments as Map?) ?? const {};
+    final id = arguments['callId'] as String?;
+    switch (call.method) {
+      case 'getManagedCapabilities':
+        return [
+          'multiCall',
+          'recording',
+          'doNotDisturb',
+          'conference',
+          'audioDevices',
+          'transfer',
+        ];
+      case 'register':
+        // The Apple adapters refuse a second account in one session.
+        if (_account) throw PlatformException(code: 'ACCOUNT_EXISTS');
+        _account = true;
+        await registration('Progress');
+        await registration(acceptPassword ? 'Ok' : 'Failed');
+      case 'unregister':
+        await registration('Cleared');
+      case 'shutdown':
+        _account = false;
+        calls.clear();
+      case 'requestMicrophonePermission':
+        return microphone;
+      case 'getCalls':
+        return [
+          for (final call in calls.values) {...call},
+        ];
+      case 'dialCall':
+        final id = _add('outgoing', arguments['uri'] as String);
+        await setState(id, 'OutgoingProgress');
+        return id;
+      case 'answerCall':
+        await connect(id!);
+      case 'rejectCall' || 'hangUpCall':
+        await setState(id!, 'End');
+      case 'holdCall':
+        if (confirmHold) await setState(id!, 'Paused');
+      case 'resumeCall':
+        await setState(id!, 'StreamsRunning');
+      case 'startRecording':
+        await emit({'kind': 'recording', 'state': 'Started', 'callId': id});
+      case 'stopRecording':
+        await emit({'kind': 'recording', 'state': 'Stopped', 'callId': id});
+      case 'createConference':
+        for (final id in arguments['callIds'] as List) {
+          calls[id]!['conferenceId'] = 'room';
+          await setState(id as String, 'StreamsRunning');
+        }
+        return 'room';
+      case 'getAudioDevices':
+        return [
+          {
+            'id': 'ear',
+            'name': 'Earpiece',
+            'canRecord': false,
+            'canPlay': true,
+          },
+          {'id': 'spk', 'name': 'Speaker', 'canRecord': false, 'canPlay': true},
+          {
+            'id': 'mic',
+            'name': 'Phone microphone',
+            'canRecord': true,
+            'canPlay': false,
+          },
+        ];
+    }
+    return null;
+  }
+}

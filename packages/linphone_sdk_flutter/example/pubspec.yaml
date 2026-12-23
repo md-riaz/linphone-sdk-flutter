@@ -1,5 +1,5 @@
 name: linphone_sdk_flutter_example
-description: Foreground SIP audio test client for the unofficial Flutter Liblinphone plugin.
+description: A small SIP softphone that shows how to use linphone_sdk_flutter.
 publish_to: none
 version: 0.1.0+1
 resolution: workspace
@@ -10,5 +10,8 @@ dependencies:
     sdk: flutter
   linphone_sdk_flutter: 5.5.49-rc.2
   material_ui: 1.14.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
 flutter:
   uses-material-design: true

@@ -20,7 +20,8 @@ ORDER = tuple(BASE + p for p in (
 COMMON = {"pubspec.yaml", "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md"}
 REQUIRED = {
     BASE: {"example/pubspec.yaml", "example/lib/main.dart", "example/lib/android_sdk_smoke.dart",
-           "example/lib/managed_softphone.dart", "doc/MANAGED-API.md", "doc/SOFTPHONE.md",
+           "example/lib/sip_controller.dart", "example/README.md",
+           "doc/MANAGED-API.md", "doc/SOFTPHONE.md",
            "doc/managed-contract.json", "llms.txt"},
     BASE + "_android": {"android/build.gradle.kts", "android/consumer-rules.pro",
                         "android/src/main/assets/linphone_sdk_flutter_android/public-sdk-catalog.json"},
@@ -88,6 +89,12 @@ def metadata_errors(package, spec):
     ]
 
 
+def has_non_hosted_dependency(spec):
+    # Entries under the top-level "screenshots" key also have a "path" field.
+    spec = re.sub(r"(?m)^screenshots:[ \t]*\n(?:[ \t]+.*\n?)*", "", spec)
+    return re.search(r"^\s+(?:path|git):", spec, re.MULTILINE) is not None
+
+
 def check_source(package):
     root = ROOT / "packages" / package
     files = subprocess.check_output(
@@ -99,7 +106,7 @@ def check_source(package):
     errors.extend(metadata_errors(package, spec))
     if re.search(r"^(publish_to|dependency_overrides):", spec, re.MULTILINE):
         errors.append("publish_to or dependency_overrides found in release package")
-    if re.search(r"^\s+(?:path|git):", spec, re.MULTILINE):
+    if has_non_hosted_dependency(spec):
         errors.append("non-hosted dependency")
     return errors
 

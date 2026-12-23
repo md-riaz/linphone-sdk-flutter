@@ -49,7 +49,7 @@ target_link_options(${BINARY_NAME} PRIVATE
   "LINKER:--push-state,--no-as-needed,-lgcc_s,--pop-state")
 ```
 
-The example app in this repository does not include the workaround either. Do not
+The example app in this repository includes the workaround. Do not
 apply it to mobile, macOS or Windows. The wrapper does not inject
 the workaround, patch Liblinphone, or change other applications' toolchains.
 

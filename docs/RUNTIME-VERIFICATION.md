@@ -49,7 +49,7 @@ unsanitized SIP logs in this repository.
 | Second call, unregister, shutdown and restart | No stale state; registration and call flow work again |
 | TLS certificate validation | Trusted endpoint works; invalid hostname or untrusted certificate is rejected without bypass |
 
-Repeat the managed flow with `flutter run -d <device-id> -t lib/managed_softphone.dart`.
+Run the example app with `flutter run -d <device-id>` for the checks above and below.
 Prove addressed hold/resume and DTMF, DND rejection of a new call without
 disconnecting the existing call, audio route changes, normal call WAV
 recording start/stop and playback of the resulting file, blind/attended

@@ -2,7 +2,10 @@
 from io import BytesIO
 import unittest
 
-from check_publish import BASE, ORDER, PROJECT_URL, ROOT, file_errors, is_binary, metadata_errors
+from check_publish import (
+    BASE, ORDER, PROJECT_URL, ROOT, file_errors, has_non_hosted_dependency, is_binary,
+    metadata_errors,
+)
 from sync_release_version import sibling_constraint
 
 
@@ -27,6 +30,15 @@ class PublishPolicyTest(unittest.TestCase):
     def test_next_native_sdk_prereleases_are_outside_our_range(self):
         self.assertEqual(sibling_constraint("5.5.49", "5.5.49-rc.1"),
                          "'>=5.5.49-rc.1 <5.5.50-0'")
+
+    def test_screenshot_paths_do_not_hide_or_look_like_local_dependencies(self):
+        shots = "screenshots:\n  - description: A call\n    path: example/a.png\n"
+        hosted = "dependencies:\n  ffi: ^2.2.0\n"
+        self.assertFalse(has_non_hosted_dependency(hosted + shots))
+        for source in ("path: ../ffi", "git: https://example.com/ffi.git"):
+            local = f"dependencies:\n  ffi:\n    {source}\n"
+            self.assertTrue(has_non_hosted_dependency(local + shots))
+            self.assertTrue(has_non_hosted_dependency(shots + local))
 
     def test_every_package_links_to_its_own_public_source(self):
         for package in ORDER:

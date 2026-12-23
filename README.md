@@ -115,8 +115,15 @@ A completed future means the native SDK accepted the command, not that the
 registrar or the other party did. Follow the events for the outcome. Do not add
 a timer or call `iterate()`.
 
-The [example app](packages/linphone_sdk_flutter/example) includes a basic client
-and a [multi-call softphone](packages/linphone_sdk_flutter/example/lib/managed_softphone.dart).
+## Example app
+
+The [example](packages/linphone_sdk_flutter/example) is a small softphone for phones and desktops. It covers
+sign-in, dialing, incoming calls, hold, DTMF, audio devices, transfer, several
+calls, conference, recording and do not disturb. All plugin code is in
+[one controller](packages/linphone_sdk_flutter/example/lib/sip_controller.dart)
+that you can copy.
+
+<img src="packages/linphone_sdk_flutter/example/screenshots/call-dark.png" width="240" alt="Active call in the example app, dark theme"> <img src="packages/linphone_sdk_flutter/example/screenshots/incoming-light.png" width="240" alt="Incoming call in the example app, light theme">
 
 ## Limitations
 

@@ -23,6 +23,7 @@ dart format --output=none --set-exit-if-changed packages
 flutter analyze
 (cd packages/linphone_sdk_flutter_platform_interface && flutter test)
 (cd packages/linphone_sdk_flutter && flutter test)
+(cd packages/linphone_sdk_flutter/example && flutter test)
 (cd packages/linphone_sdk_flutter_ffi && dart test)
 ```
 
@@ -31,7 +32,7 @@ To run the example, set up the target platform first
 
 ```sh
 cd packages/linphone_sdk_flutter/example
-flutter run -d <device-id> -t lib/managed_softphone.dart
+flutter run -d <device-id>
 ```
 
 ## Guidelines
