@@ -1,10 +1,10 @@
 # Getting started
 
-Install the [published release candidate](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.2)
+Install the [published release candidate](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.3)
 in a Flutter app:
 
 ```sh
-flutter pub add linphone_sdk_flutter:5.5.49-rc.2
+flutter pub add linphone_sdk_flutter:5.5.49-rc.3
 ```
 
 Install only this package. Its dependencies select the native adapter.

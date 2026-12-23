@@ -3,7 +3,7 @@
 For maintainers. Every release covers Android, iOS, Windows x64 desktop, macOS
 and Linux together; there are no single-platform releases.
 
-[5.5.49-rc.1 is published](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.1).
+[5.5.49-rc.2 is published](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.2).
 A source-only release candidate can precede device sign-off. It must disclose the outstanding live checks, pass release package
 checks, and use the same upstream pins as the proposed stable release.
 The full runtime protocol still gates stable publication.

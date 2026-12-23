@@ -13,6 +13,15 @@ checks used production SIP services or credentials.
 | macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
 | Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
 
+## Release candidate 3
+
+`5.5.49-rc.3` changes the example app, its documentation and release tooling.
+The native adapter code, Dart API and SDK pins are the same as in rc.2. The
+example tests use a fake adapter and make no SIP calls. Android arm64 debug
+APKs of the softphone, the lab client and the SDK smoke app were built from the
+same source before the version change; none was run on a device. The Linux
+runner change was not compiled.
+
 ## Release candidate 2
 
 `5.5.49-rc.2` changes documentation, package metadata and code formatting only.

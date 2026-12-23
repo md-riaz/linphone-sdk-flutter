@@ -1,3 +1,13 @@
+## 5.5.49-rc.3
+
+Pre-release candidate pinned to Liblinphone 5.5.49. No native code or API changes since rc.2.
+
+- Rebuild the example app as a complete softphone with phone and desktop layouts.
+  All plugin calls are in one controller that apps can copy.
+- Add example tests, a README and screenshots. Keep the lab client for testing
+  the managed API.
+- Apply the documented Linux dial crash workaround to the example runner.
+
 ## 5.5.49-rc.2
 
 Pre-release candidate pinned to Liblinphone 5.5.49. No native code or API changes since rc.1.
