@@ -1,13 +1,18 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../sip_controller.dart';
+import '../theme.dart';
+import '../widgets/avatar.dart';
 import '../widgets/call_sheets.dart';
 import '../widgets/call_timer.dart';
+import '../widgets/fill_or_scroll.dart';
 
 /// Everything about the live calls: ringing, the selected call and the others.
+/// It is dark in both themes, so that a call always looks different.
 class CallPage extends StatelessWidget {
   const CallPage({
     required this.controller,
@@ -22,29 +27,59 @@ class CallPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final ringing = controller.incomingCall;
     final selected = controller.selectedCall;
-    final others = [
-      for (final call in controller.ongoingCalls)
-        if (call.id != selected?.id) call,
-    ];
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
-          child: Column(
-            spacing: 24,
-            children: [
-              if (ringing != null)
-                _IncomingCall(controller: controller, call: ringing),
-              if (selected != null)
-                _OngoingCall(
-                  controller: controller,
-                  call: selected,
-                  onAddCall: onAddCall,
-                ),
-              for (final call in others)
-                _OtherCall(controller: controller, call: call),
-            ],
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: Theme(
+        data: appTheme(Brightness.dark),
+        child: DecoratedBox(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: CallColors.backdrop,
+            ),
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            child: SafeArea(
+              child: FillOrScroll(
+                children: [
+                  if (selected == null && ringing != null) ...[
+                    _Header(
+                      controller: controller,
+                      call: ringing,
+                      status: const Text('Incoming call'),
+                    ),
+                    _AnswerButtons(controller: controller, call: ringing),
+                  ],
+                  if (selected != null) ...[
+                    Column(
+                      spacing: 12,
+                      children: [
+                        if (ringing != null)
+                          _WaitingCall(controller: controller, call: ringing),
+                        _Header(
+                          controller: controller,
+                          call: selected,
+                          status: _CallStatus(
+                            controller: controller,
+                            call: selected,
+                          ),
+                        ),
+                        for (final call in controller.ongoingCalls)
+                          if (call.id != selected.id)
+                            _OtherCall(controller: controller, call: call),
+                      ],
+                    ),
+                    _Controls(
+                      controller: controller,
+                      call: selected,
+                      onAddCall: onAddCall,
+                    ),
+                  ],
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -52,8 +87,8 @@ class CallPage extends StatelessWidget {
   }
 }
 
-class _CallHeader extends StatelessWidget {
-  const _CallHeader({
+class _Header extends StatelessWidget {
+  const _Header({
     required this.controller,
     required this.call,
     required this.status,
@@ -66,88 +101,51 @@ class _CallHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    // The caller chooses this text. Show it, but never trust it.
     final name = controller.nameOf(call);
-    return Column(
-      spacing: 8,
-      children: [
-        CircleAvatar(
-          radius: 44,
-          backgroundColor: theme.colorScheme.secondaryContainer,
-          foregroundColor: theme.colorScheme.onSecondaryContainer,
-          child: const Icon(Icons.person, size: 48),
-        ),
-        // The caller chooses this text. Show it, but never trust it.
-        Text(
-          name,
-          key: const Key('remote name'),
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.center,
-          style: theme.textTheme.headlineMedium,
-        ),
-        if (call.remoteUri case final uri?)
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: Column(
+        spacing: 6,
+        children: [
+          Avatar(name: name, size: 96),
+          const SizedBox(height: 6),
           Text(
-            '$uri',
-            maxLines: 1,
+            name,
+            key: const Key('remote name'),
+            maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.bodySmall,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.headlineMedium?.copyWith(
+              fontWeight: FontWeight.w500,
+            ),
           ),
-        status,
-      ],
+          if (call.remoteUri case final uri?)
+            Text(
+              uri.path,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: muted),
+            ),
+          DefaultTextStyle.merge(
+            style: theme.textTheme.titleMedium?.copyWith(color: muted),
+            child: status,
+          ),
+        ],
+      ),
     );
   }
 }
 
-class _IncomingCall extends StatelessWidget {
-  const _IncomingCall({required this.controller, required this.call});
+class _CallStatus extends StatelessWidget {
+  const _CallStatus({required this.controller, required this.call});
 
   final SipController controller;
   final SipCall call;
 
   @override
-  Widget build(BuildContext context) => Column(
-    spacing: 32,
-    children: [
-      _CallHeader(
-        controller: controller,
-        call: call,
-        status: const Text('Incoming call'),
-      ),
-      Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-        children: [
-          _RoundButton(
-            label: 'Decline',
-            icon: Icons.call_end,
-            background: Theme.of(context).colorScheme.error,
-            foreground: Theme.of(context).colorScheme.onError,
-            onPressed: () => controller.reject(call),
-          ),
-          _RoundButton(
-            label: 'Answer',
-            icon: Icons.call,
-            background: Theme.of(context).colorScheme.primary,
-            foreground: Theme.of(context).colorScheme.onPrimary,
-            onPressed: controller.busy ? null : () => controller.answer(call),
-          ),
-        ],
-      ),
-    ],
-  );
-}
-
-class _OngoingCall extends StatelessWidget {
-  const _OngoingCall({
-    required this.controller,
-    required this.call,
-    required this.onAddCall,
-  });
-
-  final SipController controller;
-  final SipCall call;
-  final VoidCallback onAddCall;
-
-  Widget _status() {
+  Widget build(BuildContext context) {
     final since = controller.connectedAt(call.id);
     final text = switch (call.phase) {
       SipCallPhase.outgoing => 'Calling',
@@ -169,14 +167,114 @@ class _OngoingCall extends StatelessWidget {
           const Icon(
             Icons.fiber_manual_record,
             size: 16,
-            color: Colors.red,
+            color: Colors.redAccent,
             semanticLabel: 'Recording',
           ),
         if (text != null) Flexible(child: Text(text)),
-        if (since != null) CallTimer(since: since),
+        if (since != null)
+          CallTimer(
+            since: since,
+            style: const TextStyle(
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
       ],
     );
   }
+}
+
+class _AnswerButtons extends StatelessWidget {
+  const _AnswerButtons({required this.controller, required this.call});
+
+  final SipController controller;
+  final SipCall call;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 24),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+      children: [
+        _CallButton(
+          label: 'Decline',
+          icon: Icons.call_end,
+          color: CallColors.end,
+          onPressed: () => controller.reject(call),
+        ),
+        _CallButton(
+          label: 'Answer',
+          icon: Icons.call,
+          color: CallColors.answer,
+          onPressed: controller.busy ? null : () => controller.answer(call),
+        ),
+      ],
+    ),
+  );
+}
+
+/// A second call that rings during the current one.
+class _WaitingCall extends StatelessWidget {
+  const _WaitingCall({required this.controller, required this.call});
+
+  final SipController controller;
+  final SipCall call;
+
+  @override
+  Widget build(BuildContext context) => Card(
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+      child: Column(
+        children: [
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: Avatar(name: controller.nameOf(call)),
+            title: Text(
+              controller.nameOf(call),
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: const Text('Incoming call'),
+          ),
+          Row(
+            spacing: 12,
+            children: [
+              for (final (label, color, action) in [
+                ('Decline', CallColors.end, () => controller.reject(call)),
+                (
+                  'Answer',
+                  CallColors.answer,
+                  controller.busy ? null : () => controller.answer(call),
+                ),
+              ])
+                Expanded(
+                  child: FilledButton(
+                    key: Key(label),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(0, 44),
+                      backgroundColor: color,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: action,
+                    child: Text(label),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _Controls extends StatelessWidget {
+  const _Controls({
+    required this.controller,
+    required this.call,
+    required this.onAddCall,
+  });
+
+  final SipController controller;
+  final SipCall call;
+  final VoidCallback onAddCall;
 
   @override
   Widget build(BuildContext context) {
@@ -184,23 +282,22 @@ class _OngoingCall extends StatelessWidget {
     final talking = call.phase == SipCallPhase.mediaRunning;
     final resumable = controller.canResume(call);
     final recording = controller.isRecording(call.id);
-    final colors = Theme.of(context).colorScheme;
+    final inConference = call.conferenceId != null;
     return Column(
-      spacing: 24,
+      spacing: 28,
       children: [
-        _CallHeader(controller: controller, call: call, status: _status()),
         Wrap(
           alignment: WrapAlignment.center,
           spacing: 12,
-          runSpacing: 16,
+          runSpacing: 20,
           children: [
-            _RoundButton(
+            _CallButton(
               label: controller.muted ? 'Unmute' : 'Mute',
               icon: controller.muted ? Icons.mic_off : Icons.mic,
               active: controller.muted,
               onPressed: idle && talking ? controller.toggleMute : null,
             ),
-            _RoundButton(
+            _CallButton(
               label: 'Keypad',
               icon: Icons.dialpad,
               onPressed: talking
@@ -208,12 +305,12 @@ class _OngoingCall extends StatelessWidget {
                   : null,
             ),
             if (controller.supports(SipCapability.audioDevices))
-              _RoundButton(
+              _CallButton(
                 label: 'Audio',
                 icon: Icons.volume_up,
                 onPressed: () => showAudioSheet(context, controller),
               ),
-            _RoundButton(
+            _CallButton(
               label: resumable ? 'Resume' : 'Hold',
               icon: resumable ? Icons.play_arrow : Icons.pause,
               active: resumable,
@@ -221,38 +318,43 @@ class _OngoingCall extends StatelessWidget {
                   ? () => controller.toggleHold(call)
                   : null,
             ),
-            _RoundButton(
+            _CallButton(
               label: 'Add call',
               icon: Icons.add_call,
               onPressed: idle ? onAddCall : null,
             ),
-            if (controller.supports(SipCapability.transfer))
-              _RoundButton(
+            if (inConference)
+              _CallButton(
+                label: 'Split',
+                icon: Icons.call_split,
+                onPressed: idle
+                    ? () => controller.removeFromConference(call)
+                    : null,
+              )
+            else if (controller.supports(SipCapability.transfer))
+              _CallButton(
                 label: 'Transfer',
                 icon: Icons.phone_forwarded,
                 onPressed: idle && controller.canTransfer(call)
                     ? () => showTransferSheet(context, controller, call)
                     : null,
               ),
-            if (controller.canMerge)
-              _RoundButton(
+            if (controller.supports(SipCapability.conference))
+              _CallButton(
                 label: 'Merge',
                 icon: Icons.call_merge,
-                onPressed: idle ? controller.merge : null,
+                onPressed: idle && controller.canMerge
+                    ? controller.merge
+                    : null,
               ),
-            if (recording || controller.canRecord(call))
-              _RoundButton(
+            if (controller.supports(SipCapability.recording))
+              _CallButton(
                 label: recording ? 'Stop' : 'Record',
                 icon: recording ? Icons.stop : Icons.fiber_manual_record,
                 active: recording,
-                onPressed: idle ? () => controller.toggleRecording(call) : null,
-              ),
-            if (call.conferenceId != null)
-              _RoundButton(
-                label: 'Split',
-                icon: Icons.call_split,
-                onPressed: idle
-                    ? () => controller.removeFromConference(call)
+                // The controller explains why a call cannot be recorded.
+                onPressed: idle && talking && !inConference
+                    ? () => controller.toggleRecording(call)
                     : null,
               ),
           ],
@@ -261,19 +363,17 @@ class _OngoingCall extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.center,
           spacing: 32,
           children: [
-            _RoundButton(
+            _CallButton(
               label: 'Hang up',
               icon: Icons.call_end,
-              background: colors.error,
-              foreground: colors.onError,
+              color: CallColors.end,
               onPressed: () => controller.hangUp(call),
             ),
-            if (call.conferenceId != null)
-              _RoundButton(
+            if (inConference)
+              _CallButton(
                 label: 'End all',
                 icon: Icons.groups,
-                background: colors.error,
-                foreground: colors.onError,
+                color: CallColors.end,
                 onPressed: controller.endConference,
               ),
           ],
@@ -290,14 +390,13 @@ class _OtherCall extends StatelessWidget {
   final SipCall call;
 
   @override
-  Widget build(BuildContext context) => Card.outlined(
-    margin: EdgeInsets.zero,
+  Widget build(BuildContext context) => Card(
     child: ListTile(
-      leading: Icon(
-        call.conferenceId != null ? Icons.groups : Icons.phone_paused,
-      ),
+      leading: Avatar(name: controller.nameOf(call), size: 40),
       title: Text(controller.nameOf(call), overflow: TextOverflow.ellipsis),
       subtitle: Text(switch (call.phase) {
+        SipCallPhase.held when controller.canResume(call) =>
+          'On hold · Tap to switch',
         SipCallPhase.held => 'On hold',
         _ when call.conferenceId != null => 'In conference',
         SipCallPhase.outgoing => 'Calling',
@@ -316,56 +415,62 @@ class _OtherCall extends StatelessWidget {
   );
 }
 
-class _RoundButton extends StatelessWidget {
-  const _RoundButton({
+class _CallButton extends StatelessWidget {
+  const _CallButton({
     required this.label,
     required this.icon,
     required this.onPressed,
     this.active = false,
-    this.background,
-    this.foreground,
+    this.color,
   });
 
   final String label;
   final IconData icon;
   final VoidCallback? onPressed;
   final bool active;
-  final Color? background;
-  final Color? foreground;
+
+  /// Set for the main actions, which are also larger.
+  final Color? color;
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    width: 72,
-    child: Column(
-      spacing: 4,
-      children: [
-        SizedBox.square(
-          dimension: 64,
-          child: IconButton.filledTonal(
-            key: Key(label),
-            tooltip: label,
-            iconSize: 28,
-            isSelected: active,
-            style: background == null
-                ? null
-                : IconButton.styleFrom(
-                    backgroundColor: background,
-                    foregroundColor: foreground,
-                  ),
-            onPressed: onPressed,
-            icon: Icon(icon),
+  Widget build(BuildContext context) {
+    final enabled = onPressed != null;
+    return SizedBox(
+      width: 72,
+      child: Column(
+        spacing: 6,
+        children: [
+          SizedBox.square(
+            dimension: color == null ? 60 : 72,
+            child: IconButton(
+              key: Key(label),
+              tooltip: label,
+              iconSize: color == null ? 26 : 32,
+              style: IconButton.styleFrom(
+                backgroundColor:
+                    color ?? (active ? Colors.white : Colors.white12),
+                foregroundColor: active ? Colors.black : Colors.white,
+                disabledBackgroundColor: Colors.white10,
+                disabledForegroundColor: Colors.white30,
+              ),
+              onPressed: onPressed,
+              icon: Icon(icon),
+            ),
           ),
-        ),
-        // The tooltip already gives screen readers this text.
-        ExcludeSemantics(
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.labelMedium,
+          // The tooltip already gives screen readers this text.
+          ExcludeSemantics(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: enabled ? Colors.white : Colors.white38,
+              ),
+            ),
           ),
-        ),
-      ],
-    ),
-  );
+        ],
+      ),
+    );
+  }
 }

@@ -61,16 +61,38 @@ class _AccountPageState extends State<AccountPage> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   spacing: 16,
                   children: [
-                    CircleAvatar(
-                      radius: 36,
-                      backgroundColor: theme.colorScheme.primaryContainer,
-                      foregroundColor: theme.colorScheme.onPrimaryContainer,
-                      child: const Icon(Icons.phone_in_talk, size: 36),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Container(
+                        width: 52,
+                        height: 52,
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.primary,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Icon(
+                          Icons.phone_in_talk,
+                          color: theme.colorScheme.onPrimary,
+                        ),
+                      ),
                     ),
-                    Text(
-                      'Sign in to your SIP account',
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.headlineSmall,
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 6,
+                      children: [
+                        Text(
+                          'Connect your SIP account',
+                          style: theme.textTheme.headlineSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        Text(
+                          'Use the details from your phone service or PBX.',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ),
                     TextFormField(
                       key: const Key('server'),
@@ -125,6 +147,7 @@ class _AccountPageState extends State<AccountPage> {
                       ),
                     ),
                     SegmentedButton<SipTransport>(
+                      showSelectedIcon: false,
                       segments: [
                         for (final value in SipTransport.values)
                           ButtonSegment(

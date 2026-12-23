@@ -3,11 +3,11 @@
 A small SIP audio client built with `linphone_sdk_flutter`. It has the features
 of a simple phone app and runs on Android, iOS, macOS, Linux and Windows.
 
-| Sign in | Keypad | Incoming call | Two calls |
+| Keypad | Incoming call | Two calls | Recent calls |
 | --- | --- | --- | --- |
-| ![Sign-in form](screenshots/account-light.png) | ![Keypad](screenshots/dialer-light.png) | ![Incoming call](screenshots/incoming-light.png) | ![Active call and a held call](screenshots/call-dark.png) |
+| ![Keypad](screenshots/dialer-light.png) | ![Incoming call](screenshots/incoming-light.png) | ![Active call and a held call](screenshots/call.png) | ![Recent calls in the dark theme](screenshots/recent-dark.png) |
 
-![Desktop window with the keypad beside an active call](screenshots/desktop-light.png)
+![Desktop window with recent calls beside an active call](screenshots/desktop-light.png)
 
 The pictures are rendered from the app's widgets with demo data.
 
@@ -44,8 +44,10 @@ into your app together with [`lib/sip_address.dart`](lib/sip_address.dart).
 | Path | Contents |
 | --- | --- |
 | `lib/pages/` | One file per screen |
-| `lib/widgets/` | Keypad, call timer and bottom sheets |
+| `lib/widgets/` | Keypad, avatar, call timer and bottom sheets |
+| `lib/theme.dart` | Colors and component styles for both themes |
 | `test/fake_sip.dart` | A fake native adapter for testing without a SIP server |
+| `lib/managed_softphone.dart` | Separate lab client for testing the managed API |
 | `lib/android_sdk_smoke.dart` | Separate Android check of the expert API, not part of the app |
 
 Two rules explain most of the controller:
@@ -53,6 +55,16 @@ Two rules explain most of the controller:
 1. A completed future means that the SDK accepted the request. Wait for the
    event before you show the result.
 2. After each call event, read `getCalls()` again and draw that list.
+
+## Lab client
+
+`lib/managed_softphone.dart` is a plain test bench in one file. It shows the
+native call states, error codes and reported capabilities, and has a button for
+most managed API calls. Use it to check an adapter or to reproduce a problem:
+
+```sh
+flutter run -d <device-id> -t lib/managed_softphone.dart
+```
 
 ## What a production app must add
 

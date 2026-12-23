@@ -20,7 +20,8 @@ ORDER = tuple(BASE + p for p in (
 COMMON = {"pubspec.yaml", "README.md", "CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md"}
 REQUIRED = {
     BASE: {"example/pubspec.yaml", "example/lib/main.dart", "example/lib/android_sdk_smoke.dart",
-           "example/lib/sip_controller.dart", "example/README.md",
+           "example/lib/managed_softphone.dart", "example/lib/sip_controller.dart",
+           "example/README.md",
            "doc/MANAGED-API.md", "doc/SOFTPHONE.md",
            "doc/managed-contract.json", "llms.txt"},
     BASE + "_android": {"android/build.gradle.kts", "android/consumer-rules.pro",

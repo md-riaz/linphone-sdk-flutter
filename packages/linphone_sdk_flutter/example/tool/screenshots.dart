@@ -17,7 +17,10 @@ void main() {
     final fonts =
         '${Platform.environment['FLUTTER_ROOT']}/bin/cache/artifacts/material_fonts';
     for (final (family, files) in [
-      ('Roboto', ['Roboto-Regular.ttf', 'Roboto-Medium.ttf']),
+      (
+        'Roboto',
+        ['Roboto-Regular.ttf', 'Roboto-Medium.ttf', 'Roboto-Bold.ttf'],
+      ),
       ('MaterialIcons', ['MaterialIcons-Regular.otf']),
     ]) {
       final loader = FontLoader(family);
@@ -69,13 +72,25 @@ void main() {
     await _signIn(tester);
     await sip.receive('sip:102@sip.example.com', name: 'Reception');
   });
-  shot('call-dark', _phone, Brightness.dark, (tester, sip) async {
+  shot('call', _phone, Brightness.light, (tester, sip) async {
     await _signIn(tester);
     await _twoCalls(tester, sip);
   });
+  shot('recent-dark', _phone, Brightness.dark, (tester, sip) async {
+    await _signIn(tester);
+    await _history(sip);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Recent'));
+  });
+  shot('settings-light', _phone, Brightness.light, (tester, sip) async {
+    await _signIn(tester);
+    await tester.tap(find.text('Settings'));
+  });
   shot('desktop-light', _desktop, Brightness.light, (tester, sip) async {
     await _signIn(tester);
+    await _history(sip);
     await _twoCalls(tester, sip);
+    await tester.tap(find.text('Recent'));
   });
 }
 
@@ -90,7 +105,7 @@ Future<void> _signIn(WidgetTester tester) async {
 Future<void> _twoCalls(WidgetTester tester, FakeSip sip) async {
   final first = await sip.receive(
     'sip:101@sip.example.com',
-    name: 'Service desk',
+    name: 'Support Desk',
   );
   await sip.connect(first);
   await sip.setState(first, 'Paused');
@@ -98,4 +113,17 @@ Future<void> _twoCalls(WidgetTester tester, FakeSip sip) async {
     await sip.receive('sip:102@sip.example.com', name: 'Reception'),
   );
   await tester.pumpAndSettle();
+}
+
+Future<void> _history(FakeSip sip) async {
+  for (final (user, name, answered) in [
+    ('110', 'Nadia Karim', true),
+    ('111', 'Warehouse', false),
+    ('112', null, true),
+    ('113', 'Support Desk', true),
+  ]) {
+    final id = await sip.receive('sip:$user@sip.example.com', name: name);
+    if (answered) await sip.connect(id);
+    await sip.setState(id, 'End');
+  }
 }

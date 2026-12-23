@@ -121,9 +121,11 @@ The [example](packages/linphone_sdk_flutter/example) is a small softphone for ph
 sign-in, dialing, incoming calls, hold, DTMF, audio devices, transfer, several
 calls, conference, recording and do not disturb. All plugin code is in
 [one controller](packages/linphone_sdk_flutter/example/lib/sip_controller.dart)
-that you can copy.
+that you can copy. A separate
+[lab client](packages/linphone_sdk_flutter/example/lib/managed_softphone.dart)
+shows raw SDK states and errors for testing.
 
-<img src="packages/linphone_sdk_flutter/example/screenshots/call-dark.png" width="240" alt="Active call in the example app, dark theme"> <img src="packages/linphone_sdk_flutter/example/screenshots/incoming-light.png" width="240" alt="Incoming call in the example app, light theme">
+<img src="packages/linphone_sdk_flutter/example/screenshots/call.png" width="240" alt="Active call and a held call in the example app"> <img src="packages/linphone_sdk_flutter/example/screenshots/incoming-light.png" width="240" alt="Incoming call in the example app">
 
 ## Limitations
 

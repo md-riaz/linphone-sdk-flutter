@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../sip_controller.dart';
+import '../theme.dart';
+import '../widgets/fill_or_scroll.dart';
 import '../widgets/keypad.dart';
 
 class DialerPage extends StatefulWidget {
@@ -30,58 +32,77 @@ class _DialerPageState extends State<DialerPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Center(
-    child: SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 360),
-        child: ValueListenableBuilder(
-          valueListenable: _number,
-          builder: (context, value, _) {
-            final empty = value.text.trim().isEmpty;
-            final ready = widget.controller.online && !widget.controller.busy;
-            return Column(
-              spacing: 16,
-              children: [
-                TextField(
-                  key: const Key('number'),
-                  controller: _number,
-                  autocorrect: false,
-                  keyboardType: TextInputType.url,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.headlineSmall,
-                  onSubmitted: empty || !ready ? null : widget.onCall,
-                  decoration: InputDecoration(
-                    hintText: 'Number or SIP address',
-                    border: InputBorder.none,
-                    // Balances the delete button, so the text stays centered.
-                    prefixIcon: const SizedBox(width: 48),
-                    suffixIcon: empty
-                        ? const SizedBox(width: 48)
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: _number,
+    builder: (context, value, _) {
+      final empty = value.text.trim().isEmpty;
+      final ready = widget.controller.online && !widget.controller.busy;
+      return FillOrScroll(
+        maxWidth: 340,
+        alignment: MediaQuery.sizeOf(context).width >= 600
+            ? MainAxisAlignment.center
+            : MainAxisAlignment.spaceEvenly,
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+        children: [
+          TextField(
+            key: const Key('number'),
+            controller: _number,
+            autocorrect: false,
+            keyboardType: TextInputType.url,
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: empty ? 20 : 34),
+            onSubmitted: empty || !ready ? null : widget.onCall,
+            decoration: const InputDecoration(
+              hintText: 'Number or SIP address',
+              filled: false,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+            ),
+          ),
+          Column(
+            spacing: 20,
+            children: [
+              Keypad(onKey: _append, onLongPressZero: () => _append('+')),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                spacing: 24,
+                children: [
+                  const SizedBox(width: 76), // Keeps the call button centered.
+                  SizedBox.square(
+                    dimension: 76,
+                    child: IconButton(
+                      tooltip: 'Call',
+                      iconSize: 34,
+                      style: IconButton.styleFrom(
+                        backgroundColor: CallColors.answer,
+                        foregroundColor: Colors.white,
+                        disabledBackgroundColor: CallColors.answer.withValues(
+                          alpha: 0.35,
+                        ),
+                        disabledForegroundColor: Colors.white70,
+                      ),
+                      onPressed: empty || !ready
+                          ? null
+                          : () => widget.onCall(_number.text),
+                      icon: const Icon(Icons.call),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 76,
+                    child: empty
+                        ? null
                         : IconButton(
                             tooltip: 'Delete',
                             onPressed: _backspace,
                             icon: const Icon(Icons.backspace_outlined),
                           ),
                   ),
-                ),
-                Keypad(onKey: _append, onLongPressZero: () => _append('+')),
-                SizedBox.square(
-                  dimension: 72,
-                  child: IconButton.filled(
-                    tooltip: 'Call',
-                    iconSize: 32,
-                    onPressed: empty || !ready
-                        ? null
-                        : () => widget.onCall(_number.text),
-                    icon: const Icon(Icons.call),
-                  ),
-                ),
-              ],
-            );
-          },
-        ),
-      ),
-    ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      );
+    },
   );
 }

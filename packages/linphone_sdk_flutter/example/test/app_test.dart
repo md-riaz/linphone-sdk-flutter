@@ -133,6 +133,24 @@ void main() {
     await closeApp(tester);
   });
 
+  testWidgets('a message does not cover the hang-up button', (tester) async {
+    await openApp(tester, phone);
+    await signIn(tester);
+    await native.connect(await native.receive('sip:200@pbx.test'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('Record')));
+    await tester.tap(find.byKey(const Key('Record')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Turn on call recording'), findsOneWidget);
+    expect(native.methods, isNot(contains('startRecording')));
+    await tester.ensureVisible(find.byKey(const Key('Hang up')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('Hang up')));
+    await tester.pumpAndSettle();
+    expect(native.methods, contains('hangUpCall'));
+    await closeApp(tester);
+  });
+
   for (final (name, size, scale) in [
     ('a small phone', const Size(320, 568), 1.0),
     ('a phone on its side', const Size(640, 360), 1.0),

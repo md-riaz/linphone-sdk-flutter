@@ -48,9 +48,12 @@ jobs:
           flutter-version: '3.50.3'
           cache: true
       - run: flutter pub get
-      - name: Build managed example
+      - name: Build the example app
         working-directory: packages/linphone_sdk_flutter/example
         run: flutter build apk --debug --target-platform android-arm64 --no-pub
+      - name: Build the lab client
+        working-directory: packages/linphone_sdk_flutter/example
+        run: flutter build apk --debug --target-platform android-arm64 --no-pub -t lib/managed_softphone.dart
       - name: Build the no-SIP public SDK smoke
         working-directory: packages/linphone_sdk_flutter/example
         run: flutter build apk --debug --target-platform android-arm64 --no-pub -t lib/android_sdk_smoke.dart

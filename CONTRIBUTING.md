@@ -32,7 +32,8 @@ To run the example, set up the target platform first
 
 ```sh
 cd packages/linphone_sdk_flutter/example
-flutter run -d <device-id>
+flutter run -d <device-id>                                 # softphone
+flutter run -d <device-id> -t lib/managed_softphone.dart   # lab client
 ```
 
 ## Guidelines

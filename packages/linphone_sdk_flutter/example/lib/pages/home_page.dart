@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../sip_controller.dart';
+import '../theme.dart';
+import '../widgets/avatar.dart';
 import 'call_page.dart';
 import 'dialer_page.dart';
 import 'history_page.dart';
@@ -64,16 +66,14 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 840;
+    final wide = MediaQuery.sizeOf(context).width >= 1000;
     final inCall = _sip.calls.isNotEmpty;
     if (inCall && !wide && !_callHidden) {
       return PopScope(
         canPop: false,
         onPopInvokedWithResult: (_, _) => setState(() => _callHidden = true),
         child: Scaffold(
-          body: SafeArea(
-            child: CallPage(controller: _sip, onAddCall: _addCall),
-          ),
+          body: CallPage(controller: _sip, onAddCall: _addCall),
         ),
       );
     }
@@ -83,56 +83,68 @@ class _HomePageState extends State<HomePage> {
       1 => HistoryPage(controller: _sip, onCall: _callBack),
       _ => SettingsPage(controller: _sip),
     };
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(_tabs[_tab].label),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 16),
-            child: _StatusChip(controller: _sip),
-          ),
-        ],
-      ),
-      body: SafeArea(
-        child: Row(
-          children: [
-            if (wide)
-              NavigationRail(
-                selectedIndex: _tab,
-                onDestinationSelected: (tab) => setState(() => _tab = tab),
-                labelType: NavigationRailLabelType.all,
-                destinations: [
-                  for (final tab in _tabs)
-                    NavigationRailDestination(
-                      icon: Icon(tab.icon),
-                      label: Text(tab.label),
-                    ),
-                ],
-              ),
-            Expanded(
-              child: Column(
-                children: [
-                  if (inCall && !wide)
-                    ListTile(
-                      tileColor: Theme.of(context).colorScheme.primaryContainer,
-                      leading: const Icon(Icons.phone_in_talk),
-                      title: const Text('Return to call'),
-                      onTap: () => setState(() => _callHidden = false),
-                    ),
-                  Expanded(child: page),
-                ],
-              ),
-            ),
-            if (wide && inCall)
-              Card(
-                margin: const EdgeInsets.all(16),
-                child: SizedBox(
-                  width: 380,
-                  child: CallPage(controller: _sip, onAddCall: _addCall),
+    final content = Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+          child: Row(
+            spacing: 12,
+            children: [
+              Expanded(
+                child: Text(
+                  _tabs[_tab].label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.headlineSmall
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ),
-          ],
+              if (!wide) _Status(controller: _sip),
+            ],
+          ),
         ),
+        if (inCall && !wide)
+          ListTile(
+            tileColor: CallColors.answer,
+            textColor: Colors.white,
+            iconColor: Colors.white,
+            leading: const Icon(Icons.phone_in_talk),
+            title: const Text('Return to call'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => setState(() => _callHidden = false),
+          ),
+        Expanded(child: page),
+      ],
+    );
+    return Scaffold(
+      body: SafeArea(
+        child: !wide
+            ? content
+            : Row(
+                children: [
+                  _Sidebar(
+                    controller: _sip,
+                    selected: _tab,
+                    onSelected: (tab) => setState(() => _tab = tab),
+                  ),
+                  const VerticalDivider(width: 1),
+                  Expanded(child: content),
+                  if (inCall)
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(20),
+                        child: SizedBox(
+                          width: 400,
+                          child: CallPage(
+                            controller: _sip,
+                            onAddCall: _addCall,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
       ),
       bottomNavigationBar: wide
           ? null
@@ -148,33 +160,96 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-class _StatusChip extends StatelessWidget {
-  const _StatusChip({required this.controller});
+/// Navigation and account for wide windows.
+class _Sidebar extends StatelessWidget {
+  const _Sidebar({
+    required this.controller,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final SipController controller;
+  final int selected;
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final user = controller.account?.user ?? '';
+    return Material(
+      color: colors.surfaceContainerLowest,
+      child: SizedBox(
+        width: 232,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            spacing: 4,
+            children: [
+              Expanded(
+                child: ListView(
+                  children: [
+                    for (final (index, tab) in _HomePageState._tabs.indexed)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: ListTile(
+                          leading: Icon(tab.icon),
+                          title: Text(tab.label),
+                          selected: index == selected,
+                          selectedTileColor: colors.primary.withValues(
+                            alpha: 0.1,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          onTap: () => onSelected(index),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const Divider(),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                leading: Avatar(name: user, size: 40),
+                title: Text(user, overflow: TextOverflow.ellipsis),
+                subtitle: _Status(controller: controller),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Status extends StatelessWidget {
+  const _Status({required this.controller});
 
   final SipController controller;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final (icon, label, color) = switch (controller) {
-      SipController(online: false) => (
-        Icons.cloud_off_outlined,
-        'Offline',
-        colors.error,
-      ),
+    final (label, color) = switch (controller) {
+      SipController(online: false) => ('Offline', colors.error),
       SipController(doNotDisturb: true) => (
-        Icons.do_not_disturb_on_outlined,
         'Do not disturb',
-        colors.tertiary,
+        const Color(0xFFD97706),
       ),
-      _ => (Icons.check_circle_outline, 'Online', colors.primary),
+      _ => ('Online', const Color(0xFF17A34A)),
     };
     return Row(
       mainAxisSize: MainAxisSize.min,
-      spacing: 6,
+      spacing: 8,
       children: [
-        Icon(icon, size: 18, color: color),
-        Text(label, style: TextStyle(color: color)),
+        Icon(Icons.circle, size: 10, color: color),
+        Flexible(
+          child: Text(
+            label,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: colors.onSurfaceVariant),
+          ),
+        ),
       ],
     );
   }

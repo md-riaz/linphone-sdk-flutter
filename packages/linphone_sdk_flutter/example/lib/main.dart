@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'pages/account_page.dart';
 import 'pages/home_page.dart';
 import 'sip_controller.dart';
+import 'theme.dart';
 
 void main() => runApp(const SoftphoneApp());
 
@@ -24,14 +25,26 @@ class _SoftphoneAppState extends State<SoftphoneApp> {
   @override
   void initState() {
     super.initState();
-    _messages = _controller.messages.listen((text) {
-      _messenger.currentState
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(content: Text(text), behavior: SnackBarBehavior.floating),
-        );
-    });
+    _messages = _controller.messages.listen(_showMessage);
     unawaited(_controller.start());
+  }
+
+  void _showMessage(String text) {
+    final messenger = _messenger.currentState;
+    if (messenger == null) return;
+    final wide = MediaQuery.sizeOf(messenger.context).width >= 600;
+    // Keep the hang-up button free during a call.
+    final bottom = _controller.calls.isEmpty ? 16.0 : 136.0;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(text),
+          behavior: SnackBarBehavior.floating,
+          width: wide ? 420 : null,
+          margin: wide ? null : EdgeInsets.fromLTRB(16, 0, 16, bottom),
+        ),
+      );
   }
 
   @override
@@ -41,23 +54,13 @@ class _SoftphoneAppState extends State<SoftphoneApp> {
     super.dispose();
   }
 
-  static ThemeData _theme(Brightness brightness) => ThemeData(
-    colorScheme: ColorScheme.fromSeed(
-      seedColor: const Color(0xFF0F766E),
-      brightness: brightness,
-    ),
-    inputDecorationTheme: const InputDecorationTheme(
-      border: OutlineInputBorder(),
-    ),
-  );
-
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Softphone example',
     debugShowCheckedModeBanner: false,
     scaffoldMessengerKey: _messenger,
-    theme: _theme(Brightness.light),
-    darkTheme: _theme(Brightness.dark),
+    theme: appTheme(Brightness.light),
+    darkTheme: appTheme(Brightness.dark),
     home: ListenableBuilder(
       listenable: _controller,
       builder: (context, _) => _controller.signedIn

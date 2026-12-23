@@ -121,9 +121,11 @@ The [example](https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages
 sign-in, dialing, incoming calls, hold, DTMF, audio devices, transfer, several
 calls, conference, recording and do not disturb. All plugin code is in
 [one controller](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter/example/lib/sip_controller.dart)
-that you can copy.
+that you can copy. A separate
+[lab client](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter/example/lib/managed_softphone.dart)
+shows raw SDK states and errors for testing.
 
-<img src="https://raw.githubusercontent.com/md-riaz/linphone-sdk-flutter/main/packages/linphone_sdk_flutter/example/screenshots/call-dark.png" width="240" alt="Active call in the example app, dark theme"> <img src="https://raw.githubusercontent.com/md-riaz/linphone-sdk-flutter/main/packages/linphone_sdk_flutter/example/screenshots/incoming-light.png" width="240" alt="Incoming call in the example app, light theme">
+<img src="https://raw.githubusercontent.com/md-riaz/linphone-sdk-flutter/main/packages/linphone_sdk_flutter/example/screenshots/call.png" width="240" alt="Active call and a held call in the example app"> <img src="https://raw.githubusercontent.com/md-riaz/linphone-sdk-flutter/main/packages/linphone_sdk_flutter/example/screenshots/incoming-light.png" width="240" alt="Incoming call in the example app">
 
 ## Limitations
 

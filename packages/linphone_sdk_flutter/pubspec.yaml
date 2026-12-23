@@ -40,7 +40,7 @@ topics:
   - voip
 screenshots:
   - description: Active call and a held call in the example softphone.
-    path: example/screenshots/call-dark.png
+    path: example/screenshots/call.png
   - description: Incoming call in the example softphone.
     path: example/screenshots/incoming-light.png
   - description: Desktop layout of the example softphone.

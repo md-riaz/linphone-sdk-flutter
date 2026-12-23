@@ -16,10 +16,10 @@ class Keypad extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+    final colors = Theme.of(context).colorScheme;
     return Column(
       mainAxisSize: MainAxisSize.min,
-      spacing: 12,
+      spacing: 14,
       children: [
         for (final row in _rows)
           Row(
@@ -28,12 +28,14 @@ class Keypad extends StatelessWidget {
             children: [
               for (final (key, letters) in row)
                 SizedBox.square(
-                  dimension: 72,
-                  child: FilledButton.tonal(
+                  dimension: 76,
+                  child: TextButton(
                     key: Key('key $key'),
-                    style: FilledButton.styleFrom(
+                    style: TextButton.styleFrom(
                       shape: const CircleBorder(),
                       padding: EdgeInsets.zero,
+                      backgroundColor: colors.surfaceContainerHigh,
+                      foregroundColor: colors.onSurface,
                     ),
                     onPressed: () => onKey(key),
                     onLongPress: key == '0' ? onLongPressZero : null,
@@ -43,15 +45,22 @@ class Keypad extends StatelessWidget {
                         Text(
                           key,
                           textScaler: TextScaler.noScaling,
-                          style: theme.textTheme.headlineSmall?.copyWith(
+                          style: const TextStyle(
+                            fontSize: 30,
                             height: 1.1,
+                            fontWeight: FontWeight.w400,
                           ),
                         ),
                         if (letters.isNotEmpty)
                           Text(
                             letters,
                             textScaler: TextScaler.noScaling,
-                            style: theme.textTheme.labelSmall,
+                            style: TextStyle(
+                              fontSize: 10,
+                              letterSpacing: 1.5,
+                              fontWeight: FontWeight.w500,
+                              color: colors.onSurfaceVariant,
+                            ),
                           ),
                       ],
                     ),

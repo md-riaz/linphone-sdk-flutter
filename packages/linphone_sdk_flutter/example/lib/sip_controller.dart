@@ -136,6 +136,7 @@ class SipController extends ChangeNotifier {
 
   bool isHeldByOther(SipCall call) => call.state == 'PausedByRemote';
 
+  /// Whether [toggleRecording] can start a recording of this call.
   bool canRecord(SipCall call) =>
       supports(SipCapability.recording) &&
       call.phase == SipCallPhase.mediaRunning &&
@@ -385,6 +386,13 @@ class SipController extends ChangeNotifier {
     if (_recording.contains(call.id)) {
       await _sdk.stopRecording(call.id);
       return;
+    }
+    if (!canRecord(call)) {
+      throw FormatException(
+        _usedPaths.contains(call.id)
+            ? 'This call was already recorded once.'
+            : 'Turn on call recording in Settings before the call starts.',
+      );
     }
     // Each file is used once. The SDK never overwrites a recording.
     _usedPaths.add(call.id);
