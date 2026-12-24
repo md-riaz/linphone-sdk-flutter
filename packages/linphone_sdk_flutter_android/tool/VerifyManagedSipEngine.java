@@ -54,6 +54,10 @@ public final class VerifyManagedSipEngine {
     private int leaves;
     private int terminating;
     private Call rejectedAdd;
+    private String mixerPath;
+    private boolean mixerStartFails;
+    private boolean mixerWritesAudio = true;
+    private int mixerStops;
     private final ConferenceParams conferenceParams = proxy(ConferenceParams.class, (o, m, a) -> {
         if ("setOneParticipantConferenceEnabled".equals(m.getName())) oneParticipantEnabled = (Boolean) a[0];
         return null;
@@ -64,7 +68,7 @@ public final class VerifyManagedSipEngine {
 
     public static void main(String[] args) throws Exception {
         new VerifyManagedSipEngine().verify();
-        System.out.println("PASS: managed Android call IDs, controls, DND selection, conference and recording fixtures.");
+        System.out.println("PASS: managed Android call IDs, controls, DND selection, conference and call/conference recording fixtures.");
     }
 
     private void verify() throws Exception {
@@ -83,6 +87,7 @@ public final class VerifyManagedSipEngine {
         expectFailure("INVALID_ARGUMENT", () -> engine.createConference(List.of(firstId, firstId)));
 
         verifyConference(firstId, secondId);
+        verifyConferenceRecording(firstId, secondId);
 
         engine.setDoNotDisturb(true);
         check(ringingDisabled, "DND disables ringing only on managed Core");
@@ -280,6 +285,129 @@ public final class VerifyManagedSipEngine {
         expectFailure("NO_CONFERENCE", () -> engine.rejoinConference(conferenceId));
     }
 
+    private void verifyConferenceRecording(String firstId, String secondId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        Path folder = Files.createTempDirectory("linphone-mixed-");
+        Path file = folder.resolve("mixed.wav");
+        try {
+            check(engine.getManagedCapabilities().contains("conferenceRecording"), "capability");
+            String id = engine.createConference(List.of(firstId, secondId));
+            expectFailure("NO_CONFERENCE", () -> engine.startConferenceRecording("stale", file.toString()));
+            expectFailure("NO_CONFERENCE", () -> engine.stopConferenceRecording("stale"));
+            expectFailure("NO_RECORDING", () -> engine.stopConferenceRecording(id));
+            mixerState = Conference.State.CreationPending;
+            expectFailure("INVALID_CONFERENCE_STATE",
+                    () -> engine.startConferenceRecording(id, file.toString()));
+            mixerState = Conference.State.Created;
+            expectFailure("RECORDING_PATH", () -> engine.startConferenceRecording(id, "mixed.wav"));
+
+            Files.write(file, new byte[]{1});
+            expectFailure("RECORDING_FILE_EXISTS",
+                    () -> engine.startConferenceRecording(id, file.toString()));
+            check(Files.size(file) == 1 && mixerPath == null, "existing file untouched");
+            Files.delete(file);
+
+            mixerStartFails = true;
+            int before = events.size();
+            expectFailure("RECORDING_FAILED", () -> engine.startConferenceRecording(id, file.toString()));
+            check(!Files.exists(file) && events.subList(before, events.size())
+                    .equals(List.of("conferenceRecording:Failed:" + id)), "start failure cleanup");
+            mixerStartFails = false;
+
+            // Starting while the local user has left is allowed.
+            engine.leaveConference(id);
+            engine.startConferenceRecording(id, file.toString());
+            check(mixerPath != null && Files.size(file) == 0 && lastEvent()
+                    .equals("conferenceRecording:Started:" + id), "start while left");
+            expectFailure("RECORDING_ACTIVE",
+                    () -> engine.startConferenceRecording(id, folder.resolve("other.wav").toString()));
+            check(!Files.exists(folder.resolve("other.wav")), "second start reserves nothing");
+
+            int stops = mixerStops;
+            engine.rejoinConference(id);
+            engine.leaveConference(id);
+            engine.rejoinConference(id);
+            engine.removeConferenceCall(id, secondId);
+            engine.addConferenceCall(id, secondId);
+            check(mixerStops == stops && mixerPath != null, "membership changes do not interrupt");
+
+            List<String> replayed = new ArrayList<>();
+            engine.replayState((kind, state, eventId, uri, name, conference) ->
+                    replayed.add(kind + ":" + state + ":" + eventId));
+            check(replayed.contains("conferenceRecording:Started:" + id), "replayed recording");
+
+            engine.stopConferenceRecording(id);
+            check(Files.size(file) > 44 && mixerPath == null && lastEvent()
+                    .equals("conferenceRecording:Stopped:" + id), "finalized mixed WAV");
+            expectFailure("NO_RECORDING", () -> engine.stopConferenceRecording(id));
+            replayed.clear();
+            engine.replayState((kind, state, eventId, uri, name, conference) -> replayed.add(kind));
+            check(!replayed.contains("conferenceRecording"), "no replay after stop");
+            Files.delete(file);
+
+            mixerWritesAudio = false;
+            engine.startConferenceRecording(id, file.toString());
+            expectFailure("RECORDING_EMPTY", () -> engine.stopConferenceRecording(id));
+            check(lastEvent().equals("conferenceRecording:Failed:" + id), "empty file is Failed");
+            mixerWritesAudio = true;
+            Files.delete(file);
+
+            // The app ends the conference: stop, then terminate, then ended.
+            engine.startConferenceRecording(id, file.toString());
+            before = events.size();
+            stops = mixerStops;
+            engine.endConference(id);
+            check(mixerStops == stops + 1 && events.subList(before, events.size())
+                    .equals(List.of("conferenceRecording:Stopped:" + id)), "stopped before terminate");
+            terminated(listener);
+            check(events.subList(before, events.size()).equals(List.of("conferenceRecording:Stopped:" + id,
+                    "conference:Terminated:" + id)), "Stopped precedes ended exactly once");
+            Files.delete(file);
+
+            // The SDK ends the conference on its own.
+            for (Conference.State ending : new Conference.State[]{
+                    Conference.State.TerminationPending, Conference.State.CreationFailed}) {
+                String next = engine.createConference(List.of(firstId, secondId));
+                engine.startConferenceRecording(next, file.toString());
+                before = events.size();
+                mixerState = ending;
+                listener.onConferenceStateChanged(core, mixer, ending);
+                check(events.subList(before, events.size()).equals(List.of(
+                        "conferenceRecording:Stopped:" + next, "conference:" + ending.name() + ":" + next)),
+                        "SDK ending: " + events);
+                if (ending == Conference.State.TerminationPending) terminated(listener);
+                check(engine.getConference() == null && events.stream()
+                        .filter(("conferenceRecording:Stopped:" + next)::equals).count() == 1, "once");
+                Files.delete(file);
+                members.clear();
+            }
+
+            // Shutdown finalizes before the mixer is released.
+            String last = engine.createConference(List.of(firstId, secondId));
+            engine.startConferenceRecording(last, file.toString());
+            before = events.size();
+            // The fixture has no Looper: close() finalizes first, then stops at the null Handler.
+            try {
+                engine.shutdown();
+                throw new AssertionError("Expected the missing Handler");
+            } catch (NullPointerException expected) {
+                // Nothing after finalization is under test here.
+            }
+            check(events.get(before).equals("conferenceRecording:Stopped:" + last) && mixerPath == null
+                    && events.stream().filter(("conferenceRecording:Stopped:" + last)::equals).count() == 1,
+                    "shutdown finalizes once: " + events);
+            members.clear();
+            terminated(listener);
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(folder);
+        }
+    }
+
+    private String lastEvent() {
+        return events.get(events.size() - 1);
+    }
+
     private void terminated(CoreListenerStub listener) {
         mixerState = Conference.State.Terminated;
         listener.onConferenceStateChanged(core, mixer, Conference.State.Terminated);
@@ -306,7 +434,7 @@ public final class VerifyManagedSipEngine {
         });
     }
 
-    private Object conference(Object o, Method m, Object[] a) {
+    private Object conference(Object o, Method m, Object[] a) throws IOException {
         switch (m.getName()) {
             case "getNativePointer": return 101L;
             case "getState": return mixerState;
@@ -317,6 +445,16 @@ public final class VerifyManagedSipEngine {
                 if (!ignoreEnter) joined = true;
                 return 0;
             case "leave": leaves++; joined = false; return 0;
+            case "startRecording":
+                if (mixerStartFails) return -1;
+                mixerPath = (String) a[0];
+                return 0;
+            case "isRecording": return mixerPath != null;
+            case "stopRecording":
+                mixerStops++;
+                if (mixerWritesAudio) writeWav(mixerPath);
+                mixerPath = null;
+                return 0;
             case "getParticipantCount": return members.size();
             case "addParticipant":
                 adds++;
@@ -394,16 +532,20 @@ public final class VerifyManagedSipEngine {
                 case "startRecording": recording = true; return null;
                 case "stopRecording":
                     recording = false;
-                    Files.write(new File(recordPath).toPath(), ByteBuffer.allocate(46)
-                            .order(ByteOrder.LITTLE_ENDIAN)
-                            .putInt(0x46464952).putInt(34).putInt(0x45564157)
-                            .putInt(0x20746D66).putInt(16).putShort((short) 1)
-                            .putShort((short) 1).putInt(8000).putInt(16000).putShort((short) 2)
-                            .putShort((short) 16).putInt(0x61746164).putInt(2).array());
+                    writeWav(recordPath);
                     return null;
                 default: throw new AssertionError("Unexpected Call: " + m);
             }
         }
+    }
+
+    private static void writeWav(String path) throws IOException {
+        Files.write(new File(path).toPath(), ByteBuffer.allocate(46)
+                .order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(0x46464952).putInt(34).putInt(0x45564157)
+                .putInt(0x20746D66).putInt(16).putShort((short) 1)
+                .putShort((short) 1).putInt(8000).putInt(16000).putShort((short) 2)
+                .putShort((short) 16).putInt(0x61746164).putInt(2).array());
     }
 
     private static Field field(String name) throws ReflectiveOperationException {

@@ -314,7 +314,8 @@ class _ManagedSoftphoneState extends State<ManagedSoftphone> {
         ]),
         Text('Registration: ${registration.name}'),
         field(destination, 'Destination SIP URI'),
-        if (has(SipCapability.recording))
+        if (has(SipCapability.recording) ||
+            has(SipCapability.conferenceRecording))
           field(path, 'Optional fresh absolute WAV path'),
         buttons([
           if (has(SipCapability.multiCall))
@@ -363,6 +364,19 @@ class _ManagedSoftphoneState extends State<ManagedSoftphone> {
             if (has(SipCapability.conferencePresence)) ...[
               action('Leave conference', () => sdk.leaveConference(id)),
               action('Rejoin conference', () => sdk.rejoinConference(id)),
+            ],
+            if (has(SipCapability.conferenceRecording)) ...[
+              action('Record conference', () async {
+                final file = recordingPath;
+                if (file == null) {
+                  throw const FormatException('Enter a WAV path.');
+                }
+                await sdk.startConferenceRecording(id, file);
+              }),
+              action(
+                'Stop conference recording',
+                () => sdk.stopConferenceRecording(id),
+              ),
             ],
             action('End conference', () async {
               await sdk.endConference(id);

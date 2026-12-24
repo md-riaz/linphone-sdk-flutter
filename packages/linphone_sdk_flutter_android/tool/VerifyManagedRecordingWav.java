@@ -12,12 +12,15 @@ public final class VerifyManagedRecordingWav {
         try {
             verify(tmp, fixture(16, false, 16, 16, 1), true, "standard PCM16");
             verify(tmp, fixture(16, true, 16, 16, 2), true, "5.5.49 RIFF size");
+            verify(tmp, overlapped(16, 60), true, "5.5.49 header over audio");
+            verify(tmp, overlapped(16, 64), false, "header over truncated audio");
+            verify(tmp, overlapped(0, 44), false, "header over audio, nothing left");
             verify(tmp, fixture(0, false, 0, 16, 1), false, "header only");
             verify(tmp, fixture(16, false, 100, 16, 1), false, "truncated data");
             verify(tmp, fixture(15, false, 15, 16, 1), false, "partial PCM frame");
             verify(tmp, fixture(16, false, 16, 8, 1), false, "not PCM16");
             verify(tmp, new byte[45], false, "not WAV");
-            System.out.println("PASS: seven managed Android WAV finalization fixtures.");
+            System.out.println("PASS: ten managed Android WAV finalization fixtures.");
         } finally {
             Files.deleteIfExists(tmp);
         }
@@ -31,6 +34,13 @@ public final class VerifyManagedRecordingWav {
                 .putShort((short) 1).putShort((short) channels).putInt(8000).putInt(8000 * frame)
                 .putShort((short) frame).putShort((short) bits)
                 .putInt(0x61746164).putInt(declared).array();
+    }
+
+    // The SDK writes audio from offset 0 and puts the header on top at the end.
+    private static byte[] overlapped(int actual, int written) {
+        byte[] file = fixture(actual, true, written, 16, 1);
+        ByteBuffer.wrap(file).order(ByteOrder.LITTLE_ENDIAN).putInt(4, written + 32);
+        return file;
     }
 
     private static void verify(Path p, byte[] bytes, boolean expected, String label) throws Exception {

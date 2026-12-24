@@ -88,6 +88,15 @@
         "conferenceId"
       ],
       "getConference": []
+    },
+    "conferenceRecording": {
+      "startConferenceRecording": [
+        "conferenceId",
+        "filePath"
+      ],
+      "stopConferenceRecording": [
+        "conferenceId"
+      ]
     }
   },
   "dartTypes": {
@@ -108,5 +117,5 @@
     "recording"
   ],
   "availability": "Ask getManagedCapabilities at runtime. It describes native handlers, not device/media verification.",
-  "recording": "Pre-arm a fresh absolute WAV path when dialing or answering. A separate start is required. No conference-mix recording."
+  "recording": "Pre-arm a fresh absolute WAV path when dialing or answering. A separate start is required. Conference-mix recording needs no pre-arming: start it on an active conference. Its events carry conferenceId and no callId."
 }

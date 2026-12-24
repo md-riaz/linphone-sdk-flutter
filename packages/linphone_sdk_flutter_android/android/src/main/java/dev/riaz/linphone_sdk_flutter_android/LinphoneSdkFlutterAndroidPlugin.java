@@ -171,10 +171,11 @@ public final class LinphoneSdkFlutterAndroidPlugin
                          Map<String, Object> conference) {
         if (sink == null || generation != listenerGeneration) return;
         Map<String, Object> event = new HashMap<>();
-        event.put("kind", kind);
+        boolean conferenceRecording = "conferenceRecording".equals(kind);
+        event.put("kind", conferenceRecording ? "recording" : kind);
         event.put("state", state);
         if (id != null) {
-            event.put("conference".equals(kind) ? "conferenceId" : "callId", id);
+            event.put(conferenceRecording || "conference".equals(kind) ? "conferenceId" : "callId", id);
         }
         if (remoteUri != null) event.put("remoteUri", remoteUri);
         if (remoteDisplayName != null) event.put("remoteDisplayName", remoteDisplayName);
@@ -305,6 +306,17 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     String id = requiredString(method, "callId", true);
                     String filePath = requiredString(method, "filePath", false);
                     dispatch(result, () -> attachedEngine.startRecording(id, filePath));
+                    break;
+                }
+                case "startConferenceRecording": {
+                    String conferenceId = requiredString(method, "conferenceId", true);
+                    String filePath = requiredString(method, "filePath", false);
+                    dispatch(result, () -> attachedEngine.startConferenceRecording(conferenceId, filePath));
+                    break;
+                }
+                case "stopConferenceRecording": {
+                    String conferenceId = requiredString(method, "conferenceId", true);
+                    dispatch(result, () -> attachedEngine.stopConferenceRecording(conferenceId));
                     break;
                 }
                 case "createConference": {

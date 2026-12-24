@@ -17,12 +17,15 @@ c++ -std=c++17 -Wall -Wextra -Werror -I"$sdk/include" "$here/verify_local_confer
   -L"$libdir" -llinphone -Wl,-rpath,"$libdir" -Wl,-rpath-link,"$libdir" -o "$work/verify"
 
 # A private audio server: the host microphone plays a tone, its speaker is mute.
+# module-sine-source would deliver sound in one-second bursts with gaps.
 mkdir -m 700 "$work/run" "$work/files"
 export XDG_RUNTIME_DIR=$work/run HOME=$work PULSE_SERVER=unix:$work/run/native
 pulseaudio -n --daemonize=no --exit-idle-time=-1 --use-pid-file=no \
   -L "module-native-protocol-unix socket=$work/run/native auth-anonymous=1" \
   -L "module-null-sink sink_name=speaker" \
-  -L "module-sine-source source_name=microphone frequency=1500" \
+  -L "module-null-sink sink_name=tone rate=48000 channels=1" \
+  -L "module-sine sink=tone frequency=1500" \
+  -L "module-remap-source source_name=microphone master=tone.monitor" \
   >"$work/pulse.log" 2>&1 &
 pulse=$!
 for _ in $(seq 50); do [[ -S $work/run/native ]] && break; sleep 0.1; done

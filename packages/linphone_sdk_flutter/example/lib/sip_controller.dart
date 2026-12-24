@@ -58,6 +58,8 @@ class SipController extends ChangeNotifier {
   final _recordingPaths = <SipCallId, SipRecordingPath>{};
   final _usedPaths = <SipCallId>{};
   final _recording = <SipCallId>{};
+  final _conferencePaths = <SipConferenceId, SipRecordingPath>{};
+  final _recordingConferences = <SipConferenceId>{};
   final _holdWaiters = <SipCallId, Completer<bool>>{};
   Completer<void>? _unregistered;
   Uri? _dialing;
@@ -76,7 +78,8 @@ class SipController extends ChangeNotifier {
   bool muted = false;
   bool doNotDisturb = false;
 
-  /// Prepare new calls so that they can be recorded. Off by default.
+  /// Prepare new calls so that they can be recorded, and allow recording a
+  /// conference. Off by default.
   bool allowRecording = false;
   Set<SipCapability> capabilities = const {};
   List<SipCall> calls = const [];
@@ -143,6 +146,9 @@ class SipController extends ChangeNotifier {
   DateTime? connectedAt(SipCallId id) => _tracks[id]?.connectedAt;
 
   bool isRecording(SipCallId id) => _recording.contains(id);
+
+  bool isConferenceRecording(SipConferenceId? id) =>
+      _recordingConferences.contains(id);
 
   bool canHold(SipCall call) =>
       call.phase == SipCallPhase.mediaRunning && call.conferenceId == null;
@@ -268,6 +274,8 @@ class SipController extends ChangeNotifier {
     _recordingPaths.clear();
     _usedPaths.clear();
     _recording.clear();
+    _conferencePaths.clear();
+    _recordingConferences.clear();
   }
 
   Future<void> setDoNotDisturb(bool enabled) => _run(() async {
@@ -437,6 +445,24 @@ class SipController extends ChangeNotifier {
     await _sdk.startRecording(call.id, _recordingPaths[call.id]!);
   });
 
+  /// Records the conference mix. Unlike a call, a conference needs no path
+  /// before it starts.
+  Future<void> toggleConferenceRecording() => _run(() async {
+    final conference = _conferenceId;
+    if (conference == null) return;
+    if (_recordingConferences.contains(conference)) {
+      await _sdk.stopConferenceRecording(conference);
+      return;
+    }
+    if (!allowRecording) {
+      throw const FormatException('Turn on call recording in Settings first.');
+    }
+    final path = await _freshRecordingPath();
+    // Set first, because the events can arrive before the reply.
+    _conferencePaths[conference] = path;
+    await _sdk.startConferenceRecording(conference, path);
+  });
+
   Future<List<SipAudioDevice>> loadAudioDevices() async {
     var devices = const <SipAudioDevice>[];
     await _attempt(() async => devices = await _sdk.getAudioDevices());
@@ -552,23 +578,48 @@ class SipController extends ChangeNotifier {
 
   void _onRecording(SipEvent event) {
     final id = event.callId;
-    if (id == null) return;
+    if (id == null) {
+      _onConferenceRecording(event);
+      return;
+    }
     switch (event.recordingPhase!) {
       case SipRecordingPhase.started:
         _recording.add(id);
       case SipRecordingPhase.stopped:
         _recording.remove(id);
         // This event can arrive after the call itself has ended.
-        if (_recordingPaths[id] case final path?) {
-          recordings.add(path.value);
-          _say('Recording saved.');
-        }
+        _saveRecording(_recordingPaths[id]);
       case SipRecordingPhase.failed:
         _recording.remove(id);
         _say('The recording failed.');
       case SipRecordingPhase.unknown:
         break;
     }
+  }
+
+  void _onConferenceRecording(SipEvent event) {
+    final id = event.conferenceId;
+    if (id == null) return;
+    switch (event.recordingPhase!) {
+      case SipRecordingPhase.started:
+        _recordingConferences.add(id);
+      case SipRecordingPhase.stopped:
+        _recordingConferences.remove(id);
+        // This event can arrive after the conference itself has ended.
+        _saveRecording(_conferencePaths.remove(id));
+      case SipRecordingPhase.failed:
+        _recordingConferences.remove(id);
+        _conferencePaths.remove(id);
+        _say('The recording failed.');
+      case SipRecordingPhase.unknown:
+        break;
+    }
+  }
+
+  void _saveRecording(SipRecordingPath? path) {
+    if (path == null) return;
+    recordings.add(path.value);
+    _say('Recording saved.');
   }
 
   /// Writes the history entry. Safe to call twice: `End` is followed by
@@ -691,9 +742,14 @@ class SipController extends ChangeNotifier {
   }
 
   /// A recording path must be given when the call starts. It does not start
-  /// the recording. A real app should use its own documents folder.
+  /// the recording.
   Future<SipRecordingPath?> _newRecordingPath() async {
     if (!allowRecording || !supports(SipCapability.recording)) return null;
+    return _freshRecordingPath();
+  }
+
+  /// A real app should use its own documents folder.
+  Future<SipRecordingPath> _freshRecordingPath() async {
     final created = await Directory.systemTemp.createTemp('sip-recording-');
     final folder = await created.resolveSymbolicLinks();
     return SipRecordingPath('$folder${Platform.pathSeparator}call.wav');

@@ -35,6 +35,10 @@ class FakeSip {
   /// False imitates an adapter without `conferencePresence`.
   bool presence = true;
 
+  /// False imitates an adapter without `conferenceRecording`.
+  bool conferenceRecording = true;
+  bool _recordingMix = false;
+
   /// Whether the local user is in the conference.
   bool joined = false;
   bool _account = false;
@@ -78,13 +82,22 @@ class FakeSip {
 
   Future<void> _conferenceChanged() async {
     final state = _members.isEmpty ? 'Deleted' : 'Created';
-    if (_members.isEmpty) joined = false;
+    if (_members.isEmpty) {
+      joined = false;
+      // The adapters finalize the file before the conference is gone.
+      if (_recordingMix) await _mixRecording('Stopped');
+    }
     await emit({
       'kind': 'conference',
       'state': state,
       'conferenceId': 'room',
       if (presence) 'conference': _conference(state),
     });
+  }
+
+  Future<void> _mixRecording(String state) {
+    _recordingMix = state == 'Started';
+    return emit({'kind': 'recording', 'state': state, 'conferenceId': 'room'});
   }
 
   /// Another call takes the audio, so the SDK leaves the conference itself.
@@ -132,6 +145,7 @@ class FakeSip {
           'audioDevices',
           'transfer',
           if (presence) 'conferencePresence',
+          if (conferenceRecording) 'conferenceRecording',
         ];
       case 'register':
         // The Apple adapters refuse a second account in one session.
@@ -144,6 +158,7 @@ class FakeSip {
       case 'shutdown':
         _account = false;
         joined = false;
+        if (_recordingMix) await _mixRecording('Stopped');
         calls.clear();
       case 'requestMicrophonePermission':
         return microphone;
@@ -170,6 +185,14 @@ class FakeSip {
         await emit({'kind': 'recording', 'state': 'Started', 'callId': id});
       case 'stopRecording':
         await emit({'kind': 'recording', 'state': 'Stopped', 'callId': id});
+      case 'startConferenceRecording':
+        await _mixRecording('Started');
+      case 'stopConferenceRecording':
+        await _mixRecording('Stopped');
+      case 'endConference':
+        for (final member in _members) {
+          await setState(member, 'End');
+        }
       case 'leaveConference':
         joined = false;
         await _conferenceChanged();

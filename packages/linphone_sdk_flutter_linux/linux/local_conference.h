@@ -140,6 +140,19 @@ inline bool MergeCalls(LinphoneConference* conference, const std::vector<Linphon
   return false;
 }
 
+// The SDK does not report a recorder that cannot open its file: starting always
+// returns 0 and is_recording only means that a recorder exists. Check the file
+// after stopping. The recorder closes with the mixer when a conference ends.
+inline bool StartConferenceRecorder(LinphoneConference* conference, const char* path) {
+  linphone_conference_start_recording(conference, path);
+  return linphone_conference_is_recording(conference);
+}
+
+// Closes the file and writes the WAV header before it returns.
+inline void StopConferenceRecorder(LinphoneConference* conference) {
+  if (linphone_conference_is_recording(conference)) linphone_conference_stop_recording(conference);
+}
+
 }  // namespace linphone_sdk_flutter
 
 #endif  // LINPHONE_SDK_FLUTTER_LOCAL_CONFERENCE_H_

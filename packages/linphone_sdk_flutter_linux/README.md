@@ -81,7 +81,7 @@ but not missing media plugins or resources.
 
 The adapter implements and reports every managed capability: `multiCall`,
 `recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`audioDevices` and `transfer`. It
+`conferenceRecording`, `audioDevices` and `transfer`. It
 allows one account, eight concurrent calls and one local conference. The
 loopback test above did not cover recording, transfer, conference, do not
 disturb or device selection.
@@ -89,7 +89,8 @@ disturb or device selection.
 - Linux has no microphone prompt, so `requestMicrophonePermission()` always
   returns `true`. That does not mean a microphone is present or allowed.
 - `setMicrophoneMuted()` applies to the current call, not to every call.
-- Stop a recording before holding the call or changing audio devices.
+- Stop a call recording before holding the call or changing audio devices. A
+  conference recording does not block device changes.
 - Calls in one conference need different remote SIP addresses.
 - A conference stays when one remote call is left. Earlier releases turned that
   call back into a normal call.
@@ -130,8 +131,9 @@ LINPHONE_SDK_ROOT=<prefix> bash tool/verify_local_conference.sh
 
 Run it from this package's directory. It needs a C++ compiler and `pulseaudio`. Four SDK Cores call each other over
 loopback with virtual audio devices. The test checks by tone who hears whom
-while the host merges, leaves, consults, rejoins and removes calls, and that a
-failed merge keeps the calls connected. It exercises `local_conference.h`,
+while the host merges, leaves, consults, rejoins and removes calls, that a
+failed merge keeps the calls connected, and which voices each closed mixed
+recording contains. It exercises `local_conference.h`,
 which the Windows adapter shares, but no sound card, SIP provider or network.
 
 ## License

@@ -165,7 +165,8 @@ class _CallStatus extends StatelessWidget {
       mainAxisAlignment: MainAxisAlignment.center,
       spacing: 8,
       children: [
-        if (controller.isRecording(call.id))
+        if (controller.isRecording(call.id) ||
+            controller.isConferenceRecording(call.conferenceId))
           const Icon(
             Icons.fiber_manual_record,
             size: 16,
@@ -285,6 +286,7 @@ class _Controls extends StatelessWidget {
     final resumable = controller.canResume(call);
     final recording = controller.isRecording(call.id);
     final inConference = call.conferenceId != null;
+    final mixRecording = controller.isConferenceRecording(call.conferenceId);
     final left = controller.hasLeft(call);
     return Column(
       spacing: 28,
@@ -363,7 +365,17 @@ class _Controls extends StatelessWidget {
                           : controller.leaveConference)
                     : null,
               ),
-            if (controller.supports(SipCapability.recording))
+            // A conference records its mix, not the single call.
+            if (inConference &&
+                call.conferenceId == controller.conferenceId &&
+                controller.supports(SipCapability.conferenceRecording))
+              _CallButton(
+                label: mixRecording ? 'Stop' : 'Record',
+                icon: mixRecording ? Icons.stop : Icons.fiber_manual_record,
+                active: mixRecording,
+                onPressed: idle ? controller.toggleConferenceRecording : null,
+              )
+            else if (controller.supports(SipCapability.recording))
               _CallButton(
                 label: recording ? 'Stop' : 'Record',
                 icon: recording ? Icons.stop : Icons.fiber_manual_record,
@@ -414,6 +426,8 @@ class _OtherCall extends StatelessWidget {
         SipCallPhase.held when controller.canResume(call) =>
           'On hold · Tap to switch',
         SipCallPhase.held => 'On hold',
+        _ when controller.isConferenceRecording(call.conferenceId) =>
+          'In conference · recording',
         _ when controller.hasLeft(call) => 'In conference · you left',
         _ when call.conferenceId != null => 'In conference',
         SipCallPhase.outgoing => 'Calling',

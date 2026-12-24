@@ -7,11 +7,15 @@ import 'fake_sip.dart';
 void main() {
   late FakeSip native;
 
-  Future<void> openApp(WidgetTester tester, Size size) async {
+  Future<void> openApp(
+    WidgetTester tester,
+    Size size, {
+    bool conferenceRecording = true,
+  }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    native = FakeSip();
+    native = FakeSip()..conferenceRecording = conferenceRecording;
     await tester.pumpWidget(const SoftphoneApp());
     await tester.pumpAndSettle();
   }
@@ -160,6 +164,59 @@ void main() {
     expect(tester.takeException(), isNull);
     await closeApp(tester);
   });
+
+  for (final supported in [true, false]) {
+    final name = supported ? 'can be recorded' : 'cannot be recorded';
+    testWidgets('a conference $name', (tester) async {
+      await openApp(
+        tester,
+        const Size(320, 568),
+        conferenceRecording: supported,
+      );
+      await signIn(tester);
+
+      Future<void> press(Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.pumpAndSettle();
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+      }
+
+      await native.connect(await native.receive('sip:200@pbx.test'));
+      await native.receive('sip:201@pbx.test');
+      await tester.pumpAndSettle();
+      await press(find.byKey(const Key('Answer')));
+      await press(find.byKey(const Key('Merge')));
+      // Allowed only now: preparing the calls would need real file I/O.
+      await press(find.byKey(const Key('Add call')));
+      await press(find.text('Settings'));
+      await press(find.text('Allow call recording'));
+      await press(find.text('Return to call'));
+
+      final record = find.byKey(const Key('Record'));
+      final indicator = find.byWidgetPredicate(
+        (widget) => widget is Icon && widget.semanticLabel == 'Recording',
+      );
+      if (supported) {
+        await tester.ensureVisible(record);
+        await tester.pumpAndSettle();
+        // Creating the folder for the file is real I/O.
+        await tester.runAsync(() async {
+          await tester.tap(record);
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        });
+        await tester.pumpAndSettle();
+        expect(indicator, findsOneWidget);
+        await press(find.byKey(const Key('Stop')));
+        expect(indicator, findsNothing);
+      } else {
+        // The per-call button does not work on a conference.
+        expect(tester.widget<IconButton>(record).onPressed, isNull);
+      }
+      expect(tester.takeException(), isNull);
+      await closeApp(tester);
+    });
+  }
 
   testWidgets('a message does not cover the hang-up button', (tester) async {
     await openApp(tester, phone);

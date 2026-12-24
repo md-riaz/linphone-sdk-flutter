@@ -58,7 +58,7 @@ locally.
 
 The adapter implements and reports every managed capability: `multiCall`,
 `recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`audioDevices` and `transfer`. It
+`conferenceRecording`, `audioDevices` and `transfer`. It
 allows one account, eight concurrent calls and one local conference.
 
 - The SDK configuration is held in memory, and push is disabled. Events and
@@ -71,7 +71,8 @@ allows one account, eight concurrent calls and one local conference.
   the server confirmed it. A new account is refused while the previous one is
   still unregistering, for up to eight seconds.
 - A recording path must be a new file in an existing writable directory, with
-  `.wav` appearing only at the end of the full path.
+  `.wav` appearing only at the end of the full path. This applies to call and
+  conference recording.
 - TLS protects signalling, not media.
 
 There is no video, push, background ringing or system call UI.

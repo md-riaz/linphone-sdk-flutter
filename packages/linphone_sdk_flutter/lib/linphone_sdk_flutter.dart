@@ -229,6 +229,32 @@ final class LinphoneSdk {
   Future<SipConference?> getConference() =>
       _usingManaged((platform) => platform.getConference());
 
+  /// Records the local conference mix to a new WAV file.
+  ///
+  /// The file holds the local microphone while the user is joined, plus all
+  /// remote participants. It continues through leave, rejoin, add and remove.
+  /// The conference must be active. No pre-arming is needed. Events of kind
+  /// [SipEventKind.recording] carry [SipEvent.conferenceId] and no call ID.
+  /// Requires [SipCapability.conferenceRecording].
+  Future<void> startConferenceRecording(
+    SipConferenceId conferenceId,
+    SipRecordingPath filePath,
+  ) => _usingManaged((platform) {
+    _requireValue(conferenceId.value, 'conferenceId');
+    return platform.startConferenceRecording(conferenceId, filePath);
+  });
+
+  /// Stops the conference recording and finalizes its file.
+  ///
+  /// The file is complete only after the [SipRecordingPhase.stopped] event.
+  /// Ending the conference or [shutdown] also finalizes it. Requires
+  /// [SipCapability.conferenceRecording].
+  Future<void> stopConferenceRecording(SipConferenceId conferenceId) =>
+      _usingManaged((platform) {
+        _requireValue(conferenceId.value, 'conferenceId');
+        return platform.stopConferenceRecording(conferenceId);
+      });
+
   Future<List<SipAudioDevice>> getAudioDevices() =>
       _usingManaged((platform) => platform.getAudioDevices());
 

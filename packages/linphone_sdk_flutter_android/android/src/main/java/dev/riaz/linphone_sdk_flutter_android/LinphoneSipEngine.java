@@ -43,6 +43,10 @@ final class LinphoneSipEngine {
         default void conferenceChanged(String state, String id, Map<String, Object> conference) {
             stateChanged("conference", state, id, null, null, conference);
         }
+        // A separate internal kind keeps the ID apart from per-call recording events.
+        default void conferenceRecordingChanged(String state, String conferenceId) {
+            stateChanged("conferenceRecording", state, conferenceId);
+        }
         default void stateChanged(String kind, String state) {
             stateChanged(kind, state, null, null, null, null);
         }
@@ -77,6 +81,7 @@ final class LinphoneSipEngine {
     private Conference conference;
     private String conferenceId;
     private Map<String, Object> reportedConference;
+    private File conferenceRecording;
     private final Runnable expireRetiring = this::clearRetiring;
 
     LinphoneSipEngine(Context context, Handler worker, Listener listener) {
@@ -153,6 +158,7 @@ final class LinphoneSipEngine {
         if (conference != null) {
             Conference.State state = conference.getState();
             target.conferenceChanged(state.name(), conferenceId, conferenceSnapshot(state));
+            if (conferenceRecording != null) target.conferenceRecordingChanged("Started", conferenceId);
         }
         for (long pointer : recordings.keySet()) {
             String id = callIds.get(pointer);
@@ -256,7 +262,7 @@ final class LinphoneSipEngine {
 
     List<String> getManagedCapabilities() {
         return Arrays.asList("multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                "conferencePresence");
+                "conferencePresence", "conferenceRecording");
     }
 
     List<Map<String, String>> getCalls() {
@@ -427,15 +433,7 @@ final class LinphoneSipEngine {
         if (params == null || !output.getPath().equals(params.getRecordFile())) {
             throw new Failure("RECORDING_NOT_ARMED", "Use this recording path when dialing or answering.");
         }
-        // Exclusively reserve a new file. Liblinphone accepts an empty WAV as
-        // a new output; existing user recordings must never be overwritten.
-        try {
-            if (!output.createNewFile()) {
-                throw new Failure("RECORDING_FILE_EXISTS", "Choose a new recording file.");
-            }
-        } catch (IOException e) {
-            throw new Failure("RECORDING_PATH", "The recording file could not be created.");
-        }
+        reserveRecording(output);
         try {
             call.startRecording();
             if (!sdkReportsRecording(call)) {
@@ -467,6 +465,79 @@ final class LinphoneSipEngine {
             throw new Failure("RECORDING_EMPTY", "The SDK did not produce a finalized audio recording.");
         }
         listener.stateChanged("recording", "Stopped", callId);
+    }
+
+    void startConferenceRecording(String id, String filePath) {
+        Conference current = requireActiveConference(id);
+        if (conferenceRecording != null || current.isRecording()) {
+            throw new Failure("RECORDING_ACTIVE", "This conference is already recording.");
+        }
+        File output = recordingFile(filePath);
+        reserveRecording(output);
+        boolean started = false;
+        try {
+            // 5.5.49 returns 0 even when the file cannot be opened, so only the
+            // finalized file proves that audio was recorded.
+            started = current.startRecording(output.getPath()) == 0 && current.isRecording();
+        } finally {
+            if (!started) {
+                try {
+                    if (current.isRecording()) current.stopRecording();
+                } finally {
+                    if (output.length() == 0) output.delete();
+                    listener.conferenceRecordingChanged("Failed", id);
+                }
+            }
+        }
+        if (!started) throw new Failure("RECORDING_FAILED", "The SDK did not start the audio recorder.");
+        conferenceRecording = output;
+        listener.conferenceRecordingChanged("Started", id);
+    }
+
+    void stopConferenceRecording(String id) {
+        Conference current = requireConference(id);
+        if (conferenceRecording == null) {
+            throw new Failure("NO_RECORDING", "This conference is not recording.");
+        }
+        current.stopRecording();
+        if (current.isRecording()) {
+            throw new Failure("RECORDING_FAILED", "The SDK did not stop the audio recorder.");
+        }
+        if (!reportConferenceRecording()) {
+            throw new Failure("RECORDING_EMPTY", "The SDK did not produce a finalized audio recording.");
+        }
+    }
+
+    /** Closes the recorder while its mixer still exists. Does nothing when idle. */
+    private void finalizeConferenceRecording() {
+        if (conferenceRecording == null) return;
+        try {
+            conference.stopRecording();
+        } catch (RuntimeException | LinkageError ignored) {
+            // Teardown continues; the file check below decides the outcome.
+        }
+        reportConferenceRecording();
+    }
+
+    private boolean reportConferenceRecording() {
+        File output = conferenceRecording;
+        // Cleared first so that a reentrant SDK callback cannot report it again.
+        conferenceRecording = null;
+        boolean valid = ManagedRecordingWav.isFinalized(output);
+        listener.conferenceRecordingChanged(valid ? "Stopped" : "Failed", conferenceId);
+        return valid;
+    }
+
+    // Exclusively reserve a new file. Liblinphone accepts an empty WAV as a new
+    // output; existing user recordings must never be overwritten.
+    private static void reserveRecording(File output) {
+        try {
+            if (!output.createNewFile()) {
+                throw new Failure("RECORDING_FILE_EXISTS", "Choose a new recording file.");
+            }
+        } catch (IOException e) {
+            throw new Failure("RECORDING_PATH", "The recording file could not be created.");
+        }
     }
 
     private static void armRecording(CallParams params, String filePath) {
@@ -637,6 +708,11 @@ final class LinphoneSipEngine {
     }
 
     private void emitConference(String event, Conference.State state) {
+        // The recording result precedes the ending state.
+        if (state == Conference.State.TerminationPending || state == Conference.State.Terminated
+                || state == Conference.State.Deleted || state == Conference.State.CreationFailed) {
+            finalizeConferenceRecording();
+        }
         reportedConference = conferenceSnapshot(state);
         listener.conferenceChanged(event, conferenceId, reportedConference);
     }
@@ -686,7 +762,9 @@ final class LinphoneSipEngine {
     }
 
     void endConference(String id) {
-        check(requireConference(id).terminate(), "The SDK could not end the conference.");
+        Conference current = requireConference(id);
+        finalizeConferenceRecording();
+        check(current.terminate(), "The SDK could not end the conference.");
     }
 
     private Call requireConferenceLeg(String id) {
@@ -793,6 +871,8 @@ final class LinphoneSipEngine {
     }
 
     void close() {
+        // Shutdown and detach: close the mixed file while the Core still runs.
+        finalizeConferenceRecording();
         worker.removeCallbacks(expireRetiring);
         Core closing = core;
         core = null;
