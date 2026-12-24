@@ -69,7 +69,7 @@ covers the SDK behavior with virtual audio; it does not replace these checks.
 | Rejoin | `joined` is true and speech reaches all endpoints in both directions |
 | Consultation: leave, dial, end the call or let it fail, rejoin | The conference calls hear neither side of the consultation; the conference is intact after rejoining |
 | Third leg: merge the consultation call with `addConferenceCall` | The local user is rejoined and all three remote endpoints hear one another |
-| One remaining leg: remove or hang up calls until one is left | The conference stays with that call in `callIds` and two-way audio while joined; ending the conference or hanging up that call ends it |
+| One remaining leg: remove or hang up calls until one is left | The conference stays with that call (the example shows it as "In conference"; `getConference()` lists it in `callIds`) and two-way audio while joined; ending the conference or hanging up that call ends it |
 
 Exercise the app using `LinphoneSdk` only. No Dart timer, raw handle, or manual
 `iterate()` is part of this test. Extra SDK features such as push and video

@@ -65,7 +65,8 @@ class _ManagedSoftphoneState extends State<ManagedSoftphone> {
           event.kind == SipEventKind.conference) {
         message = '${event.kind.name}: ${event.state}';
       }
-      if (event.conferencePhase == SipConferencePhase.ended) {
+      if (event.conferencePhase == SipConferencePhase.ended ||
+          event.state == 'CreationFailed') {
         if (conference == event.conferenceId) conference = null;
       } else if (event.kind == SipEventKind.conference) {
         // A conference can exist although the request for it failed.

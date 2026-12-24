@@ -128,7 +128,7 @@ URI rules without contacting a SIP server.
 LINPHONE_SDK_ROOT=<prefix> bash tool/verify_local_conference.sh
 ```
 
-It needs a C++ compiler and `pulseaudio`. Four SDK Cores call each other over
+Run it from this package's directory. It needs a C++ compiler and `pulseaudio`. Four SDK Cores call each other over
 loopback with virtual audio devices. The test checks by tone who hears whom
 while the host merges, leaves, consults, rejoins and removes calls, and that a
 failed merge keeps the calls connected. It exercises `local_conference.h`,

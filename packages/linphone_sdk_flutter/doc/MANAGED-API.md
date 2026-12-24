@@ -106,7 +106,7 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | `startRecording(SipCallId callId, SipRecordingPath filePath)` | Start recording after media is available. Use the same writable path prepared on this call and never overwrite an existing file. |
 | `stopRecording(callId)` → `Future<void>` | Request recording stop; confirm the final file with app storage/playback code. |
 | `createConference(List<SipCallId> callIds)` → `Future<SipConferenceId>` | Create a local conference from at least two eligible, distinct call IDs. |
-| `addConferenceCall(conferenceId, callId)`, `removeConferenceCall(conferenceId, callId)` | Change membership of an existing local conference. Removing does not hang up: that call becomes a standalone held call. Adding also rejoins a user who has left. Reconcile affected call states after the request. |
+| `addConferenceCall(conferenceId, callId)`, `removeConferenceCall(conferenceId, callId)` | Change membership of an existing local conference. Removing does not hang up: that call becomes a standalone held call. Adding also tries to rejoin a user who has left; it can succeed without that when another call holds the audio, so check `joined`. Reconcile affected call states after the request. |
 | `endConference(conferenceId)` | Terminate the local conference and hang up every call in it. Confirm subsequent call/conference events before clearing the UI. |
 | `leaveConference(conferenceId)` | Take the local microphone and speaker out of the mix. Remote calls stay connected and hear each other; none is held or ended. |
 | `rejoinConference(conferenceId)` | Put the local user back into the mix. A running standalone call is held first. |
@@ -126,7 +126,7 @@ standalone call is recording.
 
 To consult someone during a conference, call `leaveConference`, then
 `dialCall`. When that call fails or ends, call `rejoinConference`, or merge the
-call with `addConferenceCall`, which also rejoins. The app decides what its
+call with `addConferenceCall`, then check `joined`. The app decides what its
 consultation UI does.
 
 A conference survives with one remaining remote call until the app ends it,

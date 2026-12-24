@@ -208,7 +208,7 @@ await sip.leaveConference(conferenceId);
 final consultation = await sip.dialCall(Uri.parse('sip:104@example.test'));
 // After that call fails or ends:
 await sip.rejoinConference(conferenceId);
-// Or, once it is established, merge it, which also rejoins:
+// Or, once it is established, merge it, which also tries to rejoin (check `joined`):
 // await sip.addConferenceCall(conferenceId, consultation);
 ```
 
