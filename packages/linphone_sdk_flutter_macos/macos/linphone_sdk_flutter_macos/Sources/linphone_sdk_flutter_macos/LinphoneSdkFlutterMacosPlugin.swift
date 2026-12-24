@@ -420,8 +420,8 @@ private final class SipEngine {
             onCallStateChanged: { [weak self] sdk, call, state, _ in
                 self?.controls.callState(sdk, call, state)
             },
-            onConferenceStateChanged: { [weak self] _, conference, state in
-                self?.controls.conferenceState(conference, state)
+            onConferenceStateChanged: { [weak self] sdk, conference, state in
+                self?.controls.conferenceState(sdk, conference, state)
             },
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
                 guard let self, self.account === changed else { return }

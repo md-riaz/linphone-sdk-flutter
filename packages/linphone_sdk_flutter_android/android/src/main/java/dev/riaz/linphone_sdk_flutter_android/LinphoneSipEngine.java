@@ -35,12 +35,16 @@ import org.linphone.core.VideoActivationPolicy;
 /** Access only on the owning Android looper, including SDK callbacks. */
 final class LinphoneSipEngine {
     interface Listener {
-        void stateChanged(String kind, String state, String id, String remoteUri, String remoteDisplayName);
+        void stateChanged(String kind, String state, String id, String remoteUri,
+                          String remoteDisplayName, Map<String, Object> conference);
         default void stateChanged(String kind, String state, String id) {
-            stateChanged(kind, state, id, null, null);
+            stateChanged(kind, state, id, null, null, null);
+        }
+        default void conferenceChanged(String state, String id, Map<String, Object> conference) {
+            stateChanged("conference", state, id, null, null, conference);
         }
         default void stateChanged(String kind, String state) {
-            stateChanged(kind, state, null, null, null);
+            stateChanged(kind, state, null, null, null, null);
         }
     }
 
@@ -72,6 +76,7 @@ final class LinphoneSipEngine {
     private boolean doNotDisturb;
     private Conference conference;
     private String conferenceId;
+    private Map<String, Object> reportedConference;
     private final Runnable expireRetiring = this::clearRetiring;
 
     LinphoneSipEngine(Context context, Handler worker, Listener listener) {
@@ -116,12 +121,15 @@ final class LinphoneSipEngine {
                 }
                 callIds.remove(pointer);
             }
+            // Another call can take the audio and leave the mixer. The SDK updates
+            // conference membership and the joined flag around this callback.
+            if (conference != null) worker.post(LinphoneSipEngine.this::syncConference);
         }
 
         @Override public void onConferenceStateChanged(
                 Core source, Conference changed, Conference.State state) {
             if (source.getNativePointer() != pointer(core) || !ownsConference(changed)) return;
-            listener.stateChanged("conference", state.name(), conferenceId);
+            emitConference(state.name(), state);
             if (state == Conference.State.Deleted || state == Conference.State.Terminated
                     || state == Conference.State.CreationFailed) clearConference();
         }
@@ -143,7 +151,8 @@ final class LinphoneSipEngine {
             }
         }
         if (conference != null) {
-            target.stateChanged("conference", conference.getState().name(), conferenceId);
+            Conference.State state = conference.getState();
+            target.conferenceChanged(state.name(), conferenceId, conferenceSnapshot(state));
         }
         for (long pointer : recordings.keySet()) {
             String id = callIds.get(pointer);
@@ -246,7 +255,8 @@ final class LinphoneSipEngine {
     }
 
     List<String> getManagedCapabilities() {
-        return Arrays.asList("multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer");
+        return Arrays.asList("multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
+                "conferencePresence");
     }
 
     List<Map<String, String>> getCalls() {
@@ -499,12 +509,23 @@ final class LinphoneSipEngine {
             throw new Failure("INVALID_ARGUMENT", "Choose at least two distinct current calls.");
         }
         List<Call> selected = new ArrayList<>();
-        for (String id : callIds) selected.add(requireConferenceLeg(id));
+        for (String id : callIds) {
+            Call call = requireConferenceLeg(id);
+            for (Call other : selected) requireDistinctRemote(other, call);
+            selected.add(call);
+        }
+        requireCurrentCallNotRecording();
+        // SDK 5.5.49 crashes when it creates a conference without an account.
+        if (core.getDefaultAccount() == null) {
+            throw new Failure("NOT_REGISTERED", "Register the SIP account before creating a conference.");
+        }
         ConferenceParams params = core.createConferenceParams(null);
         if (params == null) throw new Failure("SDK_REJECTED", "The SDK could not configure a conference.");
         params.setAudioEnabled(true);
         params.setVideoEnabled(false);
         params.setLocalParticipantEnabled(true);
+        // Keep the mixer when one leg remains instead of ending the conference.
+        params.setOneParticipantConferenceEnabled(true);
         Conference candidate = core.createConferenceWithParams(params);
         if (candidate == null) throw new Failure("SDK_REJECTED", "The SDK could not create a conference.");
         final String id = "conference-" + NEXT_ID.getAndIncrement();
@@ -526,37 +547,42 @@ final class LinphoneSipEngine {
             rollbackConference(candidate, added);
             throw failure;
         }
-        listener.stateChanged("conference", candidate.getState().name(), id);
+        syncConference();
         return id;
     }
 
     private void rollbackConference(Conference candidate, List<Call> added) {
-        boolean empty = true;
         for (int i = added.size() - 1; i >= 0; --i) {
             try {
-                if (removeConferenceLeg(candidate, added.get(i)) != 0) empty = false;
+                removeConferenceLeg(candidate, added.get(i));
             } catch (RuntimeException | LinkageError ignored) {
-                empty = false;
+                // The snapshot below decides whether this leg is still a member.
             }
         }
-        if (empty) {
-            try {
-                if (candidate.terminate() != 0 && ownsConference(candidate)) {
-                    listener.stateChanged("conference", "RollbackFailed", conferenceId);
-                }
-            } catch (RuntimeException | LinkageError ignored) {
-                if (ownsConference(candidate)) listener.stateChanged("conference", "RollbackFailed", conferenceId);
-            }
-        } else if (ownsConference(candidate)) {
-            listener.stateChanged("conference", "RollbackFailed", conferenceId);
+        if (!ownsConference(candidate)) return;
+        try {
+            Conference.State state = candidate.getState();
+            // Terminating a mixer that still has legs would hang them up.
+            if (candidate.getParticipantCount() == 0 && (state == Conference.State.TerminationPending
+                    || candidate.terminate() == 0)) return;
+        } catch (RuntimeException | LinkageError ignored) {
+            // Report the remaining mixer below.
         }
+        if (ownsConference(candidate)) emitConference("RollbackFailed", candidate.getState());
     }
 
     void addConferenceCall(String id, String callId) {
-        Conference current = requireConference(id);
-        check(current.addParticipant(requireConferenceLeg(callId)),
-                "The SDK could not add the call to the conference.");
-        if (ownsConference(current)) listener.stateChanged("conference", current.getState().name(), id);
+        Conference current = requireActiveConference(id);
+        Call call = requireConferenceLeg(callId);
+        for (Call member : core.getCalls()) {
+            if (isLive(member) && ownsConference(member.getConference())) requireDistinctRemote(member, call);
+        }
+        requireCurrentCallNotRecording();
+        check(current.addParticipant(call), "The SDK could not add the call to the conference.");
+        // The SDK joins the local user for a running leg but not for a held one.
+        // The snapshot stays the authority when another call blocks the audio.
+        if (ownsConference(current) && !current.isIn()) current.enter();
+        syncConference();
     }
 
     void removeConferenceCall(String id, String callId) {
@@ -565,15 +591,87 @@ final class LinphoneSipEngine {
         if (!ownsConference(call.getConference())) {
             throw new Failure("INVALID_CALL_STATE", "This call is not part of that conference.");
         }
-        check(removeConferenceLeg(current, call), "The SDK could not remove the call from the conference.");
-        if (ownsConference(current)) listener.stateChanged("conference", current.getState().name(), id);
+        if (!removeConferenceLeg(current, call)) {
+            throw new Failure("SDK_REJECTED", "The SDK could not remove the call from the conference.");
+        }
+        syncConference();
     }
 
-    // Despite being deprecated, this exact pinned SDK overload disambiguates
-    // participants by call session rather than only by peer SIP address.
+    void leaveConference(String id) {
+        Conference current = requireActiveConference(id);
+        if (current.isIn()) current.leave();
+        if (ownsConference(current) && current.isIn()) {
+            throw new Failure("SDK_REJECTED", "The SDK could not leave the conference.");
+        }
+        syncConference();
+    }
+
+    void rejoinConference(String id) {
+        Conference current = requireActiveConference(id);
+        if (!current.isIn()) {
+            requireCurrentCallNotRecording();
+            check(current.enter(), "The SDK could not rejoin the conference while another call uses the audio.");
+            if (!current.isIn()) throw new Failure("SDK_REJECTED", "The SDK did not rejoin the conference.");
+        }
+        syncConference();
+    }
+
+    Map<String, Object> getConference() {
+        return conference == null || core == null || ownershipFenced
+                ? null : conferenceSnapshot(conference.getState());
+    }
+
+    private Map<String, Object> conferenceSnapshot(Conference.State state) {
+        List<String> members = new ArrayList<>();
+        if (core != null) {
+            for (Call call : core.getCalls()) {
+                if (isLive(call) && ownsConference(call.getConference())) members.add(idFor(call));
+            }
+        }
+        Map<String, Object> snapshot = new HashMap<>();
+        snapshot.put("id", conferenceId);
+        snapshot.put("state", state.name());
+        snapshot.put("joined", conference.isIn());
+        snapshot.put("callIds", members);
+        return snapshot;
+    }
+
+    private void emitConference(String event, Conference.State state) {
+        reportedConference = conferenceSnapshot(state);
+        listener.conferenceChanged(event, conferenceId, reportedConference);
+    }
+
+    /** Reports membership or joined changes, which have no conference state of their own. */
+    void syncConference() {
+        if (conference == null || core == null || ownershipFenced) return;
+        Conference.State state = conference.getState();
+        if (!conferenceSnapshot(state).equals(reportedConference)) emitConference(state.name(), state);
+    }
+
+    // The deprecated overload is the only one that selects a participant by call
+    // session rather than by peer SIP address. Its 5.5.49 result is not a status
+    // (0 and 1 both follow successful removals), so check the membership instead.
     @SuppressWarnings("deprecation")
-    private static int removeConferenceLeg(Conference conference, Call call) {
-        return conference.removeParticipant(call);
+    private boolean removeConferenceLeg(Conference target, Call call) {
+        long pointer = target.getNativePointer();
+        target.removeParticipant(call);
+        Conference remaining = call.getConference();
+        return remaining == null || remaining.getNativePointer() != pointer;
+    }
+
+    // The SDK hangs up an existing leg when another call to the same peer joins.
+    private static void requireDistinctRemote(Call first, Call second) {
+        Address left = first.getRemoteAddress();
+        Address right = second.getRemoteAddress();
+        if (left != null && right != null && left.weakEqual(right)) {
+            throw new Failure("INVALID_CALL_STATE", "Conference calls need different remote SIP addresses.");
+        }
+    }
+
+    // Joining the mixer makes the SDK hold the current standalone call.
+    private void requireCurrentCallNotRecording() {
+        Call current = core.getCurrentCall();
+        if (current != null) requireNoRecording(current);
     }
 
     private void requireNoRecording(Call call) {
@@ -610,6 +708,14 @@ final class LinphoneSipEngine {
         return conference;
     }
 
+    private Conference requireActiveConference(String id) {
+        Conference current = requireConference(id);
+        if (current.getState() != Conference.State.Created) {
+            throw new Failure("INVALID_CONFERENCE_STATE", "This local conference is not active.");
+        }
+        return current;
+    }
+
     private boolean ownsConference(Conference changed) {
         return changed != null && conference != null
                 && changed.getNativePointer() == conference.getNativePointer();
@@ -618,6 +724,7 @@ final class LinphoneSipEngine {
     private void clearConference() {
         conference = null;
         conferenceId = null;
+        reportedConference = null;
     }
 
     List<Map<String, Object>> getAudioDevices() {
@@ -797,7 +904,7 @@ final class LinphoneSipEngine {
         } catch (RuntimeException | LinkageError ignored) {
             // Optional peer metadata can disappear during a terminal callback.
         }
-        target.stateChanged("call", state, idFor(call), uri, name);
+        target.stateChanged("call", state, idFor(call), uri, name, null);
     }
 
     private static String remoteUri(Address remote) {

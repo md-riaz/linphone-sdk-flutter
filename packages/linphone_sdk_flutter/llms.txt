@@ -2,7 +2,7 @@
 
 > Unofficial Flutter plugin for managed foreground SIP audio. Use a single app-facing dependency on linphone_sdk_flutter; Flutter selects the native adapter. The managed client owns the native Core and iteration.
 
-- [Build a foreground SIP softphone](doc/SOFTPHONE.md): account registration, UI workflows, per-call controls, DND, recording, local conference and transfer.
+- [Build a foreground SIP softphone](doc/SOFTPHONE.md): account registration, UI workflows, per-call controls, DND, recording, local conference (including leave and rejoin) and transfer.
 - [Managed API reference](doc/MANAGED-API.md): public Dart methods, capability checks, asynchronous outcomes and explicit limitations.
 - [Package README](README.md): installation and provenance.
 

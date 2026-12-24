@@ -79,6 +79,15 @@
         "callId",
         "targetCallId"
       ]
+    },
+    "conferencePresence": {
+      "leaveConference": [
+        "conferenceId"
+      ],
+      "rejoinConference": [
+        "conferenceId"
+      ],
+      "getConference": []
     }
   },
   "dartTypes": {

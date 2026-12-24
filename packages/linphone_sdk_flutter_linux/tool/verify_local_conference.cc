@@ -1,0 +1,400 @@
+// Checks local_conference.h against the real SDK: one host Core and three peer
+// Cores in this process call each other over loopback. Each peer plays its own
+// tone and records what it hears. Run through verify_local_conference.sh, which
+// provides virtual audio devices for the host.
+#include <arpa/inet.h>
+#include <linphone/core.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../linux/local_conference.h"
+
+namespace sdk = linphone_sdk_flutter;
+
+namespace {
+
+constexpr int kHostPort = 25060;
+constexpr int kRegistrarPort = 25079;
+constexpr double kHostTone = 1500;  // Played into the virtual host microphone.
+
+struct Peer {
+  const char* name;
+  int port;
+  double tone;
+  LinphoneCore* core = nullptr;
+  LinphoneCall* host_leg = nullptr;  // The host's call to this peer.
+  std::string heard = {};
+};
+
+std::string work;
+LinphoneCore* host = nullptr;
+std::vector<Peer> peers{{"anna", 25071, 500}, {"ben", 25072, 700}, {"cleo", 25073, 900}};
+
+[[noreturn]] void Fail(const std::string& what) {
+  std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+  std::_Exit(1);
+}
+
+void Check(bool ok, const std::string& what) {
+  if (!ok) Fail(what);
+  std::printf("ok: %s\n", what.c_str());
+  std::fflush(stdout);
+}
+
+// Accepts every REGISTER, so that the host account gets a contact address. It
+// has its own loopback address: the SDK routes calls to the account domain through it.
+void ServeRegistrar() {
+  static const int fd = [] {
+    const int value = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(kRegistrarPort);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+    if (value < 0 || bind(value, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+      Fail("open the registrar port");
+    }
+    return value;
+  }();
+  char buffer[8192];
+  sockaddr_in from{};
+  socklen_t length = sizeof from;
+  const auto count = recvfrom(fd, buffer, sizeof buffer, 0, reinterpret_cast<sockaddr*>(&from), &length);
+  if (count <= 0) return;
+  std::istringstream request(std::string(buffer, static_cast<size_t>(count)));
+  std::string line, reply = "SIP/2.0 200 OK\r\n";
+  if (!std::getline(request, line) || line.rfind("REGISTER ", 0) != 0) return;
+  while (std::getline(request, line) && line != "\r") {
+    for (const char* name : {"Via:", "From:", "To:", "Call-ID:", "CSeq:", "Contact:"}) {
+      if (line.rfind(name, 0) != 0) continue;
+      if (line.back() == '\r') line.pop_back();
+      reply += line + (std::strcmp(name, "To:") == 0 ? ";tag=registrar\r\n" : "\r\n");
+      break;
+    }
+  }
+  reply += "Expires: 3600\r\nContent-Length: 0\r\n\r\n";
+  sendto(fd, reply.data(), reply.size(), 0, reinterpret_cast<sockaddr*>(&from), length);
+}
+
+void Pump(int milliseconds) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+  while (std::chrono::steady_clock::now() < end) {
+    ServeRegistrar();
+    linphone_core_iterate(host);
+    for (auto& peer : peers) linphone_core_iterate(peer.core);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+bool Eventually(const std::function<bool()>& condition) {
+  for (int i = 0; i < 600; ++i) {
+    if (condition()) return true;
+    Pump(20);
+  }
+  return false;
+}
+
+void WriteTone(const std::string& path, double frequency) {
+  constexpr uint32_t kRate = 16000, kSamples = kRate * 120;
+  std::ofstream out(path, std::ios::binary);
+  const auto put32 = [&](uint32_t v) { out.write(reinterpret_cast<char*>(&v), 4); };
+  const auto put16 = [&](uint16_t v) { out.write(reinterpret_cast<char*>(&v), 2); };
+  out.write("RIFF", 4); put32(36 + kSamples * 2); out.write("WAVEfmt ", 8);
+  put32(16); put16(1); put16(1); put32(kRate); put32(kRate * 2); put16(2); put16(16);
+  out.write("data", 4); put32(kSamples * 2);
+  for (uint32_t i = 0; i < kSamples; ++i) {
+    put16(static_cast<uint16_t>(static_cast<int16_t>(
+        6000 * std::sin(2 * M_PI * frequency * i / kRate))));
+  }
+}
+
+// Amplitude of one frequency in the last second of a mono 16-bit WAV that is
+// still being written. The SDK fills in its header only when it is closed.
+double Level(const std::string& path, double frequency, uint32_t rate) {
+  std::ifstream in(path, std::ios::binary);
+  std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
+  if (rate == 0 || bytes.size() < 44 + rate) return 0;
+  const size_t count = std::min<size_t>(rate, (bytes.size() - 44) / 2);
+  std::vector<int16_t> samples(count);
+  std::memcpy(samples.data(), bytes.data() + (bytes.size() & ~size_t{1}) - count * 2, count * 2);
+  double re = 0, im = 0;
+  for (size_t i = 0; i < count; ++i) {
+    re += samples[i] * std::cos(2 * M_PI * frequency * i / rate);
+    im += samples[i] * std::sin(2 * M_PI * frequency * i / rate);
+  }
+  return 2 * std::sqrt(re * re + im * im) / count;
+}
+
+uint32_t Rate(const Peer& peer) {
+  auto* codec = linphone_call_params_get_used_audio_payload_type(linphone_call_get_current_params(peer.host_leg));
+  return codec ? static_cast<uint32_t>(linphone_payload_type_get_clock_rate(codec)) : 0;
+}
+
+long long RecordedBytes(const Peer& peer) {
+  std::ifstream in(peer.heard, std::ios::binary | std::ios::ate);
+  return in ? static_cast<long long>(in.tellg()) : 0;
+}
+
+// The SDK writes recordings late and in blocks, so sound that must arrive is
+// polled, and silence is judged only on audio that is certainly new.
+void CheckHears(const Peer& peer, double frequency, const std::string& who) {
+  double level = 0;
+  const bool heard = Eventually([&] { return (level = Level(peer.heard, frequency, Rate(peer))) > 1000; });
+  char detail[96];
+  std::snprintf(detail, sizeof detail, " (level %.0f, rate %u, %lld bytes)", level, Rate(peer), RecordedBytes(peer));
+  Check(heard, std::string(peer.name) + " hears " + who + detail);
+}
+
+void CheckSilent(const Peer& peer, double frequency, const std::string& who) {
+  const auto before = RecordedBytes(peer);
+  // Three seconds of new 16-bit audio.
+  if (!Eventually([&] { return Rate(peer) && RecordedBytes(peer) - before > 6LL * Rate(peer); })) Fail("record new audio");
+  const double level = Level(peer.heard, frequency, Rate(peer));
+  char detail[64];
+  std::snprintf(detail, sizeof detail, " (level %.0f)", level);
+  Check(level < 100, std::string(peer.name) + " does not hear " + who + detail);
+}
+
+void OnPeerCall(LinphoneCore*, LinphoneCall* call, LinphoneCallState state, const char*) {
+  if (state == LinphoneCallStateIncomingReceived) linphone_call_accept(call);
+}
+
+LinphoneCore* StartCore(int port, const std::string& identity) {
+  auto* config = linphone_config_new_from_buffer(
+      "[storage]\nuri=null\n[misc]\nconference_type=local\n[sip]\nverify_server_certs=0\n");
+  auto* core = linphone_factory_create_core_with_config_3(linphone_factory_get(), config, nullptr);
+  linphone_config_unref(config);
+  auto* transports = linphone_factory_create_transports(linphone_factory_get());
+  linphone_transports_set_udp_port(transports, port);
+  linphone_transports_set_tcp_port(transports, 0);
+  linphone_transports_set_tls_port(transports, 0);
+  linphone_core_set_transports(core, transports);
+  linphone_transports_unref(transports);
+  linphone_core_enable_ipv6(core, FALSE);
+  linphone_core_set_primary_contact(core, identity.c_str());
+  // Cores must not share audio ports, or they receive each other's packets.
+  const int audio = 20000 + (port - kHostPort) * 200;
+  linphone_core_set_audio_port_range(core, audio, audio + 198);
+  linphone_core_enable_video_capture(core, FALSE);
+  linphone_core_enable_video_display(core, FALSE);
+  linphone_core_set_ring(core, nullptr);
+  if (linphone_core_start(core) != 0) Fail("start Core");
+  return core;
+}
+
+void RegisterHost() {
+  auto* params = linphone_core_create_account_params(host);
+  auto* identity = linphone_factory_create_address(linphone_factory_get(), "sip:host@127.0.0.2");
+  const auto uri = "sip:127.0.0.2:" + std::to_string(kRegistrarPort);
+  auto* server = linphone_factory_create_address(linphone_factory_get(), uri.c_str());
+  linphone_account_params_set_identity_address(params, identity);
+  linphone_account_params_set_server_address(params, server);
+  linphone_account_params_enable_register(params, TRUE);
+  auto* account = linphone_core_create_account(host, params);
+  linphone_core_add_account(host, account);
+  linphone_core_set_default_account(host, account);
+  linphone_account_unref(account);
+  linphone_address_unref(server);
+  linphone_address_unref(identity);
+  linphone_account_params_unref(params);
+  if (!Eventually([] {
+        return linphone_account_get_state(linphone_core_get_default_account(host)) == LinphoneRegistrationOk;
+      })) {
+    Fail("register the host");
+  }
+}
+
+LinphoneCallState State(const Peer& peer) { return linphone_call_get_state(peer.host_leg); }
+bool Running(const Peer& peer) { return State(peer) == LinphoneCallStateStreamsRunning; }
+
+void Dial(Peer& peer) {
+  const auto uri = "sip:" + std::string(peer.name) + "@127.0.0.1:" + std::to_string(peer.port);
+  auto* address = linphone_factory_create_address(linphone_factory_get(), uri.c_str());
+  auto* params = linphone_core_create_call_params(host, nullptr);
+  auto* call = linphone_core_invite_address_with_params(host, address, params);
+  linphone_call_params_unref(params);
+  linphone_address_unref(address);
+  if (!call) Fail("dial " + uri);
+  if (peer.host_leg) linphone_call_unref(peer.host_leg);
+  peer.host_leg = linphone_call_ref(call);
+}
+
+void DialAndWait(Peer& peer) {
+  Dial(peer);
+  if (!Eventually([&] { return Running(peer); })) Fail(std::string("connect ") + peer.name);
+}
+
+std::vector<LinphoneCall*> Members(LinphoneConference* conference) {
+  return sdk::ReadLocalConference(host, conference).calls;
+}
+
+void HangUpAll() {
+  linphone_core_terminate_all_calls(host);
+  if (!Eventually([] { return linphone_core_get_calls_nb(host) == 0; })) Fail("clean up calls");
+}
+
+LinphoneConference* Merge(const std::vector<LinphoneCall*>& legs) {
+  auto* conference = sdk::CreateLocalConference(host);
+  if (!conference || !sdk::MergeCalls(conference, legs)) Fail("merge calls");
+  if (!Eventually([&] {
+        for (auto* leg : legs) {
+          if (linphone_call_get_state(leg) != LinphoneCallStateStreamsRunning) return false;
+        }
+        return linphone_conference_get_state(conference) == LinphoneConferenceStateCreated;
+      })) {
+    Fail("conference legs running");
+  }
+  return conference;
+}
+
+void TestLeaveAndRejoin() {
+  auto &anna = peers[0], &ben = peers[1], &cleo = peers[2];
+  DialAndWait(anna);
+  DialAndWait(ben);
+  auto* conference = Merge({anna.host_leg, ben.host_leg});
+  Check(linphone_conference_is_in(conference) && Members(conference).size() == 2, "merge joins the host and both calls");
+  CheckHears(anna, ben.tone, "ben");
+  CheckHears(ben, anna.tone, "anna");
+  CheckHears(anna, kHostTone, "the host");
+
+  Check(sdk::LeaveLocalMixer(conference) && sdk::LeaveLocalMixer(conference), "leave, twice");
+  Check(Members(conference).size() == 2 && Running(anna) && Running(ben) &&
+            linphone_conference_get_state(conference) == LinphoneConferenceStateCreated,
+        "both calls keep running after leaving");
+  CheckSilent(anna, kHostTone, "the host");
+  CheckHears(anna, ben.tone, "ben");
+  CheckHears(ben, anna.tone, "anna");
+
+  // A failed consultation call, then a real one.
+  auto* address = linphone_factory_create_address(linphone_factory_get(), "sip:nobody@127.0.0.1:25999");
+  auto* nobody = linphone_call_ref(linphone_core_invite_address(host, address));
+  linphone_address_unref(address);
+  Check(!sdk::JoinLocalMixer(conference), "rejoin is refused while a call is being set up");
+  linphone_call_terminate(nobody);
+  Check(Eventually([&] { return sdk::IsEndedCallState(linphone_call_get_state(nobody)); }), "consultation call ends");
+  linphone_call_unref(nobody);
+  Check(sdk::JoinLocalMixer(conference), "rejoin after a failed consultation call");
+  CheckHears(anna, kHostTone, "the host again");
+
+  DialAndWait(cleo);
+  Check(!linphone_conference_is_in(conference) && Members(conference).size() == 2,
+        "dialing another call leaves the mixer by itself");
+  CheckHears(cleo, kHostTone, "the host");
+  CheckSilent(anna, cleo.tone, "the consultation call");
+  Check(sdk::JoinLocalMixer(conference), "rejoin with a running consultation call");
+  Check(Eventually([&] { return State(cleo) == LinphoneCallStatePaused; }), "the consultation call is held");
+
+  // Merge the held call while parked: the SDK alone does not rejoin here.
+  Check(sdk::LeaveLocalMixer(conference), "leave again");
+  Check(linphone_conference_add_participant(conference, cleo.host_leg) == 0, "add the held third call");
+  Check(sdk::JoinLocalMixer(conference), "rejoin with three calls");
+  Check(Eventually([&] { return Running(cleo) && Members(conference).size() == 3; }), "three calls are members");
+  CheckHears(anna, cleo.tone, "cleo");
+  CheckHears(cleo, ben.tone, "ben");
+  CheckHears(cleo, kHostTone, "the host");
+
+  Check(sdk::RemoveConferenceCall(conference, cleo.host_leg), "remove the third call");
+  Check(Eventually([&] { return State(cleo) == LinphoneCallStatePaused; }) && Members(conference).size() == 2,
+        "the removed call is held, not ended");
+  linphone_call_terminate(ben.host_leg);
+  Check(Eventually([&] { return Members(conference).size() == 1; }), "one call is left after a hang-up");
+  Pump(1500);
+  Check(linphone_conference_is_in(conference) && Running(anna) &&
+            linphone_conference_get_state(conference) == LinphoneConferenceStateCreated,
+        "the conference survives with one call");
+  Check(sdk::RemoveConferenceCall(conference, anna.host_leg), "remove the last call");
+  Check(Eventually([&] {
+          const auto state = linphone_conference_get_state(conference);
+          return state == LinphoneConferenceStateTerminated || state == LinphoneConferenceStateDeleted;
+        }), "the empty conference ends");
+  Check(Eventually([&] { return State(anna) == LinphoneCallStatePaused; }), "the last call is held, not ended");
+  linphone_conference_unref(conference);
+  HangUpAll();
+}
+
+void TestPartialMerge() {
+  auto &anna = peers[0], &ben = peers[1], &cleo = peers[2];
+  DialAndWait(anna);
+  DialAndWait(cleo);
+  DialAndWait(ben);
+  linphone_call_terminate(ben.host_leg);
+  Eventually([&] { return sdk::IsEndedCallState(State(ben)); });
+  auto* conference = sdk::CreateLocalConference(host);
+  Check(!sdk::MergeCalls(conference, {anna.host_leg, ben.host_leg}), "merging an ended call fails");
+  Check(Members(conference).empty(), "the admitted call is taken out again");
+  Pump(2500);
+  // The SDK had already queued a resume for the admitted call, so it can end up
+  // running instead of held.
+  Check((State(anna) == LinphoneCallStatePaused || Running(anna)) && State(cleo) == LinphoneCallStatePaused,
+        "admitted and unrelated calls stay connected");
+  const auto state = linphone_conference_get_state(conference);
+  Check(state == LinphoneConferenceStateTerminated || state == LinphoneConferenceStateDeleted,
+        "the failed mixer is gone");
+  linphone_conference_unref(conference);
+  auto* retry = Merge({anna.host_leg, cleo.host_leg});
+  Check(linphone_conference_is_in(retry), "merging again works");
+  linphone_conference_terminate(retry);
+  Check(Eventually([] { return linphone_core_get_calls_nb(host) == 0; }), "ending hangs up every member");
+  linphone_conference_unref(retry);
+}
+
+void TestSameRemote() {
+  auto& anna = peers[0];
+  DialAndWait(anna);
+  auto* first = linphone_call_ref(anna.host_leg);
+  Dial(anna);
+  Check(sdk::HasSameRemote(first, anna.host_leg) && !sdk::HasSameRemote(first, peers[1].host_leg),
+        "two calls to one address are recognized");
+  linphone_call_unref(first);
+  HangUpAll();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2) Fail("usage: verify_local_conference <empty-work-directory>");
+  work = argv[1];
+  linphone_logging_service_set_log_level_mask(linphone_logging_service_get(),
+                                              std::getenv("VERBOSE") ? 0x3c : 0);
+  host = StartCore(kHostPort, "sip:host@127.0.0.1");
+  auto* callbacks = linphone_factory_create_core_cbs(linphone_factory_get());
+  linphone_core_cbs_set_call_state_changed(callbacks, &OnPeerCall);
+  for (auto& peer : peers) {
+    const std::string tone = work + "/" + peer.name + "-plays.wav";
+    peer.heard = work + "/" + peer.name + "-hears.wav";
+    WriteTone(tone, peer.tone);
+    peer.core = StartCore(peer.port, "sip:" + std::string(peer.name) + "@127.0.0.1");
+    linphone_core_set_use_files(peer.core, TRUE);
+    linphone_core_set_play_file(peer.core, tone.c_str());
+    linphone_core_set_record_file(peer.core, peer.heard.c_str());
+    linphone_core_add_callbacks(peer.core, callbacks);
+  }
+  Check(sdk::CreateLocalConference(host) == nullptr, "no conference without an account");
+  RegisterHost();
+  TestLeaveAndRejoin();
+  TestPartialMerge();
+  TestSameRemote();
+  for (auto& peer : peers) {
+    if (peer.host_leg) linphone_call_unref(peer.host_leg);
+    linphone_core_stop(peer.core);
+    linphone_core_unref(peer.core);
+  }
+  linphone_core_stop(host);
+  linphone_core_unref(host);
+  linphone_core_cbs_unref(callbacks);
+  std::puts("PASS: local conference leave, rejoin, membership and merge rollback with real SDK media.");
+  return 0;
+}

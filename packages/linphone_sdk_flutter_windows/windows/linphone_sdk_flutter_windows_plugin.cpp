@@ -6,6 +6,7 @@
 
 #include "include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h"
 #include "incoming_call_policy.h"
+#include "local_conference.h"
 
 #include <flutter/event_channel.h>
 #include <flutter/event_stream_handler_functions.h>
@@ -51,10 +52,18 @@ using CallParams = LinphonePtr<LinphoneCallParams, linphone_call_params_unref>;
 using CallRef = LinphonePtr<LinphoneCall, linphone_call_unref>;
 
 using Conference = LinphonePtr<LinphoneConference, linphone_conference_unref>;
-using ConferenceParams =
-    LinphonePtr<LinphoneConferenceParams, linphone_conference_params_unref>;
 
+using linphone_sdk_flutter::ConferenceHasRemote;
+using linphone_sdk_flutter::CreateLocalConference;
+using linphone_sdk_flutter::HasSameRemote;
 using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::JoinLocalMixer;
+using linphone_sdk_flutter::JoiningInterruptsRecording;
+using linphone_sdk_flutter::LeaveLocalMixer;
+using linphone_sdk_flutter::LocalConferenceSnapshot;
+using linphone_sdk_flutter::MergeCalls;
+using linphone_sdk_flutter::ReadLocalConference;
+using linphone_sdk_flutter::RemoveConferenceCall;
 using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 
 constexpr UINT kIterateIntervalMs = 20;
@@ -95,32 +104,6 @@ const char* ConferenceState(LinphoneConferenceState state) {
   }
 #undef MAP_STATE
   return nullptr;
-}
-
-bool SameRemote(const LinphoneCall* left, const LinphoneCall* right) {
-  const auto* a = linphone_call_get_remote_address(left);
-  const auto* b = linphone_call_get_remote_address(right);
-  return a && b && linphone_address_weak_equal(a, b);
-}
-
-int RemoveExactConferenceLeg(LinphoneConference* conference, LinphoneCall* call) {
-  // The pinned SDK's nondeprecated _2 takes a participant found by address,
-  // not its call session. _3 finds the participant via this exact call, and
-  // returns 1 on success, 0 on refusal, or -1 if it finds no such call.
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#elif defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-  const auto status = linphone_conference_remove_participant_3(conference, call);
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#elif defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
-  return status == 1 ? 0 : -1;
 }
 
 void AddRemoteIdentity(EncodableMap& value, const LinphoneCall* call) {
@@ -309,9 +292,7 @@ class Plugin final : public flutter::Plugin {
                      "callId", CallId(call), call);
               }
               if (conference_) {
-                Emit("conference",
-                     ConferenceState(linphone_conference_get_state(conference_.get())),
-                     "conferenceId", conference_id_);
+                ReportConference();
               }
               return nullptr;
             },
@@ -347,9 +328,9 @@ class Plugin final : public flutter::Plugin {
     if (plugin->delete_conference_after_iterate_) {
       plugin->conference_.reset();
       plugin->conference_id_.clear();
-      plugin->conference_legs_.clear();
       plugin->delete_conference_after_iterate_ = false;
     }
+    plugin->SyncConference();
     if (plugin->remove_account_after_iterate_ ||
         (plugin->unregister_deadline_ &&
          Clock::now() >= *plugin->unregister_deadline_)) {
@@ -404,7 +385,6 @@ class Plugin final : public flutter::Plugin {
       }
       plugin->call_ids_.erase(call);
       plugin->armed_recordings_.erase(call);
-      plugin->conference_legs_.erase(call);
     }
   }
 
@@ -412,8 +392,7 @@ class Plugin final : public flutter::Plugin {
                            LinphoneConferenceState state) {
     auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
     if (plugin && plugin->conference_.get() == conference) {
-      plugin->Emit("conference", ConferenceState(state), "conferenceId",
-                   plugin->conference_id_);
+      plugin->ReportConference(ConferenceState(state));
       // Release our reference after callbacks return, not while liblinphone
       // is still dispatching callbacks for this conference.
       if (state == LinphoneConferenceStateDeleted) {
@@ -423,15 +402,60 @@ class Plugin final : public flutter::Plugin {
   }
 
   void Emit(const char* kind, const char* state, const char* id_key = nullptr,
-            const std::string& id = {}, const LinphoneCall* call = nullptr) {
+            const std::string& id = {}, const LinphoneCall* call = nullptr,
+            const EncodableValue* snapshot = nullptr) {
     if (!sink_ || !state) return;
     EncodableMap value{
         {EncodableValue("kind"), EncodableValue(kind)},
         {EncodableValue("state"), EncodableValue(state)},
     };
     if (id_key) value.emplace(EncodableValue(id_key), EncodableValue(id));
-    if (call) AddRemoteIdentity(value, call);
+    if (call) {
+      AddRemoteIdentity(value, call);
+      if (conference_ && linphone_call_get_conference(call) == conference_.get()) {
+        value.emplace(EncodableValue("conferenceId"), EncodableValue(conference_id_));
+      }
+    }
+    if (snapshot) value.emplace(EncodableValue("conference"), *snapshot);
     sink_->Success(EncodableValue(value));
+  }
+
+  EncodableValue ConferenceValue(const LocalConferenceSnapshot& snapshot) {
+    const char* state = ConferenceState(snapshot.state);
+    EncodableList calls;
+    for (auto* call : snapshot.calls) calls.emplace_back(CallId(call));
+    return EncodableValue(EncodableMap{
+        {EncodableValue("id"), EncodableValue(conference_id_)},
+        {EncodableValue("state"), EncodableValue(state ? state : "Unknown")},
+        {EncodableValue("joined"), EncodableValue(snapshot.joined)},
+        {EncodableValue("callIds"), EncodableValue(calls)},
+    });
+  }
+
+  // `event` can name a failed operation that leaves the native conference
+  // state as it is; otherwise the event carries that state.
+  void ReportConference(const char* event = nullptr) {
+    if (!core_ || !conference_) return;
+    last_conference_ = ReadLocalConference(core_, conference_.get());
+    const auto value = ConferenceValue(last_conference_);
+    Emit("conference", event ? event : ConferenceState(last_conference_.state),
+         "conferenceId", conference_id_, nullptr, &value);
+  }
+
+  // Reports membership and joined changes, which have no SDK state callback.
+  void SyncConference() {
+    if (core_ && conference_ && !delete_conference_after_iterate_ &&
+        !(ReadLocalConference(core_, conference_.get()) == last_conference_)) {
+      ReportConference();
+    }
+  }
+
+  void GetConference(MethodResult& result) {
+    if (!core_ || !conference_ || delete_conference_after_iterate_) {
+      result.Success();
+      return;
+    }
+    result.Success(ConferenceValue(ReadLocalConference(core_, conference_.get())));
   }
 
   bool Start(MethodResult& result) {
@@ -519,7 +543,7 @@ class Plugin final : public flutter::Plugin {
     }
     conference_.reset();
     conference_id_.clear();
-    conference_legs_.clear();
+    last_conference_ = {};
     delete_conference_after_iterate_ = false;
     call_ids_.clear();
     hidden_calls_.clear();
@@ -585,6 +609,9 @@ class Plugin final : public flutter::Plugin {
                   ? "incoming" : "outgoing")},
       };
       AddRemoteIdentity(item, call);
+      if (conference_ && linphone_call_get_conference(call) == conference_.get()) {
+        item.emplace(EncodableValue("conferenceId"), EncodableValue(conference_id_));
+      }
       calls.emplace_back(std::move(item));
     }
     result.Success(EncodableValue(calls));
@@ -957,7 +984,7 @@ class Plugin final : public flutter::Plugin {
       auto* call = id ? LookupCall(*id) : nullptr;
       if (!call || !ReadyConferenceLeg(call) ||
           std::any_of(legs.begin(), legs.end(), [&](const auto& leg) {
-            return leg.get() == call || SameRemote(leg.get(), call);
+            return leg.get() == call || HasSameRemote(leg.get(), call);
           })) {
         result.Error("CALL_WRONG_STATE",
                      "Choose established standalone calls to distinct SIP participants, with no recording.");
@@ -965,56 +992,27 @@ class Plugin final : public flutter::Plugin {
       }
       legs.emplace_back(linphone_call_ref(call), linphone_call_unref);
     }
-    ConferenceParams params(linphone_core_create_conference_params_2(core_, nullptr),
-                            linphone_conference_params_unref);
-    if (!params) {
-      result.Error("SDK_REJECTED", "Liblinphone could not prepare a local conference.");
+    if (JoiningInterruptsRecording(core_)) {
+      result.Error("RECORDING_ACTIVE", "Stop recording the current call before merging.");
       return;
     }
-    linphone_conference_params_enable_video(params.get(), FALSE);
-    linphone_conference_params_enable_audio(params.get(), TRUE);
-    linphone_conference_params_enable_local_participant(params.get(), TRUE);
-    // Keep the local mixer alive when it temporarily has one remote leg.
-    linphone_conference_params_enable_one_participant_conference(params.get(), TRUE);
-    conference_.reset(linphone_core_create_conference_with_params(core_, params.get()));
+    conference_.reset(CreateLocalConference(core_));
     if (!conference_) {
       result.Error("SDK_REJECTED", "Liblinphone could not create a local conference.");
       return;
     }
     conference_id_ = std::to_string(++next_id_);
-    std::size_t added = 0;
-    for (const auto& leg : legs) {
-      if (linphone_conference_add_participant(conference_.get(), leg.get()) != 0) {
-        if (added == 0) {
-          linphone_conference_terminate(conference_.get());
-          result.Error("SDK_REJECTED", "Liblinphone did not add any call to the conference.");
-        } else {
-          // Do not terminate healthy call legs as an implicit rollback.
-          Emit("conference", "Partial", "conferenceId", conference_id_);
-          result.Error("CONFERENCE_PARTIAL",
-                       "Liblinphone accepted only part of the conference.",
-                       EncodableValue(EncodableMap{
-                           {EncodableValue("conferenceId"), EncodableValue(conference_id_)},
-                       }));
-        }
-        return;
+    std::vector<LinphoneCall*> selected;
+    for (const auto& leg : legs) selected.push_back(leg.get());
+    if (!MergeCalls(conference_.get(), selected)) {
+      // Keep the ID of a mixer that still has calls visible to the app.
+      if (!ReadLocalConference(core_, conference_.get()).calls.empty()) {
+        ReportConference("RollbackFailed");
       }
-      if (!TerminalCall(linphone_call_get_state(leg.get()))) {
-        conference_legs_.insert(leg.get());
-      }
-      ++added;
-    }
-    if (!linphone_conference_is_in(conference_.get()) &&
-        linphone_conference_enter(conference_.get()) != 0) {
-      Emit("conference", "Partial", "conferenceId", conference_id_);
-      result.Error("CONFERENCE_PARTIAL", "The local audio endpoint could not join.",
-                   EncodableValue(EncodableMap{
-                       {EncodableValue("conferenceId"), EncodableValue(conference_id_)},
-                   }));
+      result.Error("SDK_REJECTED", "Liblinphone could not merge all selected calls.");
       return;
     }
-    Emit("conference", ConferenceState(linphone_conference_get_state(conference_.get())),
-         "conferenceId", conference_id_);
+    SyncConference();
     result.Success(EncodableValue(conference_id_));
   }
 
@@ -1027,34 +1025,50 @@ class Plugin final : public flutter::Plugin {
       result.Error("CONFERENCE_NOT_FOUND", "The managed conference is not active.");
       return;
     }
-    int status = -1;
+    auto* conference = conference_.get();
+    if (method != "endConference" && method != "removeConferenceCall" &&
+        linphone_conference_get_state(conference) != LinphoneConferenceStateCreated) {
+      result.Error("CONFERENCE_WRONG_STATE", "The managed conference is not active.");
+      return;
+    }
+    bool accepted = false;
     if (method == "endConference") {
-      status = linphone_conference_terminate(conference_.get());
+      accepted = linphone_conference_terminate(conference) == 0;
+    } else if (method == "leaveConference") {
+      accepted = LeaveLocalMixer(conference);
+    } else if (method == "rejoinConference") {
+      if (!linphone_conference_is_in(conference) && JoiningInterruptsRecording(core_)) {
+        result.Error("RECORDING_ACTIVE", "Stop recording the current call before rejoining.");
+        return;
+      }
+      accepted = JoinLocalMixer(conference);
     } else {
       auto* call = RequireCall(args, result);
       if (!call) return;
       if (method == "addConferenceCall") {
-        if (!ReadyConferenceLeg(call) ||
-            std::any_of(conference_legs_.begin(), conference_legs_.end(),
-                        [&](auto* leg) { return SameRemote(leg, call); })) {
+        if (!ReadyConferenceLeg(call) || ConferenceHasRemote(core_, conference, call)) {
           result.Error("CALL_WRONG_STATE", "Choose a new established standalone participant with no recording.");
           return;
         }
-        CallRef leg(linphone_call_ref(call), linphone_call_unref);
-        status = linphone_conference_add_participant(conference_.get(), leg.get());
-        if (status == 0 && !TerminalCall(linphone_call_get_state(leg.get()))) {
-          conference_legs_.insert(leg.get());
+        if (JoiningInterruptsRecording(core_)) {
+          result.Error("RECORDING_ACTIVE", "Stop recording the current call before merging.");
+          return;
         }
+        CallRef leg(linphone_call_ref(call), linphone_call_unref);
+        accepted = linphone_conference_add_participant(conference, leg.get()) == 0;
+        // The SDK joins the local user for a running leg but not for a held
+        // one. The snapshot shows it when another call blocks the audio.
+        if (accepted) JoinLocalMixer(conference);
       } else {
-        if (linphone_call_get_conference(call) != conference_.get()) {
+        if (linphone_call_get_conference(call) != conference) {
           result.Error("CALL_NOT_IN_CONFERENCE", "The call is not part of this conference.");
           return;
         }
-        status = RemoveExactConferenceLeg(conference_.get(), call);
-        if (status == 0) conference_legs_.erase(call);
+        accepted = RemoveConferenceCall(conference, call);
       }
     }
-    if (status == 0) result.Success();
+    SyncConference();
+    if (accepted) result.Success();
     else result.Error("SDK_REJECTED", "Liblinphone rejected the conference operation.");
   }
 
@@ -1126,6 +1140,7 @@ class Plugin final : public flutter::Plugin {
           EncodableValue("multiCall"), EncodableValue("recording"),
           EncodableValue("doNotDisturb"), EncodableValue("conference"),
           EncodableValue("audioDevices"), EncodableValue("transfer"),
+          EncodableValue("conferencePresence"),
       }));
     } else if (method == "getCalls") {
       GetCalls(result);
@@ -1151,8 +1166,11 @@ class Plugin final : public flutter::Plugin {
     } else if (method == "createConference") {
       CreateConference(call, result);
     } else if (method == "addConferenceCall" || method == "removeConferenceCall" ||
+               method == "leaveConference" || method == "rejoinConference" ||
                method == "endConference") {
       ConferenceCommand(method, call, result);
+    } else if (method == "getConference") {
+      GetConference(result);
     } else if (method == "getAudioDevices" || method == "setAudioDevices") {
       AudioDevices(method, call, result);
     } else if (method == "shutdown") {
@@ -1227,7 +1245,7 @@ class Plugin final : public flutter::Plugin {
   std::optional<std::string> saved_ring_;
   Conference conference_{nullptr, linphone_conference_unref};
   std::string conference_id_;
-  std::set<LinphoneCall*> conference_legs_;
+  LocalConferenceSnapshot last_conference_;
   bool delete_conference_after_iterate_ = false;
   Account account_{nullptr, linphone_account_unref};
   AuthInfo auth_{nullptr, linphone_auth_info_unref};

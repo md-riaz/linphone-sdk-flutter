@@ -155,6 +155,8 @@ class _CallStatus extends StatelessWidget {
         'On hold by the other party',
       SipCallPhase.held => 'On hold',
       SipCallPhase.resuming => 'Resuming',
+      SipCallPhase.mediaRunning when controller.hasLeft(call) =>
+        'Conference · you left',
       SipCallPhase.mediaRunning when call.conferenceId != null => 'Conference',
       SipCallPhase.mediaRunning => null,
       _ => call.state,
@@ -283,6 +285,7 @@ class _Controls extends StatelessWidget {
     final resumable = controller.canResume(call);
     final recording = controller.isRecording(call.id);
     final inConference = call.conferenceId != null;
+    final left = controller.hasLeft(call);
     return Column(
       spacing: 28,
       children: [
@@ -347,6 +350,19 @@ class _Controls extends StatelessWidget {
                     ? controller.merge
                     : null,
               ),
+            if (inConference &&
+                call.conferenceId == controller.conference?.id &&
+                controller.supports(SipCapability.conferencePresence))
+              _CallButton(
+                label: left ? 'Rejoin' : 'Leave',
+                icon: left ? Icons.headset : Icons.headset_off,
+                active: left,
+                onPressed: idle
+                    ? (left
+                          ? controller.rejoinConference
+                          : controller.leaveConference)
+                    : null,
+              ),
             if (controller.supports(SipCapability.recording))
               _CallButton(
                 label: recording ? 'Stop' : 'Record',
@@ -398,6 +414,7 @@ class _OtherCall extends StatelessWidget {
         SipCallPhase.held when controller.canResume(call) =>
           'On hold · Tap to switch',
         SipCallPhase.held => 'On hold',
+        _ when controller.hasLeft(call) => 'In conference · you left',
         _ when call.conferenceId != null => 'In conference',
         SipCallPhase.outgoing => 'Calling',
         _ => 'Tap to select',

@@ -47,7 +47,8 @@ mean a microphone is present or allowed.
 ## Features and behavior
 
 The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `audioDevices` and `transfer`. It
+`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
+`audioDevices` and `transfer`. It
 allows one account, eight concurrent calls and one local conference.
 
 - The SDK configuration is held in memory, so credentials are not written to a
@@ -55,6 +56,7 @@ allows one account, eight concurrent calls and one local conference.
 - After `unregister()`, the credentials are kept until the SDK reports a result,
   for up to eight seconds. A timeout is not reported as a successful unregister.
 - Every call merged into a conference must have a different remote SIP address.
+- A conference stays when one remote call is left.
 - The SDK checks the registrar's TLS certificate and hostname. TLS protects
   signalling, not media.
 

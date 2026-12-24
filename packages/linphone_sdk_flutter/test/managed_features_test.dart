@@ -31,6 +31,7 @@ void main() {
         'getManagedCapabilities' => [
           'multiCall',
           'conference',
+          'conferencePresence',
           'futureVendorOnly',
         ],
         'dialCall' => first.value,
@@ -63,6 +64,7 @@ void main() {
     expect(await sip.getManagedCapabilities(), {
       SipCapability.multiCall,
       SipCapability.conference,
+      SipCapability.conferencePresence,
     });
     expect(
       await sip.dialCall(
@@ -85,6 +87,9 @@ void main() {
     await sip.addConferenceCall(mixer, second);
     await sip.removeConferenceCall(mixer, first);
     await sip.endConference(mixer);
+    await sip.leaveConference(mixer);
+    await sip.rejoinConference(mixer);
+    expect(await sip.getConference(), isNull);
     await sip.hangUpCall(first);
     await sip.setAudioDevices(outputId: const SipAudioDeviceId('usb'));
     expect(commands.map((entry) => [entry.method, entry.arguments]), [
@@ -155,6 +160,15 @@ void main() {
         {'conferenceId': 'm1'},
       ],
       [
+        'leaveConference',
+        {'conferenceId': 'm1'},
+      ],
+      [
+        'rejoinConference',
+        {'conferenceId': 'm1'},
+      ],
+      ['getConference', null],
+      [
         'hangUpCall',
         {'callId': 'c1'},
       ],
@@ -201,6 +215,83 @@ void main() {
     },
   );
 
+  const snapshot = <String, Object?>{
+    'id': 'm1',
+    'state': 'Created',
+    'joined': false,
+    'callIds': ['c1', 'c2'],
+  };
+  final malformedSnapshots = <Object>[
+    'm1',
+    {...snapshot, 'id': ''},
+    {...snapshot, 'state': null},
+    {...snapshot, 'joined': 1},
+    {...snapshot}..remove('callIds'),
+    {
+      ...snapshot,
+      'callIds': ['c1', ''],
+    },
+  ];
+
+  Future<void> sendConferenceEvent([Object? conference]) async {
+    await Future<void>.delayed(Duration.zero);
+    await messenger.handlePlatformMessage(
+      events.name,
+      const StandardMethodCodec().encodeSuccessEnvelope({
+        'kind': 'conference',
+        'state': 'Created',
+        'conferenceId': 'm1',
+        'conference': ?conference,
+      }),
+      (_) {},
+    );
+  }
+
+  test('getConference decodes a read-only membership snapshot', () async {
+    messenger.setMockMethodCallHandler(methods, (_) async => snapshot);
+    final conference = (await sip.getConference())!;
+    expect(conference.id, mixer);
+    expect(conference.state, 'Created');
+    expect(conference.phase, SipConferencePhase.active);
+    expect(conference.joined, isFalse);
+    expect(conference.callIds, [first, second]);
+    expect(() => conference.callIds.add(first), throwsUnsupportedError);
+  });
+
+  test('conference events carry the membership snapshot', () async {
+    final event = sip.events.first;
+    await sendConferenceEvent(snapshot);
+    final received = await event;
+    expect(received.kind, SipEventKind.conference);
+    expect(received.conferenceId, mixer);
+    expect(received.conference?.id, mixer);
+    expect(received.conference?.joined, isFalse);
+    expect(received.conference?.callIds, [first, second]);
+  });
+
+  test('conference events from older adapters have no snapshot', () async {
+    final event = sip.events.first;
+    await sendConferenceEvent();
+    final received = await event;
+    expect(received.conferencePhase, SipConferencePhase.active);
+    expect(received.conference, isNull);
+  });
+
+  test('malformed conference snapshots are format errors', () async {
+    for (final malformed in malformedSnapshots) {
+      messenger.setMockMethodCallHandler(methods, (_) async => malformed);
+      await expectLater(
+        sip.getConference(),
+        throwsFormatException,
+        reason: '$malformed',
+      );
+    }
+    final event = sip.events.first;
+    final expectation = expectLater(event, throwsFormatException);
+    await sendConferenceEvent(malformedSnapshots.last);
+    await expectation;
+  });
+
   test('incoming early media remains an actionable incoming phase', () {
     const event = SipEvent(
       SipEventKind.call,
@@ -228,6 +319,9 @@ void main() {
         throwsArgumentError,
       );
       await expectLater(sip.setAudioDevices(), throwsArgumentError);
+      const blank = SipConferenceId('  ');
+      await expectLater(sip.leaveConference(blank), throwsArgumentError);
+      await expectLater(sip.rejoinConference(blank), throwsArgumentError);
       expect(commands, isEmpty);
     },
   );
@@ -239,6 +333,10 @@ void main() {
       expect(await sip.getManagedCapabilities(), isEmpty);
       await expectLater(
         sip.createConference([first, second]),
+        throwsA(isA<MissingPluginException>()),
+      );
+      await expectLater(
+        sip.getConference(),
         throwsA(isA<MissingPluginException>()),
       );
     },

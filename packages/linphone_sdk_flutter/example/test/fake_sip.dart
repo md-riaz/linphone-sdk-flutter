@@ -31,6 +31,12 @@ class FakeSip {
   bool microphone = true;
   bool acceptPassword = true;
   bool confirmHold = true;
+
+  /// False imitates an adapter without `conferencePresence`.
+  bool presence = true;
+
+  /// Whether the local user is in the conference.
+  bool joined = false;
   bool _account = false;
   int _nextId = 0;
 
@@ -51,8 +57,41 @@ class FakeSip {
   Future<void> setState(String id, String state) async {
     final call = calls[id]!..['state'] = state;
     final event = {...call, 'kind': 'call', 'callId': id};
-    if (const {'End', 'Error'}.contains(state)) calls.remove(id);
+    final ended = const {'End', 'Error'}.contains(state);
+    if (ended) calls.remove(id);
     await emit(event);
+    // A conference stays with one member and ends with the last one.
+    if (ended && call['conferenceId'] != null) await _conferenceChanged();
+  }
+
+  List<String> get _members => [
+    for (final entry in calls.entries)
+      if (entry.value['conferenceId'] != null) entry.key,
+  ];
+
+  Map<String, Object?> _conference(String state) => {
+    'id': 'room',
+    'state': state,
+    'joined': joined,
+    'callIds': _members,
+  };
+
+  Future<void> _conferenceChanged() async {
+    final state = _members.isEmpty ? 'Deleted' : 'Created';
+    if (_members.isEmpty) joined = false;
+    await emit({
+      'kind': 'conference',
+      'state': state,
+      'conferenceId': 'room',
+      if (presence) 'conference': _conference(state),
+    });
+  }
+
+  /// Another call takes the audio, so the SDK leaves the conference itself.
+  Future<void> _takeAudio() async {
+    if (!joined) return;
+    joined = false;
+    await _conferenceChanged();
   }
 
   Future<String> receive(String uri, {String? name}) async {
@@ -92,6 +131,7 @@ class FakeSip {
           'conference',
           'audioDevices',
           'transfer',
+          if (presence) 'conferencePresence',
         ];
       case 'register':
         // The Apple adapters refuse a second account in one session.
@@ -103,6 +143,7 @@ class FakeSip {
         await registration('Cleared');
       case 'shutdown':
         _account = false;
+        joined = false;
         calls.clear();
       case 'requestMicrophonePermission':
         return microphone;
@@ -111,26 +152,49 @@ class FakeSip {
           for (final call in calls.values) {...call},
         ];
       case 'dialCall':
+        await _takeAudio();
         final id = _add('outgoing', arguments['uri'] as String);
         await setState(id, 'OutgoingProgress');
         return id;
       case 'answerCall':
+        await _takeAudio();
         await connect(id!);
       case 'rejectCall' || 'hangUpCall':
         await setState(id!, 'End');
       case 'holdCall':
         if (confirmHold) await setState(id!, 'Paused');
       case 'resumeCall':
+        await _takeAudio();
         await setState(id!, 'StreamsRunning');
       case 'startRecording':
         await emit({'kind': 'recording', 'state': 'Started', 'callId': id});
       case 'stopRecording':
         await emit({'kind': 'recording', 'state': 'Stopped', 'callId': id});
+      case 'leaveConference':
+        joined = false;
+        await _conferenceChanged();
+      case 'rejoinConference':
+        for (final entry in [...calls.entries]) {
+          if (entry.value['conferenceId'] == null &&
+              entry.value['state'] == 'StreamsRunning') {
+            await setState(entry.key, 'Paused');
+          }
+        }
+        joined = true;
+        await _conferenceChanged();
+      case 'getConference':
+        return _members.isEmpty ? null : _conference('Created');
+      case 'removeConferenceCall':
+        calls[id]!.remove('conferenceId');
+        await setState(id!, 'Paused');
+        await _conferenceChanged();
       case 'createConference':
+        joined = true;
         for (final id in arguments['callIds'] as List) {
           calls[id]!['conferenceId'] = 'room';
           await setState(id as String, 'StreamsRunning');
         }
+        await _conferenceChanged();
         return 'room';
       case 'getAudioDevices':
         return [

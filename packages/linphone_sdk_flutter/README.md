@@ -23,7 +23,8 @@ endorsed by Belledonne Communications.
 - Outgoing and incoming audio calls, up to eight at a time
 - Hold, resume, reject, microphone mute and DTMF
 - Blind and attended transfer
-- Local audio conference mixed on the device
+- Local audio conference mixed on the device, which the local user can leave
+  and rejoin (leave and rejoin are not in `5.5.49-rc.3` or earlier)
 - WAV recording of individual calls
 - Audio input and output selection
 - Do not disturb for new incoming calls
@@ -136,6 +137,9 @@ shows raw SDK states and errors for testing.
 - TLS protects signalling, not media. The managed API has no setting to require
   SRTP or ZRTP, and none for STUN, TURN or codecs.
 - Conference mixes cannot be recorded; record individual calls instead.
+- Calls in one conference need different remote SIP addresses.
+- A conference stays when one remote call is left. In `5.5.49-rc.3` and earlier,
+  Android, iOS, macOS and Linux turn it back into a normal call.
 - Call history, credential storage and recording storage belong to your app.
 
 ## Documentation

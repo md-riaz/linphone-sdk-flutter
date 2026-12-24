@@ -206,6 +206,84 @@ void main() {
     expect(sip.canMerge, isFalse);
   });
 
+  Future<void> startConference() async {
+    await signIn();
+    await talkTo('101');
+    await talkTo('102');
+    await sip.merge();
+    await pumpEventQueue();
+  }
+
+  test('the user can leave a conference and rejoin it', () async {
+    await startConference();
+    expect(sip.conferenceJoined, isTrue);
+    await sip.leaveConference();
+    await pumpEventQueue();
+    expect(sip.inConference, isTrue);
+    expect(sip.conferenceJoined, isFalse);
+    expect(sip.conference!.callIds, hasLength(2));
+    expect(sip.calls.every(sip.hasLeft), isTrue);
+    expect(native.methods, isNot(contains('hangUpCall')));
+
+    await sip.rejoinConference();
+    await pumpEventQueue();
+    expect(native.argumentsOf('rejoinConference'), {'conferenceId': 'room'});
+    expect(sip.conferenceJoined, isTrue);
+  });
+
+  test('a new call takes the user out until they rejoin', () async {
+    await startConference();
+    await talkTo('103');
+    expect(native.methods, isNot(contains('leaveConference')));
+    expect(sip.conferenceJoined, isFalse);
+    await sip.rejoinConference();
+    await pumpEventQueue();
+    expect(sip.conferenceJoined, isTrue);
+    expect(callWith('103').phase, SipCallPhase.held);
+  });
+
+  test('a conference stays with one call until that call ends', () async {
+    await startConference();
+    await sip.hangUp(callWith('101'));
+    await pumpEventQueue();
+    expect(sip.inConference, isTrue);
+    expect(sip.conference!.callIds, [callWith('102').id]);
+    await sip.hangUp(callWith('102'));
+    await pumpEventQueue();
+    expect(sip.inConference, isFalse);
+    expect(sip.conference, isNull);
+  });
+
+  test('a failed change keeps the conference', () async {
+    await startConference();
+    await native.emit({
+      'kind': 'conference',
+      'state': 'RollbackFailed',
+      'conferenceId': 'room',
+      'conference': {
+        'id': 'room',
+        'state': 'RollbackFailed',
+        'joined': true,
+        'callIds': ['call-1'],
+      },
+    });
+    await pumpEventQueue();
+    expect(sip.inConference, isTrue);
+    expect(messages, ['The conference could not be changed.']);
+  });
+
+  test('a conference works by ID without presence support', () async {
+    native.presence = false;
+    sip.dispose();
+    sip = SipController();
+    await sip.start();
+    await startConference();
+    expect(sip.conferenceId, const SipConferenceId('room'));
+    expect(sip.conference, isNull);
+    expect(sip.conferenceJoined, isTrue);
+    expect(native.methods, isNot(contains('getConference')));
+  });
+
   test('an SDK error is reported and does not block later actions', () async {
     await signIn();
     final call = await talkTo('101');

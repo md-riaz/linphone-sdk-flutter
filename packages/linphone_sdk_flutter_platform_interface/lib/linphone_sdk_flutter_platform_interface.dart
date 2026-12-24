@@ -19,6 +19,7 @@ final class SipEvent {
     this.conferenceId,
     this.remoteUri,
     this.remoteDisplayName,
+    this.conference,
   });
   final SipEventKind kind;
 
@@ -29,6 +30,12 @@ final class SipEvent {
   final SipConferenceId? conferenceId;
   final Uri? remoteUri;
   final String? remoteDisplayName;
+
+  /// Conference snapshot taken with a conference event.
+  ///
+  /// Null for other events and for adapters without
+  /// [SipCapability.conferencePresence].
+  final SipConference? conference;
 
   SipCallPhase? get callPhase =>
       kind == SipEventKind.call ? SipCallPhase.fromNative(state) : null;
@@ -114,6 +121,12 @@ abstract class LinphonePlatform extends PlatformInterface {
   ) => throw UnimplementedError('removeConferenceCall');
   Future<void> endConference(SipConferenceId conferenceId) =>
       throw UnimplementedError('endConference');
+  Future<void> leaveConference(SipConferenceId conferenceId) =>
+      throw UnimplementedError('leaveConference');
+  Future<void> rejoinConference(SipConferenceId conferenceId) =>
+      throw UnimplementedError('rejoinConference');
+  Future<SipConference?> getConference() =>
+      throw UnimplementedError('getConference');
   Future<List<SipAudioDevice>> getAudioDevices() =>
       throw UnimplementedError('getAudioDevices');
   Future<void> setAudioDevices({
@@ -163,6 +176,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
         raw['remoteDisplayName'],
         'remoteDisplayName',
       ),
+      conference: _optionalConference(raw['conference']),
     );
   }
 
@@ -223,6 +237,24 @@ final class MethodChannelLinphone extends LinphonePlatform {
   static Uri? _remoteUri(Object? value) {
     final text = _optionalIdentity(value, 'remoteUri');
     return text == null ? null : Uri.tryParse(text);
+  }
+
+  static SipConference? _optionalConference(Object? value) {
+    if (value == null) return null;
+    final conference = _object(value);
+    final joined = conference['joined'];
+    final callIds = conference['callIds'];
+    if (joined is! bool || callIds is! List<Object?>) {
+      throw const FormatException('Invalid native conference snapshot.');
+    }
+    return SipConference(
+      id: SipConferenceId(_text(conference['id'], 'id')),
+      state: _text(conference['state'], 'state'),
+      joined: joined,
+      callIds: List.unmodifiable(
+        callIds.map((id) => SipCallId(_text(id, 'callIds'))),
+      ),
+    );
   }
 
   static Map<Object?, Object?> _object(Object? value) {
@@ -355,6 +387,20 @@ final class MethodChannelLinphone extends LinphonePlatform {
       _methods.invokeMethod<void>('endConference', {
         'conferenceId': conferenceId.value,
       });
+  @override
+  Future<void> leaveConference(SipConferenceId conferenceId) =>
+      _methods.invokeMethod<void>('leaveConference', {
+        'conferenceId': conferenceId.value,
+      });
+  @override
+  Future<void> rejoinConference(SipConferenceId conferenceId) =>
+      _methods.invokeMethod<void>('rejoinConference', {
+        'conferenceId': conferenceId.value,
+      });
+  @override
+  Future<SipConference?> getConference() async => _optionalConference(
+    await _methods.invokeMethod<Object?>('getConference'),
+  );
   @override
   Future<List<SipAudioDevice>> getAudioDevices() async => List.unmodifiable(
     (await _list('getAudioDevices')).map((value) {
