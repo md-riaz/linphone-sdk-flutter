@@ -39,6 +39,7 @@ into your app together with [`lib/sip_address.dart`](lib/sip_address.dart).
 | Send DTMF, mute and select audio devices | `sendDtmf`, `toggleMute`, `selectOutput` |
 | Transfer a call | `transfer`, `transferTo` |
 | Merge calls into a conference | `merge`, `removeFromConference` |
+| Leave a conference and rejoin it | `leaveConference`, `rejoinConference` |
 | Record a call | `_newRecordingPath`, `toggleRecording` |
 
 | Path | Contents |

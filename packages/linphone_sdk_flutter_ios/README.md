@@ -33,7 +33,8 @@ foreground only.
 ## Features and behavior
 
 The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `audioDevices` and `transfer`. It
+`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
+`audioDevices` and `transfer`. It
 allows one account, eight concurrent calls and one local conference, owned by a
 single Flutter engine.
 
@@ -42,6 +43,9 @@ single Flutter engine.
 - After `unregister()`, the credentials are kept until the SDK reports a result,
   for up to six seconds. The adapter does not invent a `Cleared` event.
 - TLS protects signalling, not media.
+- Calls in one conference need different remote SIP addresses.
+- A conference stays when one remote call is left. Earlier releases turned that
+  call back into a normal call.
 
 There is no video, PushKit, CallKit or background call delivery.
 

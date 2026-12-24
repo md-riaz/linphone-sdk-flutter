@@ -48,7 +48,8 @@ it in System Settings > Privacy & Security > Microphone.
 ## Features and behavior
 
 The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `audioDevices` and `transfer`. It
+`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
+`audioDevices` and `transfer`. It
 allows one account, eight concurrent calls and one local conference, owned by a
 single Flutter engine.
 
@@ -56,6 +57,9 @@ single Flutter engine.
   configuration file.
 - For TLS, the certificate must be trusted and match the registrar hostname.
 - TLS protects signalling, not media.
+- Calls in one conference need different remote SIP addresses.
+- A conference stays when one remote call is left. Earlier releases turned that
+  call back into a normal call.
 
 There is no video or background call delivery.
 

@@ -59,6 +59,18 @@ and end. Confirm selected participants can hear one another and failed merges
 do not silently disconnect unrelated calls. Conference-mix recording is
 outside this contract.
 
+Check leaving and rejoining with a conference of at least two independent SIP
+endpoints. The [Linux loopback test](../packages/linphone_sdk_flutter_linux/README.md#local-conference-media-test)
+covers the SDK behavior with virtual audio; it does not replace these checks.
+
+| Check | Expected result |
+|---|---|
+| Leave the conference | `joined` is false; the remote endpoints stay connected and hear each other but not the local user; no call is held or ended |
+| Rejoin | `joined` is true and speech reaches all endpoints in both directions |
+| Consultation: leave, dial, end the call or let it fail, rejoin | The conference calls hear neither side of the consultation; the conference is intact after rejoining |
+| Third leg: merge the consultation call with `addConferenceCall` | The local user is rejoined and all three remote endpoints hear one another |
+| One remaining leg: remove or hang up calls until one is left | The conference stays with that call in `callIds` and two-way audio while joined; ending the conference or hanging up that call ends it |
+
 Exercise the app using `LinphoneSdk` only. No Dart timer, raw handle, or manual
 `iterate()` is part of this test. Extra SDK features such as push and video
 need separate test coverage before being advertised. If comparing call sound

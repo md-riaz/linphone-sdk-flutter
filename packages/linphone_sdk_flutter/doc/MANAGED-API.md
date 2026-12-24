@@ -19,9 +19,10 @@ the same managed session.
 control only when the matching capability is present, then still validate
 the relevant call or device state. The returned capability means the adapter
 advertises the contract; it does **not** mean a hardware/media test passed.
-All five adapters in `5.5.49-rc.3` report all six capabilities. An adapter
-that supports only basic calling may report an empty set. A missing capability must not be silently treated as a successful
-unused operation.
+All five adapters report all seven capabilities; `5.5.49-rc.3` and earlier
+releases do not have `conferencePresence`. An adapter that supports only basic
+calling may report an empty set. A missing capability must not be silently
+treated as a successful unused operation.
 
 | Capability | Advertised operation group |
 |---|---|
@@ -29,6 +30,7 @@ unused operation.
 | `SipCapability.recording` | Prepare a unique per-call destination, then explicitly start/stop call recording |
 | `SipCapability.doNotDisturb` | Decline new inbound calls without ending current calls |
 | `SipCapability.conference` | Create a local conference from existing calls; add, remove and end |
+| `SipCapability.conferencePresence` | Leave and rejoin the local conference; read a membership snapshot |
 | `SipCapability.audioDevices` | List input/output-capable native devices and apply supported selections |
 | `SipCapability.transfer` | Request blind transfer to a SIP URI or attended transfer to another live call |
 
@@ -58,15 +60,21 @@ or media is audible.
 
 `SipEvent` carries a typed `kind` (`registration`, `call`, `conference` or
 `recording`), the native `state` name, optional `callId` and `conferenceId`
-values, and optional `remoteUri` (`Uri`) or `remoteDisplayName` for UI. The
-getters `registrationPhase`, `callPhase`, `conferencePhase` and `recordingPhase`
-map the native state to a typed phase; each is null for other event kinds. Treat remote identity as untrusted display data
-and always use typed IDs to target operations.
+values, and optional `remoteUri` (`Uri`) or `remoteDisplayName` for UI.
+Conference events also carry a `SipConference` snapshot in
+`SipEvent.conference` when the adapter reports `conferencePresence`. The
+getters `registrationPhase`, `callPhase`, `conferencePhase` and
+`recordingPhase` map the native state to a typed phase; each is null for other
+event kinds. Treat remote identity as untrusted display data and always use
+typed IDs to target operations.
 Use the typed phase when available and keep a safe UI fallback for future
 SDK states. Registration reports states such as `Ok` or `Failed`;
 `IncomingReceived` is not an answered call; `StreamsRunning` means native
 media setup, not a guarantee of two-way sound. Conference and recording
 events are adapter-specific evidence until the device tests confirm them.
+An adapter also emits a conference event with an unchanged state (usually
+`Created`) when only the membership or `joined` changes, so treat repeated
+active events as updates.
 Use a fresh `getCalls()` snapshot to reconcile the current live-call UI
 after resume or an ambiguous transition. Do not store transient IDs as
 persistent recording or history identifiers.
@@ -98,12 +106,39 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | `startRecording(SipCallId callId, SipRecordingPath filePath)` | Start recording after media is available. Use the same writable path prepared on this call and never overwrite an existing file. |
 | `stopRecording(callId)` → `Future<void>` | Request recording stop; confirm the final file with app storage/playback code. |
 | `createConference(List<SipCallId> callIds)` → `Future<SipConferenceId>` | Create a local conference from at least two eligible, distinct call IDs. |
-| `addConferenceCall(conferenceId, callId)`, `removeConferenceCall(conferenceId, callId)` | Change membership of an existing local conference. Reconcile affected call states after the request. |
-| `endConference(conferenceId)` | Terminate the local conference. Confirm subsequent call/conference events before clearing the UI. |
+| `addConferenceCall(conferenceId, callId)`, `removeConferenceCall(conferenceId, callId)` | Change membership of an existing local conference. Removing does not hang up: that call becomes a standalone held call. Adding also rejoins a user who has left. Reconcile affected call states after the request. |
+| `endConference(conferenceId)` | Terminate the local conference and hang up every call in it. Confirm subsequent call/conference events before clearing the UI. |
+| `leaveConference(conferenceId)` | Take the local microphone and speaker out of the mix. Remote calls stay connected and hear each other; none is held or ended. |
+| `rejoinConference(conferenceId)` | Put the local user back into the mix. A running standalone call is held first. |
+| `getConference()` → `Future<SipConference?>` | The current local conference, or null when there is none. `SipConference` has `id`, native `state`, `phase`, `joined` and `callIds`. |
 
 The compatibility calls `dial(uri)`, `answer()` and `hangUp()` remain for a
 single-call client. To build a multi-call UI, consistently use the ID-based
 methods rather than invoking compatibility calls to pick an implicit leg.
+
+## Leaving and rejoining a conference
+
+These operations require `SipCapability.conferencePresence`. The SDK also
+leaves by itself when another call takes the audio (dialing, answering or
+resuming a standalone call), which clears `joined`. `rejoinConference` fails
+while another call is still being set up, and is refused while the current
+standalone call is recording.
+
+To consult someone during a conference, call `leaveConference`, then
+`dialCall`. When that call fails or ends, call `rejoinConference`, or merge the
+call with `addConferenceCall`, which also rejoins. The app decides what its
+consultation UI does.
+
+A conference survives with one remaining remote call until the app ends it,
+removes that call or that call hangs up. This is a behavior change: earlier
+releases on Android, iOS, macOS and Linux turned the last call back into a
+normal call.
+
+If `createConference` fails part-way, calls already merged are taken out again
+and stay connected as standalone calls, normally held. The SDK may already have
+queued a resume, so read their state from the following call events. If that cannot be undone, a conference event
+with state `RollbackFailed` (phase `failed`) carries the snapshot of what is
+still merged.
 
 ## Limits and platform differences
 
@@ -111,7 +146,7 @@ methods rather than invoking compatibility calls to pick an implicit leg.
 - `dial(uri)` fails while another call is live; use `dialCall` for a second call.
 - Stop a recording before you hold, transfer or merge the call.
 - Hold and resume apply to standalone calls, not to conference participants.
-- Windows requires each call in a conference to have a different remote address.
+- Calls in one conference need different remote SIP addresses.
 - Do not disturb declines with a "busy" reason on iOS, macOS, Windows and Linux,
   and with a "do not disturb" reason on Android. Apply the setting again after
   `shutdown()`.

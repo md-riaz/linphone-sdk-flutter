@@ -57,12 +57,16 @@ locally.
 ## Features and behavior
 
 The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `audioDevices` and `transfer`. It
+`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
+`audioDevices` and `transfer`. It
 allows one account, eight concurrent calls and one local conference.
 
 - The SDK configuration is held in memory, and push is disabled. Events and
   errors on the Flutter channels do not include credentials.
 - The registrar is also used as the outbound proxy.
+- Calls in one conference need different remote SIP addresses.
+- A conference stays when one remote call is left. Earlier releases turned that
+  call back into a normal call.
 - After `unregister()`, a `None` state means the local account is gone, not that
   the server confirmed it. A new account is refused while the previous one is
   still unregistering, for up to eight seconds.

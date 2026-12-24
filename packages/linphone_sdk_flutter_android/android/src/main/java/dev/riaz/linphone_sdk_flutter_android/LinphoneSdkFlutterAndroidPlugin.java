@@ -51,7 +51,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
         Handler attachedWorker = new Handler(thread.getLooper());
         worker = attachedWorker;
         engine = new LinphoneSipEngine(context, attachedWorker,
-                (kind, state, id, uri, name) -> queueEvent(attachedWorker, kind, state, id, uri, name));
+                (kind, state, id, uri, name, conference) ->
+                        queueEvent(attachedWorker, kind, state, id, uri, name, conference));
         publicSdk = new AndroidPublicSdkChannel(context, binding.getBinaryMessenger(),
                 attachedWorker, main, this::completePublicPermissionRequest);
         methods = new MethodChannel(binding.getBinaryMessenger(), METHODS);
@@ -137,8 +138,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
             if (generation != listenerGeneration) return;
             try {
                 attachedEngine.replayState(
-                        (kind, state, id, uri, name) ->
-                                main.post(() -> publish(generation, kind, state, id, uri, name)));
+                        (kind, state, id, uri, name, conference) -> main.post(
+                                () -> publish(generation, kind, state, id, uri, name, conference)));
             } catch (RuntimeException | LinkageError failure) {
                 main.post(() -> {
                     if (generation == listenerGeneration && sink != null) {
@@ -155,17 +156,21 @@ public final class LinphoneSdkFlutterAndroidPlugin
     }
 
     private void queueEvent(Handler origin, String kind, String state, String id,
-                            String remoteUri, String remoteDisplayName) {
+                            String remoteUri, String remoteDisplayName,
+                            Map<String, Object> conference) {
         long generation = listenerGeneration;
         main.post(() -> {
-            if (worker == origin) publish(generation, kind, state, id, remoteUri, remoteDisplayName);
+            if (worker == origin) {
+                publish(generation, kind, state, id, remoteUri, remoteDisplayName, conference);
+            }
         });
     }
 
     private void publish(long generation, String kind, String state, String id,
-                         String remoteUri, String remoteDisplayName) {
+                         String remoteUri, String remoteDisplayName,
+                         Map<String, Object> conference) {
         if (sink == null || generation != listenerGeneration) return;
-        Map<String, String> event = new HashMap<>();
+        Map<String, Object> event = new HashMap<>();
         event.put("kind", kind);
         event.put("state", state);
         if (id != null) {
@@ -173,6 +178,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
         }
         if (remoteUri != null) event.put("remoteUri", remoteUri);
         if (remoteDisplayName != null) event.put("remoteDisplayName", remoteDisplayName);
+        if (conference != null) event.put("conference", conference);
         sink.success(event);
     }
 
@@ -319,6 +325,19 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     });
                     break;
                 }
+                case "leaveConference": {
+                    String conferenceId = requiredString(method, "conferenceId", true);
+                    dispatch(result, () -> attachedEngine.leaveConference(conferenceId));
+                    break;
+                }
+                case "rejoinConference": {
+                    String conferenceId = requiredString(method, "conferenceId", true);
+                    dispatch(result, () -> attachedEngine.rejoinConference(conferenceId));
+                    break;
+                }
+                case "getConference":
+                    dispatchValue(result, attachedEngine::getConference);
+                    break;
                 case "endConference": {
                     String conferenceId = requiredString(method, "conferenceId", true);
                     dispatch(result, () -> attachedEngine.endConference(conferenceId));

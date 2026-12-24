@@ -80,7 +80,8 @@ but not missing media plugins or resources.
 ## Features and behavior
 
 The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `audioDevices` and `transfer`. It
+`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
+`audioDevices` and `transfer`. It
 allows one account, eight concurrent calls and one local conference. The
 loopback test above did not cover recording, transfer, conference, do not
 disturb or device selection.
@@ -89,6 +90,9 @@ disturb or device selection.
   returns `true`. That does not mean a microphone is present or allowed.
 - `setMicrophoneMuted()` applies to the current call, not to every call.
 - Stop a recording before holding the call or changing audio devices.
+- Calls in one conference need different remote SIP addresses.
+- A conference stays when one remote call is left. Earlier releases turned that
+  call back into a normal call.
 - The SDK configuration is held in memory, so credentials are not written to a
   configuration file. Events do not include them.
 - After `unregister()`, the local account is dropped after eight seconds if the
@@ -117,6 +121,18 @@ Configure a Linux Flutter build with
 `-DLINPHONE_SDK_FLUTTER_LINUX_ENABLE_TESTS=ON` and build the
 `linphone_sdk_flutter_linux_contract_test` target. It checks state names and SIP
 URI rules without contacting a SIP server.
+
+## Local conference media test
+
+```sh
+LINPHONE_SDK_ROOT=<prefix> bash tool/verify_local_conference.sh
+```
+
+It needs a C++ compiler and `pulseaudio`. Four SDK Cores call each other over
+loopback with virtual audio devices. The test checks by tone who hears whom
+while the host merges, leaves, consults, rejoins and removes calls, and that a
+failed merge keeps the calls connected. It exercises `local_conference.h`,
+which the Windows adapter shares, but no sound card, SIP provider or network.
 
 ## License
 

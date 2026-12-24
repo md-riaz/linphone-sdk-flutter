@@ -18,9 +18,21 @@ final class ManagedCallControls {
         "getManagedCapabilities", "getCalls", "dialCall", "answerCall", "rejectCall",
         "hangUpCall", "holdCall", "resumeCall", "sendDtmf", "setDoNotDisturb",
         "startRecording", "stopRecording", "createConference", "addConferenceCall",
-        "removeConferenceCall", "endConference", "getAudioDevices", "setAudioDevices",
+        "removeConferenceCall", "leaveConference", "rejoinConference", "getConference",
+        "endConference", "getAudioDevices", "setAudioDevices",
         "transferCall", "transferCallToCall",
     ]
+
+    private struct ConferenceSnapshot: Equatable {
+        let id: String
+        let state: String
+        let joined: Bool
+        let callIds: [String]
+
+        var wire: [String: Any] {
+            ["id": id, "state": state, "joined": joined, "callIds": callIds]
+        }
+    }
 
     var onEvent: (([String: Any]) -> Void)?
     private var ids: [OpaquePointer: String] = [:]
@@ -28,6 +40,7 @@ final class ManagedCallControls {
     private var recordingPaths: [String: String] = [:]
     private var recordingCalls: Set<String> = []
     private var conference: (id: String, value: Conference)?
+    private var reportedConference: ConferenceSnapshot?
     private var doNotDisturb = false
     private var eventGeneration = 0
 
@@ -47,6 +60,7 @@ final class ManagedCallControls {
         recordingPaths.removeAll()
         recordingCalls.removeAll()
         conference = nil
+        reportedConference = nil
         doNotDisturb = false
     }
 
@@ -88,13 +102,23 @@ final class ManagedCallControls {
             ids.removeValue(forKey: pointer)
             deferredDeclines.remove(pointer)
         }
+        if conference != nil {
+            // Another call can take the audio and leave the mixer. The SDK updates
+            // conference membership and the joined flag around this callback.
+            let token = eventGeneration
+            DispatchQueue.main.async { [weak self, weak sdk] in
+                guard let self, let sdk, self.eventGeneration == token else { return }
+                self.syncConference(sdk)
+            }
+        }
     }
 
-    func conferenceState(_ changed: Conference, _ state: Conference.State) {
+    func conferenceState(_ sdk: Core, _ changed: Conference, _ state: Conference.State) {
         guard let conference, conference.value.getCobject == changed.getCobject else { return }
-        emitConference(conference.id, state)
+        reportConference(sdk, state: state)
         if [.Terminated, .Deleted, .CreationFailed].contains(state) {
             self.conference = nil
+            reportedConference = nil
         }
     }
 
@@ -103,10 +127,8 @@ final class ManagedCallControls {
             guard let id = try? identify(call) else { return nil }
             return callEvent(id: id, state: String(describing: call.state), call: call)
         }
-        if let conference {
-            result.append(
-                ["kind": "conference", "state": String(describing: conference.value.state),
-                 "conferenceId": conference.id])
+        if let snapshot = conferenceSnapshot(sdk) {
+            result.append(conferenceEvent(snapshot, state: snapshot.state))
         }
         return result
     }
@@ -118,7 +140,8 @@ final class ManagedCallControls {
     ) throws -> Any? {
         switch method {
         case "getManagedCapabilities":
-            return ["multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer"]
+            return ["multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
+                    "conferencePresence"]
         case "getCalls":
             return try liveCalls(sdk).map { call in
                 var snapshot = addressing(call)
@@ -217,34 +240,72 @@ final class ManagedCallControls {
                 throw ManagedCallFailure("CONFERENCE_ACTIVE", "Only one local conference is managed.")
             }
             let calls = try callIds.map { try mergeableCall($0, sdk) }
+            for (index, call) in calls.enumerated() {
+                try requireDistinctRemote(call, from: calls[..<index])
+            }
+            try requireCurrentCallNotRecording(sdk)
+            // SDK 5.5.49 crashes when it creates a conference without an account.
+            guard sdk.defaultAccount != nil else {
+                throw ManagedCallFailure("NOT_REGISTERED", "Register the SIP account before creating a conference.")
+            }
             let params = try sdk.createConferenceParams(conference: nil)
             params.audioEnabled = true
             params.videoEnabled = false
             params.chatEnabled = false
             params.localParticipantEnabled = true
+            // Keep the mixer when one leg remains instead of ending the conference.
+            params.oneParticipantConferenceEnabled = true
             params.conferenceFactoryAddress = nil
             let value = try sdk.createConferenceWithParams(params: params)
             let id = UUID().uuidString
             conference = (id, value)
-            do {
-                try value.addParticipants(calls: calls)
-            } catch {
-                // Do not terminate live legs to roll back a partially accepted merge.
-                onEvent?(["kind": "conference", "state": "OperationFailed", "conferenceId": id])
-                throw error
+            guard merge(calls, into: value) else {
+                // Keep the ID of a mixer that still has calls visible to the app.
+                if let snapshot = conferenceSnapshot(sdk), !snapshot.callIds.isEmpty {
+                    reportedConference = snapshot
+                    onEvent?(conferenceEvent(snapshot, state: "RollbackFailed"))
+                }
+                throw ManagedCallFailure("CONFERENCE_FAILED", "Liblinphone could not merge all selected calls.")
             }
-            emitConference(id, value.state)
+            syncConference(sdk)
             return id
         case "addConferenceCall":
-            let target = try requireConference(args)
-            try target.addParticipant(call: mergeableCall(string(args, "callId"), sdk))
+            let target = try requireActiveConference(args)
+            let call = try mergeableCall(string(args, "callId"), sdk)
+            try requireDistinctRemote(call, from: conferenceCalls(sdk)[...])
+            try requireCurrentCallNotRecording(sdk)
+            try target.addParticipant(call: call)
+            // The SDK joins the local user for a running leg but not for a held
+            // one. The snapshot shows it when another call blocks the audio.
+            _ = join(target)
+            syncConference(sdk)
         case "removeConferenceCall":
             let target = try requireConference(args)
             let call = try requireCall(string(args, "callId"), sdk)
             guard call.conference?.getCobject == target.getCobject else {
                 throw ManagedCallFailure("CALL_NOT_IN_CONFERENCE", "This call is not in that conference.")
             }
-            try target.removeParticipant(call: call)
+            guard remove(call, from: target) else {
+                throw ManagedCallFailure("CONFERENCE_FAILED", "Liblinphone could not remove the call.")
+            }
+            syncConference(sdk)
+        case "leaveConference":
+            let target = try requireActiveConference(args)
+            if target.isIn { _ = target.leave() }
+            guard !target.isIn else {
+                throw ManagedCallFailure("CONFERENCE_FAILED", "Liblinphone could not leave the conference.")
+            }
+            syncConference(sdk)
+        case "rejoinConference":
+            let target = try requireActiveConference(args)
+            if !target.isIn { try requireCurrentCallNotRecording(sdk) }
+            guard join(target) else {
+                throw ManagedCallFailure(
+                    "CONFERENCE_FAILED", "Liblinphone could not rejoin while another call uses the audio.")
+            }
+            syncConference(sdk)
+        case "getConference":
+            return conferenceSnapshot(sdk)?.wire
         case "endConference":
             let target = try requireConference(args)
             guard target.terminate() == 0 else {
@@ -373,8 +434,86 @@ final class ManagedCallControls {
         return conference.value
     }
 
-    private func emitConference(_ id: String, _ state: Conference.State) {
-        onEvent?(["kind": "conference", "state": String(describing: state), "conferenceId": id])
+    private func requireActiveConference(_ args: [String: Any]) throws -> Conference {
+        let target = try requireConference(args)
+        guard target.state == .Created else {
+            throw ManagedCallFailure("CONFERENCE_STATE", "This local conference is not active.")
+        }
+        return target
+    }
+
+    private func conferenceCalls(_ sdk: Core?) -> [Call] {
+        liveCalls(sdk).filter { conferenceId(for: $0) != nil }
+    }
+
+    private func conferenceSnapshot(_ sdk: Core?, state: Conference.State? = nil) -> ConferenceSnapshot? {
+        guard let conference else { return nil }
+        return ConferenceSnapshot(
+            id: conference.id,
+            state: String(describing: state ?? conference.value.state),
+            joined: conference.value.isIn,
+            callIds: conferenceCalls(sdk).compactMap { try? identify($0) })
+    }
+
+    private func conferenceEvent(_ snapshot: ConferenceSnapshot, state: String) -> [String: Any] {
+        ["kind": "conference", "state": state, "conferenceId": snapshot.id, "conference": snapshot.wire]
+    }
+
+    private func reportConference(_ sdk: Core?, state: Conference.State? = nil) {
+        guard let snapshot = conferenceSnapshot(sdk, state: state) else { return }
+        reportedConference = snapshot
+        onEvent?(conferenceEvent(snapshot, state: snapshot.state))
+    }
+
+    // Reports membership and joined changes, which have no SDK state callback.
+    private func syncConference(_ sdk: Core?) {
+        guard let snapshot = conferenceSnapshot(sdk), snapshot != reportedConference else { return }
+        reportConference(sdk)
+    }
+
+    private func join(_ target: Conference) -> Bool {
+        if !target.isIn { _ = target.enter() }
+        return target.isIn
+    }
+
+    // The 5.5.49 result is not a status (0 and 1 both follow successful
+    // removals) and the Swift wrapper throws on 1, so check the membership.
+    private func remove(_ call: Call, from target: Conference) -> Bool {
+        try? target.removeParticipant(call: call)
+        return call.conference?.getCobject != target.getCobject
+    }
+
+    // Joins every leg and the local user, or takes the admitted legs out again.
+    // Do not use addParticipants(calls:): it returns 1 on success in 5.5.49,
+    // which the Swift wrapper throws as an error.
+    private func merge(_ calls: [Call], into target: Conference) -> Bool {
+        var joined: [Call] = []
+        for call in calls {
+            guard (try? target.addParticipant(call: call)) != nil else { break }
+            joined.append(call)
+        }
+        if joined.count == calls.count, join(target) { return true }
+        for call in joined { _ = remove(call, from: target) }
+        // Terminating a mixer that still has legs would hang them up.
+        if target.participantCount == 0, [.CreationPending, .Created].contains(target.state) {
+            _ = target.terminate()
+        }
+        return false
+    }
+
+    // The SDK hangs up an existing leg when another call to the same peer joins.
+    private func requireDistinctRemote(_ call: Call, from others: ArraySlice<Call>) throws {
+        guard let remote = call.remoteAddress else { return }
+        if others.contains(where: { $0.remoteAddress?.weakEqual(address2: remote) == true }) {
+            throw ManagedCallFailure("CALL_NOT_MERGEABLE", "Conference calls need different remote SIP addresses.")
+        }
+    }
+
+    // Joining the mixer makes the SDK hold the current standalone call.
+    private func requireCurrentCallNotRecording(_ sdk: Core?) throws {
+        guard sdk?.currentCall?.isRecording != true else {
+            throw ManagedCallFailure("RECORDING_ACTIVE", "Stop recording the current call first.")
+        }
     }
 
     private func resolveDevice(

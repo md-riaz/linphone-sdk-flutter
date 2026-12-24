@@ -20,11 +20,17 @@ channels that the default `MethodChannelLinphone` uses:
 
 - **Methods:** most return `null` once the SDK accepts the command; SIP outcomes
   arrive as events. These return a value: `requestMicrophonePermission`,
-  `getManagedCapabilities`, `getCalls`, `dialCall`, `createConference` and
-  `getAudioDevices`.
+  `getManagedCapabilities`, `getCalls`, `dialCall`, `createConference`,
+  `getConference` and `getAudioDevices`.
+- **Conference presence:** `leaveConference` and `rejoinConference` take
+  `conferenceId`. `getConference` returns `null` or a snapshot map with `id`,
+  `state`, `joined` (bool) and `callIds`.
 - **Events:** a map with `kind` (`registration`, `call`, `conference` or
   `recording`) and `state`, a native state name. Optional keys are `callId`,
-  `conferenceId`, `remoteUri` and `remoteDisplayName`.
+  `conferenceId`, `remoteUri`, `remoteDisplayName` and, on conference events,
+  `conference` (the snapshot map above). Adapters with `conferencePresence`
+  also send a conference event with an unchanged state when only the membership
+  or `joined` changes.
 - **Capabilities:** report only the groups that the adapter fully implements.
   An adapter without `getManagedCapabilities` is treated as having none.
 - **Threading:** run SDK operations on the thread that owns the Core.

@@ -10,6 +10,7 @@ export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_pla
         SipAudioDevice,
         SipAudioDeviceId,
         SipCallId,
+        SipConference,
         SipConferenceId,
         SipConferencePhase,
         SipRecordingPhase,
@@ -170,6 +171,10 @@ final class LinphoneSdk {
         return platform.createConference(ids);
       });
 
+  /// Adds an established standalone call to the conference.
+  ///
+  /// This also rejoins the local user after [leaveConference], so a finished
+  /// consultation call can be merged directly.
   Future<void> addConferenceCall(
     SipConferenceId conferenceId,
     SipCallId callId,
@@ -178,6 +183,10 @@ final class LinphoneSdk {
     return platform.addConferenceCall(conferenceId, callId);
   });
 
+  /// Takes one call out of the conference without hanging it up.
+  ///
+  /// The native SDK holds that call. Removing the last call ends the
+  /// conference.
   Future<void> removeConferenceCall(
     SipConferenceId conferenceId,
     SipCallId callId,
@@ -186,11 +195,39 @@ final class LinphoneSdk {
     return platform.removeConferenceCall(conferenceId, callId);
   });
 
+  /// Ends the conference and hangs up every call in it.
   Future<void> endConference(SipConferenceId conferenceId) =>
       _usingManaged((platform) {
         _requireValue(conferenceId.value, 'conferenceId');
         return platform.endConference(conferenceId);
       });
+
+  /// Takes the local microphone and speaker out of the mix.
+  ///
+  /// Remote participants stay connected and keep hearing each other; no call is
+  /// held. The native SDK does the same when another call takes the audio.
+  /// Requires [SipCapability.conferencePresence].
+  Future<void> leaveConference(SipConferenceId conferenceId) =>
+      _usingManaged((platform) {
+        _requireValue(conferenceId.value, 'conferenceId');
+        return platform.leaveConference(conferenceId);
+      });
+
+  /// Puts the local microphone and speaker back into the mix.
+  ///
+  /// A running standalone call is held first. The request fails while another
+  /// call is still being set up. Requires [SipCapability.conferencePresence].
+  Future<void> rejoinConference(SipConferenceId conferenceId) =>
+      _usingManaged((platform) {
+        _requireValue(conferenceId.value, 'conferenceId');
+        return platform.rejoinConference(conferenceId);
+      });
+
+  /// Returns the current local conference, or null when there is none.
+  ///
+  /// Requires [SipCapability.conferencePresence].
+  Future<SipConference?> getConference() =>
+      _usingManaged((platform) => platform.getConference());
 
   Future<List<SipAudioDevice>> getAudioDevices() =>
       _usingManaged((platform) => platform.getAudioDevices());

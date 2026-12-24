@@ -133,6 +133,34 @@ void main() {
     await closeApp(tester);
   });
 
+  testWidgets('leave a conference and rejoin it', (tester) async {
+    await openApp(tester, const Size(320, 568));
+    await signIn(tester);
+    await native.connect(await native.receive('sip:200@pbx.test'));
+    await native.receive('sip:201@pbx.test');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('Answer')));
+    await tester.pumpAndSettle();
+
+    Future<void> press(String key) async {
+      await tester.ensureVisible(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+    }
+
+    expect(find.byKey(const Key('Leave')), findsNothing);
+    await press('Merge');
+    await press('Leave');
+    expect(find.text('Conference · you left'), findsOneWidget);
+    expect(find.text('In conference · you left'), findsOneWidget);
+    await press('Rejoin');
+    expect(find.text('Conference'), findsOneWidget);
+    expect(find.byKey(const Key('Leave')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await closeApp(tester);
+  });
+
   testWidgets('a message does not cover the hang-up button', (tester) async {
     await openApp(tester, phone);
     await signIn(tester);

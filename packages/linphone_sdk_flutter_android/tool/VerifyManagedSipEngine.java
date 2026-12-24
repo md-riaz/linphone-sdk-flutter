@@ -1,5 +1,7 @@
 package dev.riaz.linphone_sdk_flutter_android;
 
+import org.linphone.core.Account;
+import org.linphone.core.Address;
 import org.linphone.core.Call;
 import org.linphone.core.CallParams;
 import org.linphone.core.Conference;
@@ -20,23 +22,45 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Tests managed dispatch/state with SDK interface fakes, not native SIP. */
 public final class VerifyManagedSipEngine {
     private final List<String> events = new ArrayList<>();
+    private final List<Map<String, Object>> snapshots = new ArrayList<>();
     private final List<Call> members = new ArrayList<>();
+    private final List<Call> stuck = new ArrayList<>();
     private final LinphoneSipEngine engine = new LinphoneSipEngine(null, null,
-            (kind, state, id, uri, name) -> events.add(kind + ":" + state + ":" + id));
+            (kind, state, id, uri, name, conference) -> {
+                events.add(kind + ":" + state + ":" + id);
+                if (conference != null) snapshots.add(conference);
+            });
     private final FakeCall first = new FakeCall(11L, Call.State.StreamsRunning);
     private final FakeCall second = new FakeCall(22L, Call.State.Paused);
     private final FakeCall incoming = new FakeCall(33L, Call.State.IncomingReceived);
+    private final FakeCall third = new FakeCall(44L, Call.State.Paused);
+    private Call currentCall;
     private boolean ringingDisabled;
+    private boolean oneParticipantEnabled;
+    private boolean joined;
+    private boolean refuseEnter;
+    private boolean ignoreEnter;
+    private Conference.State mixerState = Conference.State.Created;
+    private int removeResult;
+    private int created;
+    private int adds;
+    private int enters;
+    private int leaves;
     private int terminating;
-    private boolean rejectSecondAdd;
-    private final ConferenceParams conferenceParams = proxy(ConferenceParams.class, (o, m, a) -> null);
+    private Call rejectedAdd;
+    private final ConferenceParams conferenceParams = proxy(ConferenceParams.class, (o, m, a) -> {
+        if ("setOneParticipantConferenceEnabled".equals(m.getName())) oneParticipantEnabled = (Boolean) a[0];
+        return null;
+    });
     private final Conference mixer = proxy(Conference.class, this::conference);
     private final Core core = proxy(Core.class, this::core);
+    private Account account = proxy(Account.class, (self, method, args) -> null);
 
     public static void main(String[] args) throws Exception {
         new VerifyManagedSipEngine().verify();
@@ -58,23 +82,7 @@ public final class VerifyManagedSipEngine {
         expectFailure("NO_CALL", () -> engine.hangUpCall("stale"));
         expectFailure("INVALID_ARGUMENT", () -> engine.createConference(List.of(firstId, firstId)));
 
-        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
-        rejectSecondAdd = true;
-        expectFailure("SDK_REJECTED", () -> engine.createConference(List.of(firstId, secondId)));
-        check(members.isEmpty() && terminating == 1, "partial conference rollback");
-        listener.onConferenceStateChanged(core, mixer, Conference.State.Terminated);
-        rejectSecondAdd = false;
-        String conferenceId = engine.createConference(List.of(firstId, secondId));
-        check(members.size() == 2, "exact two selected conference calls");
-        check(conferenceId.equals(engine.getCalls().get(0).get("conferenceId")), "conference membership snapshot");
-        engine.removeConferenceCall(conferenceId, secondId);
-        check(members.size() == 1, "remove only addressed conference leg");
-        engine.addConferenceCall(conferenceId, secondId);
-        check(members.size() == 2, "add addressed conference leg");
-        engine.endConference(conferenceId);
-        check(terminating == 2, "end selected conference");
-        listener.onConferenceStateChanged(core, mixer, Conference.State.Terminated);
-        expectFailure("NO_CONFERENCE", () -> engine.endConference(conferenceId));
+        verifyConference(firstId, secondId);
 
         engine.setDoNotDisturb(true);
         check(ringingDisabled, "DND disables ringing only on managed Core");
@@ -108,16 +116,228 @@ public final class VerifyManagedSipEngine {
         }
     }
 
+    private void verifyConference(String firstId, String secondId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        String thirdId = null;
+        for (Map<String, String> info : engine.getCalls()) {
+            if ("Paused".equals(info.get("state")) && !secondId.equals(info.get("id"))) thirdId = info.get("id");
+        }
+        check(thirdId != null, "held third call");
+        String addedId = thirdId;
+        check(engine.getConference() == null, "no conference snapshot before creation");
+
+        // The native SDK crashes here instead of returning null.
+        Account registered = account;
+        account = null;
+        expectFailure("NOT_REGISTERED", () -> engine.createConference(List.of(firstId, secondId)));
+        check(created == 0, "no native conference without an account");
+        account = registered;
+
+        // Same peer on two legs is rejected before the mixer is created.
+        first.remote = address("alice");
+        second.remote = address("alice");
+        expectFailure("INVALID_CALL_STATE", () -> engine.createConference(List.of(firstId, secondId)));
+        check(created == 0 && adds == 0 && engine.getConference() == null, "duplicate peers leave mixer alone");
+        first.remote = null;
+        second.remote = null;
+
+        // Removing the last admitted leg ends the mixer without terminate().
+        rejectedAdd = second.call;
+        expectFailure("SDK_REJECTED", () -> engine.createConference(List.of(firstId, secondId)));
+        check(members.isEmpty() && terminating == 0 && mixerState == Conference.State.TerminationPending,
+                "partial conference rollback");
+        terminated(listener);
+        check(engine.getConference() == null, "rolled back conference cleared");
+
+        // A mixer which never admitted a leg is still Created and must be terminated.
+        rejectedAdd = first.call;
+        expectFailure("SDK_REJECTED", () -> engine.createConference(List.of(firstId, secondId)));
+        check(terminating == 1, "terminate empty failed mixer");
+        terminated(listener);
+
+        // A leg which cannot be removed stays connected and is reported.
+        rejectedAdd = second.call;
+        stuck.add(first.call);
+        int previousTerminating = terminating;
+        expectFailure("SDK_REJECTED", () -> engine.createConference(List.of(firstId, secondId)));
+        check(terminating == previousTerminating && members.equals(List.of(first.call)),
+                "never terminate a mixer with members");
+        Map<String, Object> failed = engine.getConference();
+        check(failed != null && List.of(firstId).equals(failed.get("callIds")), "failed rollback snapshot");
+        String failedId = (String) failed.get("id");
+        check(events.contains("conference:RollbackFailed:" + failedId)
+                && failed.equals(lastSnapshot()), "RollbackFailed carries the snapshot");
+        stuck.clear();
+        engine.endConference(failedId);
+        terminated(listener);
+
+        // Partial rollback removes the admitted legs even when removal returns 1.
+        rejectedAdd = third.call;
+        removeResult = 1;
+        previousTerminating = terminating;
+        expectFailure("SDK_REJECTED", () -> engine.createConference(List.of(firstId, secondId, addedId)));
+        check(members.isEmpty() && terminating == previousTerminating, "rollback accepts removal result 1");
+        terminated(listener);
+        removeResult = 0;
+        rejectedAdd = null;
+
+        oneParticipantEnabled = false;
+        String conferenceId = engine.createConference(List.of(firstId, secondId));
+        check(oneParticipantEnabled, "one-participant conference enabled");
+        check(members.size() == 2, "exact two selected conference calls");
+        check(conferenceId.equals(engine.getCalls().get(0).get("conferenceId")), "conference membership snapshot");
+        checkSnapshot(conferenceId, true, firstId, secondId);
+        check(engine.getConference().equals(lastSnapshot()), "creation reports the snapshot");
+
+        int before = events.size();
+        engine.syncConference();
+        check(events.size() == before, "unchanged conference is not reported again");
+
+        expectFailure("NO_CONFERENCE", () -> engine.leaveConference("stale"));
+        expectFailure("NO_CONFERENCE", () -> engine.rejoinConference("stale"));
+        engine.leaveConference(conferenceId);
+        check(leaves == 1 && !joined && members.size() == 2, "leave keeps both members");
+        checkSnapshot(conferenceId, false, firstId, secondId);
+        check(events.size() == before + 1 && engine.getConference().equals(lastSnapshot()), "leave reported once");
+        engine.leaveConference(conferenceId);
+        check(leaves == 1 && events.size() == before + 1, "second leave is a no-op");
+
+        refuseEnter = true;
+        expectFailure("SDK_REJECTED", () -> engine.rejoinConference(conferenceId));
+        refuseEnter = false;
+        ignoreEnter = true;
+        expectFailure("SDK_REJECTED", () -> engine.rejoinConference(conferenceId));
+        ignoreEnter = false;
+        check(!joined && events.size() == before + 1, "refused rejoin changes nothing");
+
+        currentCall = third.call;
+        third.recording = true;
+        int previousEnters = enters;
+        expectFailure("RECORDING_ACTIVE", () -> engine.rejoinConference(conferenceId));
+        check(enters == previousEnters && !joined, "recording blocks rejoin before enter");
+        third.recording = false;
+        currentCall = null;
+
+        engine.rejoinConference(conferenceId);
+        check(joined && events.size() == before + 2, "rejoin");
+        checkSnapshot(conferenceId, true, firstId, secondId);
+
+        // The SDK can move the local user out on its own.
+        joined = false;
+        engine.syncConference();
+        engine.syncConference();
+        check(events.size() == before + 3, "SDK-initiated leave reported exactly once");
+        checkSnapshot(conferenceId, false, firstId, secondId);
+        check(engine.getConference().equals(lastSnapshot()), "SDK-initiated leave snapshot");
+        engine.rejoinConference(conferenceId);
+
+        mixerState = Conference.State.CreationPending;
+        expectFailure("INVALID_CONFERENCE_STATE", () -> engine.leaveConference(conferenceId));
+        expectFailure("INVALID_CONFERENCE_STATE", () -> engine.rejoinConference(conferenceId));
+        expectFailure("INVALID_CONFERENCE_STATE", () -> engine.addConferenceCall(conferenceId, addedId));
+        mixerState = Conference.State.Created;
+
+        first.remote = address("alice");
+        third.remote = address("alice");
+        int previousAdds = adds;
+        expectFailure("INVALID_CALL_STATE", () -> engine.addConferenceCall(conferenceId, addedId));
+        check(adds == previousAdds && members.size() == 2, "duplicate peer add leaves mixer alone");
+        first.remote = null;
+        third.remote = null;
+
+        engine.leaveConference(conferenceId);
+        previousEnters = enters;
+        engine.addConferenceCall(conferenceId, addedId);
+        check(enters == previousEnters + 1 && joined, "adding a held call while parked enters the mixer");
+        checkSnapshot(conferenceId, true, firstId, secondId, addedId);
+
+        engine.removeConferenceCall(conferenceId, addedId);
+        removeResult = 1;
+        engine.removeConferenceCall(conferenceId, secondId);
+        check(members.size() == 1, "remove only addressed conference leg; result 1 is success");
+        checkSnapshot(conferenceId, true, firstId);
+        removeResult = 0;
+        engine.addConferenceCall(conferenceId, secondId);
+        check(members.size() == 2, "add addressed conference leg");
+        engine.removeConferenceCall(conferenceId, secondId);
+        check(members.size() == 1, "removal result 0 is success");
+        engine.addConferenceCall(conferenceId, secondId);
+        stuck.add(second.call);
+        expectFailure("SDK_REJECTED", () -> engine.removeConferenceCall(conferenceId, secondId));
+        removeResult = 1;
+        expectFailure("SDK_REJECTED", () -> engine.removeConferenceCall(conferenceId, secondId));
+        removeResult = 0;
+        stuck.clear();
+        check(members.size() == 2, "attached call is a failed removal");
+
+        previousTerminating = terminating;
+        engine.endConference(conferenceId);
+        check(terminating == previousTerminating + 1, "end selected conference");
+        terminated(listener);
+        check(engine.getConference() == null, "no conference snapshot after termination");
+        expectFailure("NO_CONFERENCE", () -> engine.endConference(conferenceId));
+        expectFailure("NO_CONFERENCE", () -> engine.leaveConference(conferenceId));
+        expectFailure("NO_CONFERENCE", () -> engine.rejoinConference(conferenceId));
+    }
+
+    private void terminated(CoreListenerStub listener) {
+        mixerState = Conference.State.Terminated;
+        listener.onConferenceStateChanged(core, mixer, Conference.State.Terminated);
+    }
+
+    private Map<String, Object> lastSnapshot() {
+        return snapshots.get(snapshots.size() - 1);
+    }
+
+    private void checkSnapshot(String id, boolean expectedJoined, String... callIds) {
+        Map<String, Object> snapshot = engine.getConference();
+        check(snapshot != null && id.equals(snapshot.get("id")) && "Created".equals(snapshot.get("state"))
+                && Boolean.valueOf(expectedJoined).equals(snapshot.get("joined"))
+                && List.of(callIds).equals(snapshot.get("callIds")), "conference snapshot: " + snapshot);
+    }
+
+    private static Address address(String peer) {
+        return proxy(Address.class, (o, m, a) -> {
+            switch (m.getName()) {
+                case "toString": return peer;
+                case "weakEqual": return peer.equals(a[0].toString());
+                default: throw new AssertionError("Unexpected Address: " + m);
+            }
+        });
+    }
+
     private Object conference(Object o, Method m, Object[] a) {
         switch (m.getName()) {
             case "getNativePointer": return 101L;
-            case "getState": return Conference.State.Created;
-            case "isIn": return true;
+            case "getState": return mixerState;
+            case "isIn": return joined;
+            case "enter":
+                enters++;
+                if (refuseEnter) return -1;
+                if (!ignoreEnter) joined = true;
+                return 0;
+            case "leave": leaves++; joined = false; return 0;
+            case "getParticipantCount": return members.size();
             case "addParticipant":
-                if (rejectSecondAdd && a[0] == second.call) return -1;
-                members.add((Call) a[0]); return 0;
-            case "removeParticipant": return members.remove(a[0]) ? 0 : -1;
-            case "terminate": terminating++; members.clear(); return 0;
+                adds++;
+                if (rejectedAdd == a[0]) return -1;
+                members.add((Call) a[0]);
+                // Liblinphone joins the local user for a running leg, not a held one.
+                if (((Call) a[0]).getState() == Call.State.StreamsRunning) joined = true;
+                return 0;
+            case "removeParticipant":
+                // Liblinphone 5.5.49 returns 0 or 1 here; only membership tells the outcome.
+                if (!stuck.contains(a[0]) && members.remove(a[0]) && members.isEmpty()) {
+                    mixerState = Conference.State.TerminationPending;
+                    joined = false;
+                }
+                return removeResult;
+            case "terminate":
+                terminating++;
+                members.clear();
+                joined = false;
+                mixerState = Conference.State.TerminationPending;
+                return 0;
             default: throw new AssertionError("Unexpected Conference: " + m);
         }
     }
@@ -125,9 +345,16 @@ public final class VerifyManagedSipEngine {
     private Object core(Object o, Method m, Object[] a) {
         switch (m.getName()) {
             case "getNativePointer": return 1L;
-            case "getCalls": return new Call[]{first.call, second.call, incoming.call};
+            case "getCalls": return new Call[]{first.call, second.call, incoming.call, third.call};
+            case "getCurrentCall": return currentCall;
+            case "getDefaultAccount": return account;
             case "createConferenceParams": return conferenceParams;
-            case "createConferenceWithParams": return mixer;
+            case "createConferenceWithParams":
+                created++;
+                members.clear();
+                joined = false;
+                mixerState = Conference.State.Created;
+                return mixer;
             case "disableCallRinging": ringingDisabled = (Boolean) a[0]; return null;
             default: throw new AssertionError("Unexpected Core: " + m);
         }
@@ -139,6 +366,7 @@ public final class VerifyManagedSipEngine {
         Reason reason;
         char lastTone;
         String recordPath;
+        Address remote;
         boolean recording;
         final CallParams params = proxy(CallParams.class, (o, m, a) -> {
             if ("getRecordFile".equals(m.getName())) return recordPath;
@@ -155,7 +383,7 @@ public final class VerifyManagedSipEngine {
                 case "getNativePointer": return pointer;
                 case "getState": return state;
                 case "getDir": return pointer == 33L ? Call.Dir.Incoming : Call.Dir.Outgoing;
-                case "getRemoteAddress": return null;
+                case "getRemoteAddress": return remote;
                 case "getConference": return members.contains(call) ? mixer : null;
                 case "getCurrentParams":
                 case "getParams": return params;

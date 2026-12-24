@@ -9,6 +9,9 @@ enum SipCapability {
   conference,
   audioDevices,
   transfer,
+
+  /// Leaving and rejoining the local mixer, and conference snapshots.
+  conferencePresence,
 }
 
 /// Call ownership relative to the local SIP account.
@@ -65,6 +68,34 @@ final class SipCall {
   final SipConferenceId? conferenceId;
   final String? remoteDisplayName;
   SipCallPhase get phase => SipCallPhase.fromNative(state);
+}
+
+/// The local conference as the native SDK reports it at one moment.
+///
+/// The conference exists until its [phase] is [SipConferencePhase.ended], also
+/// when only one remote call is left or the local user is not [joined].
+final class SipConference {
+  const SipConference({
+    required this.id,
+    required this.state,
+    required this.joined,
+    required this.callIds,
+  });
+
+  final SipConferenceId id;
+
+  /// Native conference state name, such as Created or TerminationPending.
+  final String state;
+
+  /// Whether the local microphone and speaker are part of the mix.
+  ///
+  /// The native SDK also clears this when another call takes the audio.
+  final bool joined;
+
+  /// Calls attached to the native conference, in Core call order.
+  final List<SipCallId> callIds;
+
+  SipConferencePhase get phase => SipConferencePhase.fromNative(state);
 }
 
 /// A currently exposed native audio device or route.

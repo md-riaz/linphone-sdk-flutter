@@ -1,6 +1,7 @@
 #include "include/linphone_sdk_flutter_linux/linphone_sdk_flutter_linux_plugin.h"
 
 #include "incoming_call_policy.h"
+#include "local_conference.h"
 #include "sip_contract.h"
 
 #include <bctoolbox/list.h>
@@ -31,7 +32,17 @@ constexpr gint64 kUnregisterTimeoutUs = 8 * G_USEC_PER_SEC;
 template <typename T, void (*Unref)(T*)>
 using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 
+using linphone_sdk_flutter::ConferenceHasRemote;
+using linphone_sdk_flutter::CreateLocalConference;
+using linphone_sdk_flutter::HasSameRemote;
 using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::JoinLocalMixer;
+using linphone_sdk_flutter::JoiningInterruptsRecording;
+using linphone_sdk_flutter::LeaveLocalMixer;
+using linphone_sdk_flutter::LocalConferenceSnapshot;
+using linphone_sdk_flutter::MergeCalls;
+using linphone_sdk_flutter::ReadLocalConference;
+using linphone_sdk_flutter::RemoveConferenceCall;
 using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 using linphone_sdk_flutter_linux::CallName;
 using linphone_sdk_flutter_linux::IsSipUri;
@@ -98,18 +109,6 @@ bool IsClosedConference(LinphoneConferenceState state) {
   return state == LinphoneConferenceStateCreationFailed ||
          state == LinphoneConferenceStateTerminated ||
          state == LinphoneConferenceStateDeleted;
-}
-
-// Pinned 5.5.49's call-based removal looks up the participant by the exact
-// call session (not by SIP URI) and forwards a bool: 1 succeeded, 0 failed,
-// or -1 if no such participant exists. The deprecated address replacement
-// can select the wrong participant when more than one dialog shares a URI.
-bool RemoveExactConferenceCall(LinphoneConference* conference, LinphoneCall* call) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  const auto result = linphone_conference_remove_participant_3(conference, call);
-#pragma GCC diagnostic pop
-  return result == 1;
 }
 
 bool IsRecording(const LinphoneCall* call) {
@@ -198,7 +197,7 @@ struct Session {
   LinphonePtr<LinphoneConference, linphone_conference_unref> conference{
       nullptr, linphone_conference_unref};
   std::string conference_id;
-  LinphoneConferenceState last_conference = LinphoneConferenceStateNone;
+  LocalConferenceSnapshot last_conference;
   GWeakRef events;
 
   explicit Session(FlEventChannel* channel) {
@@ -217,7 +216,8 @@ struct Session {
   Session& operator=(const Session&) = delete;
 
   void Emit(const char* kind, const char* state, const char* id_key = nullptr,
-            const char* id = nullptr, LinphoneCall* call = nullptr) {
+            const char* id = nullptr, LinphoneCall* call = nullptr,
+            FlValue* snapshot = nullptr) {
     if (!listened || state == nullptr) return;
     g_autoptr(GObject) event_object = G_OBJECT(g_weak_ref_get(&events));
     if (event_object == nullptr) return;
@@ -233,6 +233,7 @@ struct Session {
         fl_value_set_string_take(event, "conferenceId", fl_value_new_string(conference_id.c_str()));
       }
     }
+    if (snapshot) fl_value_set_string(event, "conference", snapshot);
     fl_event_channel_send(FL_EVENT_CHANNEL(event_object), event, nullptr, nullptr);
   }
 
@@ -337,17 +338,46 @@ struct Session {
     Success(message);
   }
 
-  void PollConference(bool force = false) {
+  FlValue* ConferenceValue(const LocalConferenceSnapshot& snapshot) {
+    FlValue* value = fl_value_new_map();
+    const char* state = ConferenceName(snapshot.state);
+    fl_value_set_string_take(value, "id", fl_value_new_string(conference_id.c_str()));
+    fl_value_set_string_take(value, "state", fl_value_new_string(state ? state : "Unknown"));
+    fl_value_set_string_take(value, "joined", fl_value_new_bool(snapshot.joined));
+    FlValue* calls = fl_value_new_list();
+    for (auto* call : snapshot.calls) {
+      fl_value_append_take(calls, fl_value_new_string(CallId(call).c_str()));
+    }
+    fl_value_set_string_take(value, "callIds", calls);
+    return value;
+  }
+
+  void GetConference(FlMethodCall* message) {
+    PollConference();
+    if (!conference) {
+      Success(message);
+      return;
+    }
+    g_autoptr(FlValue) value = ConferenceValue(ReadLocalConference(core, conference.get()));
+    fl_method_call_respond_success(message, value, nullptr);
+  }
+
+  // Reports state, membership and joined changes. `event` names a failed
+  // operation that leaves the native conference state as it is.
+  void PollConference(bool force = false, const char* event = nullptr) {
     if (!conference) return;
-    const auto state = linphone_conference_get_state(conference.get());
-    if (force || state != last_conference) {
-      last_conference = state;
-      Emit("conference", ConferenceName(state), "conferenceId", conference_id.c_str());
+    auto snapshot = ReadLocalConference(core, conference.get());
+    const auto state = snapshot.state;
+    if (force || event || !(snapshot == last_conference)) {
+      g_autoptr(FlValue) value = ConferenceValue(snapshot);
+      last_conference = std::move(snapshot);
+      Emit("conference", event ? event : ConferenceName(state), "conferenceId",
+           conference_id.c_str(), nullptr, value);
     }
     if (IsClosedConference(state)) {
       conference.reset();
       conference_id.clear();
-      last_conference = LinphoneConferenceStateNone;
+      last_conference = {};
     }
   }
 
@@ -519,7 +549,7 @@ struct Session {
     }
     conference.reset();
     conference_id.clear();
-    last_conference = LinphoneConferenceStateNone;
+    last_conference = {};
     call_ids.clear();
     dnd_calls.clear();
     recording_paths.clear();
@@ -919,42 +949,31 @@ struct Session {
              "Choose distinct running or held calls that are not being recorded.");
         return;
       }
+      for (const auto& other : selected) {
+        if (HasSameRemote(other.get(), call)) {
+          Fail(message, "INVALID_CALL_STATE",
+               "Conference calls need different remote SIP addresses.");
+          return;
+        }
+      }
       selected.emplace_back(linphone_call_ref(call), linphone_call_unref);
     }
-    LinphonePtr<LinphoneConferenceParams, linphone_conference_params_unref> params(
-        linphone_core_create_conference_params_2(core, nullptr),
-        linphone_conference_params_unref);
-    if (!params) {
-      Fail(message, "SDK_ERROR", "The SDK could not prepare conference parameters.");
+    if (JoiningInterruptsRecording(core)) {
+      Fail(message, "RECORDING_ACTIVE", "Stop recording the current call before merging.");
       return;
     }
-    linphone_conference_params_enable_audio(params.get(), TRUE);
-    linphone_conference_params_enable_video(params.get(), FALSE);
-    linphone_conference_params_enable_chat(params.get(), FALSE);
-    linphone_conference_params_enable_local_participant(params.get(), TRUE);
-    conference.reset(linphone_core_create_conference_with_params(core, params.get()));
+    conference.reset(CreateLocalConference(core));
     if (!conference) {
       Fail(message, "SDK_ERROR", "The SDK could not create a local conference.");
       return;
     }
     conference_id = NextId("conference");
-    auto* conf = conference.get();
-    std::vector<LinphoneCall*> joined;
-    for (const auto& call : selected) {
-      if (!CanJoin(call.get()) || linphone_conference_add_participant(conf, call.get()) != 0) break;
-      joined.push_back(call.get());
-    }
-    if (joined.size() != selected.size() ||
-        (!linphone_conference_is_in(conf) && linphone_conference_enter(conf) != 0)) {
-      // Don't terminate a partially joined conference and end source calls.
-      // Roll back participant-by-participant. Keep a recoverable ID if native
-      // rollback fails, rather than hiding a live mixer from the app.
-      for (auto* call : joined) RemoveExactConferenceCall(conf, call);
-      if (linphone_conference_get_participant_count(conf) == 0 &&
-          !IsClosedConference(linphone_conference_get_state(conf))) {
-        linphone_conference_terminate(conf);
-      }
-      PollConference(true);
+    std::vector<LinphoneCall*> legs;
+    for (const auto& call : selected) legs.push_back(call.get());
+    if (!MergeCalls(conference.get(), legs)) {
+      // Keep the ID of a mixer that still has calls visible to the app.
+      const bool live = !ReadLocalConference(core, conference.get()).calls.empty();
+      PollConference(true, live ? "RollbackFailed" : nullptr);
       Fail(message, "CONFERENCE_START_FAILED", "The SDK could not merge all selected calls.");
       return;
     }
@@ -972,8 +991,21 @@ struct Session {
     }
     auto* conf = conference.get();
     bool ok = false;
+    if (method != "endConference" && method != "removeConferenceCall" &&
+        linphone_conference_get_state(conf) != LinphoneConferenceStateCreated) {
+      Fail(message, "INVALID_CONFERENCE_STATE", "This local conference is not active.");
+      return;
+    }
     if (method == "endConference") {
       ok = linphone_conference_terminate(conf) == 0;
+    } else if (method == "leaveConference") {
+      ok = LeaveLocalMixer(conf);
+    } else if (method == "rejoinConference") {
+      if (!linphone_conference_is_in(conf) && JoiningInterruptsRecording(core)) {
+        Fail(message, "RECORDING_ACTIVE", "Stop recording the current call before rejoining.");
+        return;
+      }
+      ok = JoinLocalMixer(conf);
     } else {
       auto* call = RequireCall(message, args);
       if (!call) return;
@@ -983,13 +1015,25 @@ struct Session {
           Fail(message, "INVALID_CALL_STATE", "This call cannot join the conference.");
           return;
         }
+        if (ConferenceHasRemote(core, conf, call)) {
+          Fail(message, "INVALID_CALL_STATE",
+               "Conference calls need different remote SIP addresses.");
+          return;
+        }
+        if (JoiningInterruptsRecording(core)) {
+          Fail(message, "RECORDING_ACTIVE", "Stop recording the current call before merging.");
+          return;
+        }
         ok = linphone_conference_add_participant(conf, call) == 0;
+        // The SDK joins the local user for a running leg but not for a held
+        // one. The snapshot shows it when another call blocks the audio.
+        if (ok) JoinLocalMixer(conf);
       } else {
         if (linphone_call_get_conference(call) != conf) {
           Fail(message, "INVALID_CALL_STATE", "The call is not in this conference.");
           return;
         }
-        ok = RemoveExactConferenceCall(conf, call);
+        ok = RemoveConferenceCall(conf, call);
       }
     }
     PollConference();
@@ -1091,7 +1135,8 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   else if (method == "answer") session->Answer(call);
   else if (method == "getManagedCapabilities") {
     g_autoptr(FlValue) capabilities = fl_value_new_list();
-    for (const char* feature : {"multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer"}) {
+    for (const char* feature : {"multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
+                                "conferencePresence"}) {
       fl_value_append_take(capabilities, fl_value_new_string(feature));
     }
     fl_method_call_respond_success(call, capabilities, nullptr);
@@ -1108,8 +1153,11 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     session->Recording(call, args, method == "startRecording");
   } else if (method == "createConference") session->CreateConference(call, args);
   else if (method == "addConferenceCall" || method == "removeConferenceCall" ||
+           method == "leaveConference" || method == "rejoinConference" ||
            method == "endConference") {
     session->OperateConference(call, args, method);
+  } else if (method == "getConference") {
+    session->GetConference(call);
   } else if (method == "getAudioDevices" || method == "setAudioDevices") {
     session->AudioDevices(call, args, method == "setAudioDevices");
   }

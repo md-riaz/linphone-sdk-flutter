@@ -168,15 +168,15 @@ Keep the first call in a supported state (for example, explicitly hold it),
 then place or answer a second call. Wait for call events and use the IDs of
 two existing eligible audio calls. Start from direct audio calls, not an
 already merged conference or a group/conference URI. Only one local conference
-can exist at a time, and Windows requires each merged call to have a different
-remote SIP address.
+can exist at a time, and the merged calls need different remote SIP addresses.
 
 ```dart
 final conferenceId = await sip.createConference([firstCallId, secondCallId]);
 // Once a third eligible call exists:
 await sip.addConferenceCall(conferenceId, thirdCallId);
+// The removed call is not hung up; it becomes a standalone held call.
 await sip.removeConferenceCall(conferenceId, thirdCallId);
-// End the conference and let subsequent call events update the UI.
+// End the conference, hanging up its calls. Call events update the UI.
 await sip.endConference(conferenceId);
 ```
 
@@ -189,6 +189,39 @@ that every participant has joined or that all legs carry audio. After a merge, r
 operation, reconcile the call list and conference events before offering more
 actions. Uses such as uninterrupted single-call-to-mixer recording or
 participant-track exports need separate SDK and app support.
+
+A conference survives with one remaining remote call until the app ends it,
+removes that call or that call hangs up. Earlier releases on Android, iOS,
+macOS and Linux turned the last call back into a normal call. If
+`createConference` fails part-way, calls already merged are taken out again and
+stay connected, normally held; read their state from the call events. If that cannot be undone, a conference event with state
+`RollbackFailed` carries the snapshot of what is still merged.
+
+### Leave, rejoin and consult
+
+When `SipCapability.conferencePresence` is reported (not in `5.5.49-rc.3` or
+earlier), the local user can leave the mix while the remote calls stay
+connected and keep hearing each other. No call is held or ended.
+
+```dart
+await sip.leaveConference(conferenceId);
+final consultation = await sip.dialCall(Uri.parse('sip:104@example.test'));
+// After that call fails or ends:
+await sip.rejoinConference(conferenceId);
+// Or, once it is established, merge it, which also rejoins:
+// await sip.addConferenceCall(conferenceId, consultation);
+```
+
+The SDK also leaves by itself when another call takes the audio (dialing,
+answering or resuming a standalone call). `rejoinConference` holds a running
+standalone call first. It fails while another call is still being set up, and
+is refused while the current standalone call is recording. The consultation UI
+policy belongs to your app.
+
+Read the state from `SipEvent.conference` or `await sip.getConference()`. Both
+give a `SipConference` with `id`, `state`, `phase`, `joined` and `callIds`. A
+conference event can repeat an unchanged state (usually `Created`) when only
+the membership or `joined` changes, so treat it as an update.
 
 ## 7. Offer transfers where the adapter supports them
 
@@ -230,7 +263,8 @@ Do not hold call IDs or native audio device IDs across a successful shutdown.
   hold/resume and mute; show transfer controls only when supported. Don't
   treat the list as historical.
 - **Conference controls:** select at least two eligible calls; render
-  membership from confirmed state, not optimistic UI alone.
+  membership from confirmed state, not optimistic UI alone. Where supported,
+  offer leave or rejoin according to `joined`.
 - **Audio settings and recordings:** current route choices, DND, recording
   controls and app-managed file browsing or playback.
 

@@ -204,10 +204,10 @@ final class LinphoneEngine {
                     DispatchQueue.main.async(execute: handle)
                 }
             },
-            onConferenceStateChanged: { [weak self] _, conference, state in
+            onConferenceStateChanged: { [weak self] sdk, conference, state in
                 DispatchQueue.main.async {
                     guard let self, self.generation == token else { return }
-                    self.controls.conferenceState(conference, state)
+                    self.controls.conferenceState(sdk, conference, state)
                 }
             },
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in

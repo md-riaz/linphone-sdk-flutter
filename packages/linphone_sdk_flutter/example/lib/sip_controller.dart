@@ -65,6 +65,7 @@ class SipController extends ChangeNotifier {
   bool _disposed = false;
   int _snapshot = 0;
   SipConferenceId? _conferenceId;
+  SipConference? _conference;
 
   SipAccount? account;
   SipRegistrationPhase registration = SipRegistrationPhase.idle;
@@ -119,6 +120,22 @@ class SipController extends ChangeNotifier {
   }
 
   SipConferenceId? get conferenceId => _conferenceId;
+
+  /// The last conference snapshot. Null without one, also on adapters that do
+  /// not support [SipCapability.conferencePresence].
+  SipConference? get conference => _conference;
+
+  bool get inConference => _conferenceId != null;
+
+  /// Whether the local microphone and speaker are in the conference. Without a
+  /// snapshot this is assumed for every conference.
+  bool get conferenceJoined => inConference && (_conference?.joined ?? true);
+
+  /// Whether [call] is in a conference that the local user has left.
+  bool hasLeft(SipCall call) =>
+      call.conferenceId != null &&
+      call.conferenceId == _conference?.id &&
+      !_conference!.joined;
 
   String nameOf(SipCall call) =>
       call.remoteDisplayName ?? shortAddress(call.remoteUri);
@@ -243,6 +260,7 @@ class SipController extends ChangeNotifier {
     calls = const [];
     _selectedId = null;
     _conferenceId = null;
+    _conference = null;
     inputDevice = null;
     outputDevice = null;
     muted = false;
@@ -382,6 +400,26 @@ class SipController extends ChangeNotifier {
     }
   }, force: true);
 
+  /// Stops using the microphone and speaker in the conference. The other
+  /// participants stay connected and can still hear each other.
+  Future<void> leaveConference() => _run(() async {
+    if (_conferenceId case final conference?) {
+      await _sdk.leaveConference(conference);
+      await _refreshCalls();
+    }
+  });
+
+  /// The SDK first holds a running call that is not in the conference.
+  Future<void> rejoinConference() => _run(() async {
+    if (_conferenceId case final conference?) {
+      for (final call in calls.where(canHold).toList()) {
+        await _stopRecording(call.id);
+      }
+      await _sdk.rejoinConference(conference);
+      await _refreshCalls();
+    }
+  });
+
   Future<void> toggleRecording(SipCall call) => _run(() async {
     if (_recording.contains(call.id)) {
       await _sdk.stopRecording(call.id);
@@ -427,9 +465,17 @@ class SipController extends ChangeNotifier {
         unawaited(_refreshCalls());
       case SipEventKind.conference:
         if (event.conferencePhase == SipConferencePhase.ended) {
-          if (_conferenceId == event.conferenceId) _conferenceId = null;
+          if (_conferenceId == event.conferenceId) {
+            _conferenceId = null;
+            _conference = null;
+          }
         } else {
           _conferenceId = event.conferenceId ?? _conferenceId;
+          if (supports(SipCapability.conferencePresence)) {
+            _conference = event.conference ?? _conference;
+          }
+          // Never keep the snapshot of an earlier conference.
+          if (_conference?.id != _conferenceId) _conference = null;
           if (event.conferencePhase == SipConferencePhase.failed) {
             _say('The conference could not be changed.');
           }
@@ -556,7 +602,7 @@ class SipController extends ChangeNotifier {
     if (_tracks.isEmpty) muted = false;
   }
 
-  /// Replaces [calls]. An older reply that arrives late is dropped.
+  /// Replaces [calls] and [conference]. An older reply that arrives late is dropped.
   Future<void> _refreshCalls() async {
     final snapshot = ++_snapshot;
     final List<SipCall> latest;
@@ -588,7 +634,27 @@ class SipController extends ChangeNotifier {
     for (final id in [..._tracks.keys]) {
       if (!live.contains(id)) _finishCall(id);
     }
-    if (calls.isEmpty) _conferenceId = null;
+    if (calls.isEmpty) {
+      _conferenceId = null;
+      _conference = null;
+    }
+    notifyListeners();
+    if (supports(SipCapability.conferencePresence)) {
+      await _refreshConference(snapshot);
+    }
+  }
+
+  Future<void> _refreshConference(int snapshot) async {
+    final SipConference? latest;
+    try {
+      latest = await _sdk.getConference();
+    } on Object {
+      return;
+    }
+    // A newer event or refresh has replaced this reply.
+    if (_disposed || snapshot != _snapshot) return;
+    _conference = latest?.phase == SipConferencePhase.ended ? null : latest;
+    _conferenceId = _conference?.id;
     notifyListeners();
   }
 

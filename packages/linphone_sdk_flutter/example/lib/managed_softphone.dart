@@ -65,9 +65,11 @@ class _ManagedSoftphoneState extends State<ManagedSoftphone> {
           event.kind == SipEventKind.conference) {
         message = '${event.kind.name}: ${event.state}';
       }
-      if (event.conferencePhase == SipConferencePhase.ended &&
-          conference == event.conferenceId) {
-        conference = null;
+      if (event.conferencePhase == SipConferencePhase.ended) {
+        if (conference == event.conferenceId) conference = null;
+      } else if (event.kind == SipEventKind.conference) {
+        // A conference can exist although the request for it failed.
+        conference = event.conferenceId ?? conference;
       }
       if (event.callPhase == SipCallPhase.ended ||
           event.callPhase == SipCallPhase.failed) {
@@ -356,11 +358,16 @@ class _ManagedSoftphoneState extends State<ManagedSoftphone> {
                       if (mounted) setState(() => conference = value);
                     },
             ),
-          if (conference case final id?)
+          if (conference case final id?) ...[
+            if (has(SipCapability.conferencePresence)) ...[
+              action('Leave conference', () => sdk.leaveConference(id)),
+              action('Rejoin conference', () => sdk.rejoinConference(id)),
+            ],
             action('End conference', () async {
               await sdk.endConference(id);
               if (mounted) setState(() => conference = null);
             }),
+          ],
         ]),
         if (message.isNotEmpty) Text(message),
         ...calls.map(callCard),
