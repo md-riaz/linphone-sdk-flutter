@@ -175,6 +175,8 @@ final class LinphoneEngine {
         removalTimeout = nil
         if let sdk = core {
             if let delegate { sdk.removeDelegate(delegate: delegate) }
+            // Stopping the Core drops the mixer, so close its file first.
+            controls.finishConferenceRecording()
             sdk.stop()
         }
         core = nil
@@ -205,6 +207,10 @@ final class LinphoneEngine {
                 }
             },
             onConferenceStateChanged: { [weak self] sdk, conference, state in
+                // A recording must close now; the mixer may be gone after this returns.
+                if Thread.isMainThread, let self, self.generation == token {
+                    self.controls.conferenceEnding(conference, state)
+                }
                 DispatchQueue.main.async {
                     guard let self, self.generation == token else { return }
                     self.controls.conferenceState(sdk, conference, state)

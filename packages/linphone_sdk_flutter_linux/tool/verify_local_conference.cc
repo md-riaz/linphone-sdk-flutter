@@ -130,12 +130,19 @@ double Level(const std::string& path, double frequency, uint32_t rate) {
   const size_t count = std::min<size_t>(rate, (bytes.size() - 44) / 2);
   std::vector<int16_t> samples(count);
   std::memcpy(samples.data(), bytes.data() + (bytes.size() & ~size_t{1}) - count * 2, count * 2);
-  double re = 0, im = 0;
-  for (size_t i = 0; i < count; ++i) {
-    re += samples[i] * std::cos(2 * M_PI * frequency * i / rate);
-    im += samples[i] * std::sin(2 * M_PI * frequency * i / rate);
+  // Average short blocks: one dropped sample shifts the phase of a tone, which
+  // would cancel it over a long block. Test tones are multiples of 20 Hz.
+  const size_t block = rate / 20;
+  double sum = 0;
+  for (size_t start = 0; start + block <= count; start += block) {
+    double re = 0, im = 0;
+    for (size_t i = 0; i < block; ++i) {
+      re += samples[start + i] * std::cos(2 * M_PI * frequency * i / rate);
+      im += samples[start + i] * std::sin(2 * M_PI * frequency * i / rate);
+    }
+    sum += 2 * std::sqrt(re * re + im * im) / block;
   }
-  return 2 * std::sqrt(re * re + im * im) / count;
+  return sum / (count / block);
 }
 
 uint32_t Rate(const Peer& peer) {
@@ -191,6 +198,8 @@ LinphoneCore* StartCore(int port, const std::string& identity) {
   linphone_core_enable_video_capture(core, FALSE);
   linphone_core_enable_video_display(core, FALSE);
   linphone_core_set_ring(core, nullptr);
+  // Tones are judged by level, so keep the echo canceller from changing them.
+  linphone_core_enable_echo_cancellation(core, FALSE);
   if (linphone_core_start(core) != 0) Fail("start Core");
   return core;
 }
@@ -325,6 +334,102 @@ void TestLeaveAndRejoin() {
   HangUpAll();
 }
 
+// Checks a finished mixed recording: a complete header, then who is audible in
+// one second of audio that starts at `second`.
+struct Heard {
+  bool anna, ben, host;
+};
+
+void CheckRecording(const std::string& path, double second, Heard expected, const std::string& what) {
+  std::ifstream in(path, std::ios::binary);
+  const std::string wav((std::istreambuf_iterator<char>(in)), {});
+  const auto field = [&](size_t offset) {
+    uint32_t value = 0;
+    if (wav.size() >= offset + 4) std::memcpy(&value, wav.data() + offset, 4);
+    return value;
+  };
+  const uint32_t rate = field(24);
+  // The SDK writes the header over the first samples, so the data size in it
+  // is the size of the whole file: 44 bytes too large.
+  Check(wav.compare(0, 4, "RIFF") == 0 && wav.compare(8, 4, "WAVE") == 0 && rate == 16000 &&
+            field(40) == wav.size(),
+        what + ": closed WAV with a complete header");
+  const size_t first = 44 + static_cast<size_t>(second * rate) * 2;
+  if (wav.size() < first + rate * 2) Fail(what + ": recording is too short");
+  const std::string part = path + ".part";
+  std::ofstream(part, std::ios::binary) << wav.substr(0, 44) << wav.substr(first, rate * 2);
+  const double anna = Level(part, peers[0].tone, rate), ben = Level(part, peers[1].tone, rate),
+               local = Level(part, kHostTone, rate);
+  char detail[96];
+  std::snprintf(detail, sizeof detail, " (anna %.0f, ben %.0f, host %.0f)", anna, ben, local);
+  const auto matches = [](double level, bool audible) { return audible ? level > 1000 : level < 100; };
+  Check(matches(anna, expected.anna) && matches(ben, expected.ben) && matches(local, expected.host),
+        what + ": expected voices" + detail);
+}
+
+std::string finish_on_end;
+
+void OnConferenceState(LinphoneCore*, LinphoneConference* conference, LinphoneConferenceState state) {
+  // Adapters finish a recording here when the SDK ends the conference.
+  if (finish_on_end.empty() || state == LinphoneConferenceStateCreated) return;
+  sdk::StopConferenceRecorder(conference);
+  const std::string path = std::move(finish_on_end);
+  finish_on_end.clear();
+  CheckRecording(path, 1, {true, false, true}, "recording when the last call hangs up");
+}
+
+void TestRecording() {
+  auto &anna = peers[0], &ben = peers[1];
+  DialAndWait(anna);
+  DialAndWait(ben);
+  auto* conference = Merge({anna.host_leg, ben.host_leg});
+  CheckHears(anna, ben.tone, "ben");
+  const std::string through = work + "/through.wav", parked = work + "/parked.wav", last = work + "/last.wav";
+  std::ofstream(through).close();  // Adapters reserve an empty file.
+  Check(sdk::StartConferenceRecorder(conference, through.c_str()), "start recording");
+  Pump(3000);
+  sdk::LeaveLocalMixer(conference);
+  Pump(3000);
+  Check(sdk::JoinLocalMixer(conference), "rejoin while recording");
+  Pump(3000);
+  Check(sdk::RemoveConferenceCall(conference, ben.host_leg), "remove a call while recording");
+  Pump(3000);
+  Check(linphone_conference_is_recording(conference), "the recorder is still running");
+  sdk::StopConferenceRecorder(conference);
+  Check(!linphone_conference_is_recording(conference), "stop recording");
+  CheckRecording(through, 1.2, {true, true, true}, "recording while joined");
+  CheckRecording(through, 4.2, {true, true, false}, "recording after leaving");
+  CheckRecording(through, 7.2, {true, true, true}, "recording after rejoining");
+  CheckRecording(through, 10.5, {true, false, true}, "recording after removing a call");
+
+  sdk::LeaveLocalMixer(conference);
+  Check(sdk::StartConferenceRecorder(conference, parked.c_str()), "start a second recording while parked");
+  Pump(2500);
+  sdk::StopConferenceRecorder(conference);
+  CheckRecording(parked, 1, {true, false, false}, "recording while parked");
+
+  Check(sdk::JoinLocalMixer(conference), "rejoin");
+  const std::string missing = work + "/missing/file.wav";
+  sdk::StartConferenceRecorder(conference, missing.c_str());
+  Pump(300);
+  sdk::StopConferenceRecorder(conference);
+  Check(!std::ifstream(missing).good() && !linphone_conference_is_recording(conference),
+        "an unwritable path leaves no recorder behind");
+
+  Check(sdk::StartConferenceRecorder(conference, last.c_str()), "start a third recording");
+  Pump(2500);
+  auto* callbacks = linphone_factory_create_core_cbs(linphone_factory_get());
+  linphone_core_cbs_set_conference_state_changed(callbacks, &OnConferenceState);
+  linphone_core_add_callbacks(host, callbacks);
+  finish_on_end = last;
+  linphone_call_terminate(anna.host_leg);
+  Check(Eventually([] { return finish_on_end.empty(); }), "the SDK ends the conference with its last call");
+  linphone_core_remove_callbacks(host, callbacks);
+  linphone_core_cbs_unref(callbacks);
+  linphone_conference_unref(conference);
+  HangUpAll();
+}
+
 void TestPartialMerge() {
   auto &anna = peers[0], &ben = peers[1], &cleo = peers[2];
   DialAndWait(anna);
@@ -385,6 +490,7 @@ int main(int argc, char** argv) {
   Check(sdk::CreateLocalConference(host) == nullptr, "no conference without an account");
   RegisterHost();
   TestLeaveAndRejoin();
+  TestRecording();
   TestPartialMerge();
   TestSameRemote();
   for (auto& peer : peers) {
@@ -395,6 +501,6 @@ int main(int argc, char** argv) {
   linphone_core_stop(host);
   linphone_core_unref(host);
   linphone_core_cbs_unref(callbacks);
-  std::puts("PASS: local conference leave, rejoin, membership and merge rollback with real SDK media.");
+  std::puts("PASS: local conference leave, rejoin, membership, recording and merge rollback with real SDK media.");
   return 0;
 }

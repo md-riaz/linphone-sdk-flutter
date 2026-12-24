@@ -48,8 +48,8 @@ class SettingsPage extends StatelessWidget {
                 secondary: const Icon(Icons.fiber_manual_record_outlined),
                 title: const Text('Allow call recording'),
                 subtitle: const Text(
-                  'Applies to new calls. Get consent where the law requires '
-                  'it.',
+                  'Applies to new calls and conferences. Get consent where '
+                  'the law requires it.',
                 ),
                 value: controller.allowRecording,
                 onChanged: controller.setAllowRecording,

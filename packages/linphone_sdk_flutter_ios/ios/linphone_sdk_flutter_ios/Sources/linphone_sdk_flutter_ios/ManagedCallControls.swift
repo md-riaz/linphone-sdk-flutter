@@ -21,6 +21,7 @@ final class ManagedCallControls {
         "removeConferenceCall", "leaveConference", "rejoinConference", "getConference",
         "endConference", "getAudioDevices", "setAudioDevices",
         "transferCall", "transferCallToCall",
+        "startConferenceRecording", "stopConferenceRecording",
     ]
 
     private struct ConferenceSnapshot: Equatable {
@@ -41,6 +42,8 @@ final class ManagedCallControls {
     private var recordingCalls: Set<String> = []
     private var conference: (id: String, value: Conference)?
     private var reportedConference: ConferenceSnapshot?
+    // Set only while the mixer of the current conference records.
+    private var conferenceRecordingPath: String?
     private var doNotDisturb = false
     private var eventGeneration = 0
 
@@ -61,6 +64,7 @@ final class ManagedCallControls {
         recordingCalls.removeAll()
         conference = nil
         reportedConference = nil
+        conferenceRecordingPath = nil
         doNotDisturb = false
     }
 
@@ -115,11 +119,33 @@ final class ManagedCallControls {
 
     func conferenceState(_ sdk: Core, _ changed: Conference, _ state: Conference.State) {
         guard let conference, conference.value.getCobject == changed.getCobject else { return }
+        // The recording result goes out before the conference's ended event.
+        conferenceEnding(changed, state)
         reportConference(sdk, state: state)
         if [.Terminated, .Deleted, .CreationFailed].contains(state) {
             self.conference = nil
             reportedConference = nil
         }
+    }
+
+    // Call synchronously from the SDK notification, while the mixer still exists.
+    func conferenceEnding(_ changed: Conference, _ state: Conference.State) {
+        guard let conference, conference.value.getCobject == changed.getCobject,
+              [.TerminationPending, .Terminated, .Deleted, .CreationFailed].contains(state) else { return }
+        finishConferenceRecording()
+    }
+
+    // Closes the mixer file, which is when the SDK writes the WAV header. Returns
+    // nil when nothing records, so every teardown path can call it.
+    @discardableResult
+    func finishConferenceRecording() -> Bool? {
+        guard let path = conferenceRecordingPath, let conference else { return nil }
+        conferenceRecordingPath = nil
+        // A torn down mixer has closed the file itself, so only the file counts.
+        _ = conference.value.stopRecording()
+        let saved = !conference.value.isRecording && isWrittenRecording(path)
+        onEvent?(conferenceRecordingEvent(saved ? "Stopped" : "Failed", id: conference.id))
+        return saved
     }
 
     func states(_ sdk: Core?) -> [[String: Any]] {
@@ -129,6 +155,9 @@ final class ManagedCallControls {
         }
         if let snapshot = conferenceSnapshot(sdk) {
             result.append(conferenceEvent(snapshot, state: snapshot.state))
+        }
+        if conferenceRecordingPath != nil, let conference {
+            result.append(conferenceRecordingEvent("Started", id: conference.id))
         }
         return result
     }
@@ -141,7 +170,7 @@ final class ManagedCallControls {
         switch method {
         case "getManagedCapabilities":
             return ["multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                    "conferencePresence"]
+                    "conferencePresence", "conferenceRecording"]
         case "getCalls":
             return try liveCalls(sdk).map { call in
                 var snapshot = addressing(call)
@@ -231,6 +260,31 @@ final class ManagedCallControls {
             guard saved else {
                 throw ManagedCallFailure("RECORDING_FAILED", "No finalized WAV with audio was produced.")
             }
+        case "startConferenceRecording":
+            let target = try requireActiveConference(args)
+            let id = try string(args, "conferenceId")
+            guard conferenceRecordingPath == nil else {
+                throw ManagedCallFailure("RECORDING_ACTIVE", "This conference is already recording.")
+            }
+            let path = try recordingPath(string(args, "filePath"))
+            try reserveRecording(path)
+            // The SDK reports success even if the file does not open.
+            guard target.startRecording(path: path) == 0, target.isRecording else {
+                if target.isRecording { _ = target.stopRecording() }
+                removeEmptyReservation(path)
+                onEvent?(conferenceRecordingEvent("Failed", id: id))
+                throw ManagedCallFailure("RECORDING_FAILED", "Liblinphone did not start the recorder.")
+            }
+            conferenceRecordingPath = path
+            onEvent?(conferenceRecordingEvent("Started", id: id))
+        case "stopConferenceRecording":
+            _ = try requireConference(args)
+            guard let saved = finishConferenceRecording() else {
+                throw ManagedCallFailure("RECORDING_NOT_ACTIVE", "This conference is not recording.")
+            }
+            guard saved else {
+                throw ManagedCallFailure("RECORDING_FAILED", "No finalized WAV with audio was produced.")
+            }
         case "createConference":
             guard let sdk, let callIds = args["callIds"] as? [String],
                   callIds.count >= 2, Set(callIds).count == callIds.count else {
@@ -308,6 +362,7 @@ final class ManagedCallControls {
             return conferenceSnapshot(sdk)?.wire
         case "endConference":
             let target = try requireConference(args)
+            finishConferenceRecording()
             guard target.terminate() == 0 else {
                 throw ManagedCallFailure("CONFERENCE_FAILED", "Liblinphone could not end the conference.")
             }
@@ -459,6 +514,10 @@ final class ManagedCallControls {
         ["kind": "conference", "state": state, "conferenceId": snapshot.id, "conference": snapshot.wire]
     }
 
+    private func conferenceRecordingEvent(_ state: String, id: String) -> [String: Any] {
+        ["kind": "recording", "state": state, "conferenceId": id]
+    }
+
     private func reportConference(_ sdk: Core?, state: Conference.State? = nil) {
         guard let snapshot = conferenceSnapshot(sdk, state: state) else { return }
         reportedConference = snapshot
@@ -545,6 +604,26 @@ final class ManagedCallControls {
                 "RECORDING_PATH", "Choose a new absolute WAV file in a writable directory.")
         }
         return path.path
+    }
+
+    // Claims the name so that nothing existing, links included, gets written.
+    private func reserveRecording(_ path: String) throws {
+        // A path armed for a call recording is taken although no file exists yet.
+        let file = recordingPaths.values.contains(path)
+            ? -1 : open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard file >= 0 else {
+            throw ManagedCallFailure(
+                "RECORDING_PATH", "Choose a new absolute WAV file in a writable directory.")
+        }
+        _ = close(file)
+    }
+
+    private func removeEmptyReservation(_ path: String) {
+        let manager = FileManager.default
+        guard let attributes = try? manager.attributesOfItem(atPath: path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              (attributes[.size] as? NSNumber)?.uint64Value == 0 else { return }
+        try? manager.removeItem(atPath: path)
     }
 
     private func isWrittenRecording(_ path: String) -> Bool {

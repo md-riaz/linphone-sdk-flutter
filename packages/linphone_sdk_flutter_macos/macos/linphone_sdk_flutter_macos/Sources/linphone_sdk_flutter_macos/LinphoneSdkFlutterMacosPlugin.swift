@@ -222,10 +222,15 @@ private final class SipEngine {
         iteration?.invalidate()
         guard let core else { return }
         let delegate = self.delegate
+        let controls = self.controls
         if Thread.isMainThread {
+            controls.finishConferenceRecording()
             Self.stopOnMain(core, delegate: delegate)
         } else {
-            DispatchQueue.main.async { Self.stopOnMain(core, delegate: delegate) }
+            DispatchQueue.main.async {
+                controls.finishConferenceRecording()
+                Self.stopOnMain(core, delegate: delegate)
+            }
         }
     }
 
@@ -385,6 +390,7 @@ private final class SipEngine {
         guard shutdownDeadline == nil else { return }
         shutdownDeadline = Self.deadline(afterSeconds: 5)
         unregisterDeadline = nil
+        controls.finishConferenceRecording()
         // Liblinphone will unregister and terminate calls on its iteration loop.
         if core.globalState == .On {
             core.stopAsync()
@@ -482,6 +488,7 @@ private final class SipEngine {
     private func finishShutdown(error: FlutterError? = nil) {
         iteration?.invalidate()
         iteration = nil
+        controls.finishConferenceRecording()
         if let core { Self.stopOnMain(core, delegate: delegate) }
         core = nil
         if Self.owner === self { Self.owner = nil }

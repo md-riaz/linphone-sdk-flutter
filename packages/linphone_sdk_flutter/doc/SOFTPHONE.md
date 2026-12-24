@@ -147,6 +147,9 @@ Future<void> start() => sip.startRecording(callId, recordingPath);
 Future<void> stop() => sip.stopRecording(callId);
 ```
 
+This section covers single calls. To record a conference mix, see
+[Record the conference](#record-the-conference).
+
 Use `answerCall(incomingId, recordFilePath: recordingPath)` for an incoming
 call you intend to record. Keep `.wav` only at the end of the path; Android
 rejects a path that contains it anywhere else. The destination is not overwritten; choose a
@@ -156,7 +159,8 @@ do not assume a later `startRecording` can change the media configuration.
 The file is not ready to play or share merely because the start request
 succeeded. Stop recording, then check that the file exists, is nonempty and
 opens as expected. Use an app-provided player and storage layer. Stop the
-recording before holding, transferring or merging the call. Handle
+recording before holding, transferring or merging the call; a recorded call
+cannot be merged. Handle
 recording errors without treating them as SIP hang-up. Do not reuse the same
 file for a second recorder, or assume a per-call recording automatically
 continues as a conference mix.
@@ -223,6 +227,48 @@ give a `SipConference` with `id`, `state`, `phase`, `joined` and `callIds`. A
 conference event can repeat an unchanged state (usually `Created`) when only
 the membership or `joined` changes, so treat it as an update.
 
+### Record the conference
+
+When `SipCapability.conferenceRecording` is reported (not in `5.5.49-rc.3` or
+earlier), record the local mix to one WAV file. Start once the conference is
+active. No path is prepared when the calls start.
+
+```dart
+final path = SipRecordingPath(appOwnedAbsoluteWavPath);
+await sip.startConferenceRecording(conferenceId, path);
+// Later:
+await sip.stopConferenceRecording(conferenceId);
+```
+
+The file holds the host microphone while you are joined, plus all remote legs.
+It continues through leave, rejoin, add and remove. Leaving keeps recording the
+remote legs only, so keep the indicator visible while the user consults someone
+else.
+
+Drive the indicator from events of kind `recording` that carry
+`conferenceId` (they have no `callId`):
+
+```dart
+if (event.kind == SipEventKind.recording && event.conferenceId != null) {
+  switch (event.recordingPhase!) {
+    case SipRecordingPhase.started:
+      showConferenceRecording(true);
+    case SipRecordingPhase.stopped:
+      showConferenceRecording(false);
+      addRecordingToHistory(); // The file is complete only now.
+    case SipRecordingPhase.failed:
+      showConferenceRecording(false);
+    case SipRecordingPhase.unknown:
+      break;
+  }
+}
+```
+
+Ending the conference finalizes the file, as do the last leg hanging up and
+`shutdown()`, so keep your event subscription until then. Naming, history,
+consent and playback belong to your app. A conference leg cannot start a call
+recording.
+
 ## 7. Offer transfers where the adapter supports them
 
 When `SipCapability.transfer` is present, offer blind and attended transfer.
@@ -264,7 +310,8 @@ Do not hold call IDs or native audio device IDs across a successful shutdown.
   treat the list as historical.
 - **Conference controls:** select at least two eligible calls; render
   membership from confirmed state, not optimistic UI alone. Where supported,
-  offer leave or rejoin according to `joined`.
+  offer leave or rejoin according to `joined`, and record or stop recording
+  where supported.
 - **Audio settings and recordings:** current route choices, DND, recording
   controls and app-managed file browsing or playback.
 

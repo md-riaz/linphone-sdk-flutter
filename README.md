@@ -25,7 +25,8 @@ endorsed by Belledonne Communications.
 - Blind and attended transfer
 - Local audio conference mixed on the device, which the local user can leave
   and rejoin (leave and rejoin are not in `5.5.49-rc.3` or earlier)
-- WAV recording of individual calls
+- WAV recording of individual calls and of the local conference mix (the mix
+  is not in `5.5.49-rc.3` or earlier)
 - Audio input and output selection
 - Do not disturb for new incoming calls
 - Typed registration, call, conference and recording events
@@ -136,7 +137,8 @@ shows raw SDK states and errors for testing.
 - One SIP account and one local conference at a time.
 - TLS protects signalling, not media. The managed API has no setting to require
   SRTP or ZRTP, and none for STUN, TURN or codecs.
-- Conference mixes cannot be recorded; record individual calls instead.
+- A conference recording is one mixed file, without separate participant
+  tracks. It is complete only after it is stopped.
 - Calls in one conference need different remote SIP addresses.
 - A conference stays when one remote call is left. In `5.5.49-rc.3` and earlier,
   Android, iOS, macOS and Linux turn it back into a normal call.

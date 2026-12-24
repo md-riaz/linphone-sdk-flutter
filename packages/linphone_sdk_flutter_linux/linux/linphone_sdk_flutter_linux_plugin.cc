@@ -42,6 +42,8 @@ using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
 using linphone_sdk_flutter::ReadLocalConference;
+using linphone_sdk_flutter::StartConferenceRecorder;
+using linphone_sdk_flutter::StopConferenceRecorder;
 using linphone_sdk_flutter::RemoveConferenceCall;
 using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 using linphone_sdk_flutter_linux::CallName;
@@ -147,6 +149,14 @@ bool IsRecordPath(const char* path) {
          lstat(path, &existing) != 0 && errno == ENOENT;
 }
 
+// Creates the empty file exclusively, so that the SDK never opens a foreign one.
+bool ReserveRecording(const char* path) {
+  const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) return false;
+  close(fd);
+  return true;
+}
+
 bool RecordingHasPayload(const char* path) {
   struct stat file {};
   // Check the actual, finalized WAV rather than trusting the SDK state flag.
@@ -198,6 +208,7 @@ struct Session {
       nullptr, linphone_conference_unref};
   std::string conference_id;
   LocalConferenceSnapshot last_conference;
+  std::string conference_recording;  // Path of the running mixed recording.
   GWeakRef events;
 
   explicit Session(FlEventChannel* channel) {
@@ -364,10 +375,22 @@ struct Session {
 
   // Reports state, membership and joined changes. `event` names a failed
   // operation that leaves the native conference state as it is.
+  // Closes the mixed recording and reports the finished file once.
+  bool FinishConferenceRecording() {
+    if (conference_recording.empty()) return false;
+    const std::string path = std::move(conference_recording);
+    conference_recording.clear();
+    StopConferenceRecorder(conference.get());
+    const bool written = RecordingHasPayload(path.c_str());
+    Emit("recording", written ? "Stopped" : "Failed", "conferenceId", conference_id.c_str());
+    return written;
+  }
+
   void PollConference(bool force = false, const char* event = nullptr) {
     if (!conference) return;
     auto snapshot = ReadLocalConference(core, conference.get());
     const auto state = snapshot.state;
+    if (state != LinphoneConferenceStateCreated) FinishConferenceRecording();
     if (force || event || !(snapshot == last_conference)) {
       g_autoptr(FlValue) value = ConferenceValue(snapshot);
       last_conference = std::move(snapshot);
@@ -452,6 +475,9 @@ struct Session {
         }
       }
       self->PollConference(true);
+      if (!self->conference_recording.empty()) {
+        self->Emit("recording", "Started", "conferenceId", self->conference_id.c_str());
+      }
     }
     linphone_core_iterate(self->core);
     self->PollConference();
@@ -530,6 +556,7 @@ struct Session {
     do_not_disturb = false;
     saved_ring.clear();
     if (core == nullptr) return;
+    FinishConferenceRecording();
     if (callbacks != nullptr) {
       linphone_core_remove_callbacks(core, callbacks);
       linphone_core_cbs_unref(callbacks);
@@ -887,12 +914,10 @@ struct Session {
         Fail(message, "INVALID_RECORDING_PATH", "The recording file cannot be created.");
         return;
       }
-      int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-      if (fd < 0) {
+      if (!ReserveRecording(path)) {
         Fail(message, "RECORDING_FILE_ERROR", "The recording file could not be reserved.");
         return;
       }
-      close(fd);
       linphone_call_start_recording(call);
       if (!IsLive(linphone_call_get_state(call)) || !IsRecording(call)) {
         unlink(path);
@@ -982,6 +1007,32 @@ struct Session {
     PollConference(true);
   }
 
+  void StartConferenceRecording(FlMethodCall* message, FlValue* args) {
+    if (!conference_recording.empty()) {
+      Fail(message, "RECORDING_ACTIVE", "This conference is already being recorded.");
+      return;
+    }
+    const char* path = StringArgument(args, "filePath");
+    if (!IsRecordPath(path)) {
+      Fail(message, "INVALID_RECORDING_PATH",
+           "Use a new absolute .wav path in a writable directory.");
+      return;
+    }
+    if (!ReserveRecording(path)) {
+      Fail(message, "RECORDING_FILE_ERROR", "The recording file could not be reserved.");
+      return;
+    }
+    if (!StartConferenceRecorder(conference.get(), path)) {
+      unlink(path);
+      Emit("recording", "Failed", "conferenceId", conference_id.c_str());
+      Fail(message, "RECORDING_START_FAILED", "The SDK recorder did not start.");
+      return;
+    }
+    conference_recording = path;
+    Emit("recording", "Started", "conferenceId", conference_id.c_str());
+    Success(message);
+  }
+
   void OperateConference(FlMethodCall* message, FlValue* args, std::string_view method) {
     PollConference();
     const char* id = StringArgument(args, "conferenceId");
@@ -996,7 +1047,22 @@ struct Session {
       Fail(message, "INVALID_CONFERENCE_STATE", "This local conference is not active.");
       return;
     }
+    if (method == "startConferenceRecording") {
+      StartConferenceRecording(message, args);
+      return;
+    }
+    if (method == "stopConferenceRecording") {
+      if (conference_recording.empty()) {
+        Fail(message, "NOT_RECORDING", "This conference is not being recorded.");
+      } else if (!FinishConferenceRecording()) {
+        Fail(message, "RECORDING_FILE_ERROR", "The recorder produced no audio data.");
+      } else {
+        Success(message);
+      }
+      return;
+    }
     if (method == "endConference") {
+      FinishConferenceRecording();
       ok = linphone_conference_terminate(conf) == 0;
     } else if (method == "leaveConference") {
       ok = LeaveLocalMixer(conf);
@@ -1136,7 +1202,7 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   else if (method == "getManagedCapabilities") {
     g_autoptr(FlValue) capabilities = fl_value_new_list();
     for (const char* feature : {"multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                                "conferencePresence"}) {
+                                "conferencePresence", "conferenceRecording"}) {
       fl_value_append_take(capabilities, fl_value_new_string(feature));
     }
     fl_method_call_respond_success(call, capabilities, nullptr);
@@ -1154,6 +1220,7 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   } else if (method == "createConference") session->CreateConference(call, args);
   else if (method == "addConferenceCall" || method == "removeConferenceCall" ||
            method == "leaveConference" || method == "rejoinConference" ||
+           method == "startConferenceRecording" || method == "stopConferenceRecording" ||
            method == "endConference") {
     session->OperateConference(call, args, method);
   } else if (method == "getConference") {

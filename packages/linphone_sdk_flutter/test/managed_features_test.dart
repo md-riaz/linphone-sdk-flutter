@@ -32,6 +32,7 @@ void main() {
           'multiCall',
           'conference',
           'conferencePresence',
+          'conferenceRecording',
           'futureVendorOnly',
         ],
         'dialCall' => first.value,
@@ -65,6 +66,7 @@ void main() {
       SipCapability.multiCall,
       SipCapability.conference,
       SipCapability.conferencePresence,
+      SipCapability.conferenceRecording,
     });
     expect(
       await sip.dialCall(
@@ -90,6 +92,8 @@ void main() {
     await sip.leaveConference(mixer);
     await sip.rejoinConference(mixer);
     expect(await sip.getConference(), isNull);
+    await sip.startConferenceRecording(mixer, path);
+    await sip.stopConferenceRecording(mixer);
     await sip.hangUpCall(first);
     await sip.setAudioDevices(outputId: const SipAudioDeviceId('usb'));
     expect(commands.map((entry) => [entry.method, entry.arguments]), [
@@ -168,6 +172,14 @@ void main() {
         {'conferenceId': 'm1'},
       ],
       ['getConference', null],
+      [
+        'startConferenceRecording',
+        {'conferenceId': 'm1', 'filePath': '/tmp/local-test.wav'},
+      ],
+      [
+        'stopConferenceRecording',
+        {'conferenceId': 'm1'},
+      ],
       [
         'hangUpCall',
         {'callId': 'c1'},
@@ -292,6 +304,49 @@ void main() {
     await expectation;
   });
 
+  test('conference recording events carry only the conference ID', () async {
+    final received = sip.events.take(3).toList();
+    await Future<void>.delayed(Duration.zero);
+    for (final state in ['Started', 'Stopped', 'Failed']) {
+      await messenger.handlePlatformMessage(
+        events.name,
+        const StandardMethodCodec().encodeSuccessEnvelope({
+          'kind': 'recording',
+          'state': state,
+          'conferenceId': 'm1',
+        }),
+        (_) {},
+      );
+    }
+    final recorded = await received;
+    expect(recorded.map((event) => event.recordingPhase), [
+      SipRecordingPhase.started,
+      SipRecordingPhase.stopped,
+      SipRecordingPhase.failed,
+    ]);
+    for (final event in recorded) {
+      expect(event.kind, SipEventKind.recording);
+      expect(event.conferenceId, mixer);
+      expect(event.callId, isNull);
+      expect(event.conferencePhase, isNull);
+    }
+  });
+
+  test('native conference recording errors reach the caller', () async {
+    messenger.setMockMethodCallHandler(methods, (_) async {
+      throw PlatformException(code: 'RECORDING_ACTIVE');
+    });
+    final active = throwsA(
+      isA<PlatformException>().having(
+        (error) => error.code,
+        'code',
+        'RECORDING_ACTIVE',
+      ),
+    );
+    await expectLater(sip.startConferenceRecording(mixer, path), active);
+    await expectLater(sip.stopConferenceRecording(mixer), active);
+  });
+
   test('incoming early media remains an actionable incoming phase', () {
     const event = SipEvent(
       SipEventKind.call,
@@ -322,6 +377,14 @@ void main() {
       const blank = SipConferenceId('  ');
       await expectLater(sip.leaveConference(blank), throwsArgumentError);
       await expectLater(sip.rejoinConference(blank), throwsArgumentError);
+      await expectLater(
+        sip.startConferenceRecording(blank, path),
+        throwsArgumentError,
+      );
+      await expectLater(
+        sip.stopConferenceRecording(blank),
+        throwsArgumentError,
+      );
       expect(commands, isEmpty);
     },
   );
@@ -337,6 +400,14 @@ void main() {
       );
       await expectLater(
         sip.getConference(),
+        throwsA(isA<MissingPluginException>()),
+      );
+      await expectLater(
+        sip.startConferenceRecording(mixer, path),
+        throwsA(isA<MissingPluginException>()),
+      );
+      await expectLater(
+        sip.stopConferenceRecording(mixer),
         throwsA(isA<MissingPluginException>()),
       );
     },

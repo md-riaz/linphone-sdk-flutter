@@ -19,15 +19,18 @@ final class ManagedRecordingWav {
             if (size <= 44 || input.readInt() != RIFF) return false;
             long riffSize = readUint32(input);
             if (input.readInt() != WAVE) return false;
-            // 5.5.49's native PCM writer can declare RIFF size four bytes
-            // short. In either case verify the actual PCM data independently.
-            if (riffSize != size - 8 && riffSize != size - 12) return false;
+            // 5.5.49 writes a new file's header over its first 44 bytes of
+            // audio, and the RIFF size is four bytes short. The data size is
+            // then the size of the whole file.
+            boolean headerOverAudio = riffSize == size + 32;
+            if (!headerOverAudio && riffSize != size - 8 && riffSize != size - 12) return false;
             int blockAlignment = 0;
             while (size - input.getFilePointer() >= 8) {
                 int chunk = input.readInt();
                 long bytes = readUint32(input);
                 long body = input.getFilePointer();
-                if (bytes > size - body) return false;
+                boolean overlapped = headerOverAudio && chunk == DATA && body == 44 && bytes == size;
+                if (bytes > size - body && !overlapped) return false;
                 if (chunk == FMT) {
                     if (bytes < 16 || readUint16(input) != 1) return false; // PCM
                     int channels = readUint16(input);

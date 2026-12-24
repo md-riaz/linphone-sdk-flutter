@@ -127,6 +127,12 @@ abstract class LinphonePlatform extends PlatformInterface {
       throw UnimplementedError('rejoinConference');
   Future<SipConference?> getConference() =>
       throw UnimplementedError('getConference');
+  Future<void> startConferenceRecording(
+    SipConferenceId conferenceId,
+    SipRecordingPath filePath,
+  ) => throw UnimplementedError('startConferenceRecording');
+  Future<void> stopConferenceRecording(SipConferenceId conferenceId) =>
+      throw UnimplementedError('stopConferenceRecording');
   Future<List<SipAudioDevice>> getAudioDevices() =>
       throw UnimplementedError('getAudioDevices');
   Future<void> setAudioDevices({
@@ -401,6 +407,19 @@ final class MethodChannelLinphone extends LinphonePlatform {
   Future<SipConference?> getConference() async => _optionalConference(
     await _methods.invokeMethod<Object?>('getConference'),
   );
+  @override
+  Future<void> startConferenceRecording(
+    SipConferenceId conferenceId,
+    SipRecordingPath filePath,
+  ) => _methods.invokeMethod<void>('startConferenceRecording', {
+    'conferenceId': conferenceId.value,
+    'filePath': filePath.value,
+  });
+  @override
+  Future<void> stopConferenceRecording(SipConferenceId conferenceId) =>
+      _methods.invokeMethod<void>('stopConferenceRecording', {
+        'conferenceId': conferenceId.value,
+      });
   @override
   Future<List<SipAudioDevice>> getAudioDevices() async => List.unmodifiable(
     (await _list('getAudioDevices')).map((value) {

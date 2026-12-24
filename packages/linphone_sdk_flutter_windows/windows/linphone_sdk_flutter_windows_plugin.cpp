@@ -63,6 +63,8 @@ using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
 using linphone_sdk_flutter::ReadLocalConference;
+using linphone_sdk_flutter::StartConferenceRecorder;
+using linphone_sdk_flutter::StopConferenceRecorder;
 using linphone_sdk_flutter::RemoveConferenceCall;
 using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
 
@@ -294,6 +296,9 @@ class Plugin final : public flutter::Plugin {
               if (conference_) {
                 ReportConference();
               }
+              if (!conference_recording_.empty()) {
+                Emit("recording", "Started", "conferenceId", conference_id_);
+              }
               return nullptr;
             },
             [this](const EncodableValue*)
@@ -432,11 +437,23 @@ class Plugin final : public flutter::Plugin {
     });
   }
 
+  // Closes the mixed recording and reports the finished file once.
+  bool FinishConferenceRecording() {
+    if (conference_recording_.empty()) return false;
+    const std::string path = std::move(conference_recording_);
+    conference_recording_.clear();
+    StopConferenceRecorder(conference_.get());
+    const bool written = HasRecordedAudio(path);
+    Emit("recording", written ? "Stopped" : "Failed", "conferenceId", conference_id_);
+    return written;
+  }
+
   // `event` can name a failed operation that leaves the native conference
   // state as it is; otherwise the event carries that state.
   void ReportConference(const char* event = nullptr) {
     if (!core_ || !conference_) return;
     last_conference_ = ReadLocalConference(core_, conference_.get());
+    if (last_conference_.state != LinphoneConferenceStateCreated) FinishConferenceRecording();
     const auto value = ConferenceValue(last_conference_);
     Emit("conference", event ? event : ConferenceState(last_conference_.state),
          "conferenceId", conference_id_, nullptr, &value);
@@ -530,6 +547,7 @@ class Plugin final : public flutter::Plugin {
     unregister_deadline_.reset();
     remove_account_after_iterate_ = false;
     if (core_) {
+      FinishConferenceRecording();
       linphone_core_set_user_data(core_, nullptr);
       if (callbacks_) linphone_core_remove_callbacks(core_, callbacks_);
       linphone_core_stop(core_);
@@ -1016,6 +1034,29 @@ class Plugin final : public flutter::Plugin {
     result.Success(EncodableValue(conference_id_));
   }
 
+  void StartConferenceRecording(const flutter::MethodCall<EncodableValue>& args,
+                                MethodResult& result) {
+    if (!conference_recording_.empty()) {
+      result.Error("RECORDING_ACTIVE", "This conference is already being recorded.");
+      return;
+    }
+    const auto* path = GetString(args, "filePath");
+    if (!path || !FreshRecordingPath(*path) ||
+        std::any_of(armed_recordings_.begin(), armed_recordings_.end(),
+                    [&](const auto& entry) { return entry.second.path == *path; })) {
+      result.Error("RECORDING_PATH_INVALID", "Use a fresh absolute WAV path in an existing folder.");
+      return;
+    }
+    if (!StartConferenceRecorder(conference_.get(), path->c_str())) {
+      Emit("recording", "Failed", "conferenceId", conference_id_);
+      result.Error("SDK_REJECTED", "Liblinphone did not enter recording state.");
+      return;
+    }
+    conference_recording_ = *path;
+    Emit("recording", "Started", "conferenceId", conference_id_);
+    result.Success();
+  }
+
   void ConferenceCommand(const std::string& method,
                          const flutter::MethodCall<EncodableValue>& args,
                          MethodResult& result) {
@@ -1031,8 +1072,23 @@ class Plugin final : public flutter::Plugin {
       result.Error("CONFERENCE_WRONG_STATE", "The managed conference is not active.");
       return;
     }
+    if (method == "startConferenceRecording") {
+      StartConferenceRecording(args, result);
+      return;
+    }
+    if (method == "stopConferenceRecording") {
+      if (conference_recording_.empty()) {
+        result.Error("RECORDING_NOT_ACTIVE", "There is no active conference recording.");
+      } else if (!FinishConferenceRecording()) {
+        result.Error("RECORDING_FILE_INVALID", "No WAV audio data was written.");
+      } else {
+        result.Success();
+      }
+      return;
+    }
     bool accepted = false;
     if (method == "endConference") {
+      FinishConferenceRecording();
       accepted = linphone_conference_terminate(conference) == 0;
     } else if (method == "leaveConference") {
       accepted = LeaveLocalMixer(conference);
@@ -1140,7 +1196,7 @@ class Plugin final : public flutter::Plugin {
           EncodableValue("multiCall"), EncodableValue("recording"),
           EncodableValue("doNotDisturb"), EncodableValue("conference"),
           EncodableValue("audioDevices"), EncodableValue("transfer"),
-          EncodableValue("conferencePresence"),
+          EncodableValue("conferencePresence"), EncodableValue("conferenceRecording"),
       }));
     } else if (method == "getCalls") {
       GetCalls(result);
@@ -1167,7 +1223,8 @@ class Plugin final : public flutter::Plugin {
       CreateConference(call, result);
     } else if (method == "addConferenceCall" || method == "removeConferenceCall" ||
                method == "leaveConference" || method == "rejoinConference" ||
-               method == "endConference") {
+               method == "startConferenceRecording" ||
+               method == "stopConferenceRecording" || method == "endConference") {
       ConferenceCommand(method, call, result);
     } else if (method == "getConference") {
       GetConference(result);
@@ -1246,6 +1303,7 @@ class Plugin final : public flutter::Plugin {
   Conference conference_{nullptr, linphone_conference_unref};
   std::string conference_id_;
   LocalConferenceSnapshot last_conference_;
+  std::string conference_recording_;  // Path of the running mixed recording.
   bool delete_conference_after_iterate_ = false;
   Account account_{nullptr, linphone_account_unref};
   AuthInfo auth_{nullptr, linphone_auth_info_unref};

@@ -41,6 +41,7 @@ into your app together with [`lib/sip_address.dart`](lib/sip_address.dart).
 | Merge calls into a conference | `merge`, `removeFromConference` |
 | Leave a conference and rejoin it | `leaveConference`, `rejoinConference` |
 | Record a call | `_newRecordingPath`, `toggleRecording` |
+| Record a conference | `toggleConferenceRecording`, `_onConferenceRecording` |
 
 | Path | Contents |
 | --- | --- |

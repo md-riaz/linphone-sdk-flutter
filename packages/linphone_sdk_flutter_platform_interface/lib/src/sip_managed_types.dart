@@ -12,6 +12,9 @@ enum SipCapability {
 
   /// Leaving and rejoining the local mixer, and conference snapshots.
   conferencePresence,
+
+  /// Recording the local conference mix to one WAV file.
+  conferenceRecording,
 }
 
 /// Call ownership relative to the local SIP account.
@@ -206,7 +209,7 @@ enum SipConferencePhase {
       };
 }
 
-/// Recognized state of an explicitly requested call recording.
+/// Recognized state of an explicitly requested call or conference recording.
 enum SipRecordingPhase {
   started,
   stopped,

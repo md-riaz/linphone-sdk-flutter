@@ -56,8 +56,7 @@ disconnecting the existing call, audio route changes, normal call WAV
 recording start/stop and playback of the resulting file, blind/attended
 transfer where supported by the test server, and conference merge, add, remove
 and end. Confirm selected participants can hear one another and failed merges
-do not silently disconnect unrelated calls. Conference-mix recording is
-outside this contract.
+do not silently disconnect unrelated calls.
 
 Check leaving and rejoining with a conference of at least two independent SIP
 endpoints. The [Linux loopback test](../packages/linphone_sdk_flutter_linux/README.md#local-conference-media-test)
@@ -70,6 +69,21 @@ covers the SDK behavior with virtual audio; it does not replace these checks.
 | Consultation: leave, dial, end the call or let it fail, rejoin | The conference calls hear neither side of the consultation; the conference is intact after rejoining |
 | Third leg: merge the consultation call with `addConferenceCall` | The local user is rejoined and all three remote endpoints hear one another |
 | One remaining leg: remove or hang up calls until one is left | The conference stays with that call (the example shows it as "In conference"; `getConference()` lists it in `callIds`) and two-way audio while joined; ending the conference or hanging up that call ends it |
+
+Check conference recording with a conference of at least two independent SIP
+endpoints. Play each finished file and record the result for each platform.
+
+| Check | Expected result |
+|---|---|
+| Record with the local user joined, everyone speaking in turn, then stop | One `Started` and one `Stopped`, both with `conferenceId` and no `callId`; the file plays the local microphone and all remote legs |
+| Leave, rejoin, add and remove a leg while recording | Recording continues; while left the file has the remote legs only and no local microphone |
+| Start before joining again: leave first, then record and stop | The file has the remote legs |
+| End the conference, or hang up every leg, while recording | One `Stopped`; the file is complete and playable |
+| Shut down or detach the app while recording | The file is finalized and playable |
+| Start twice, use an existing file or an unwritable path | The request fails; no existing file changes and an active recording continues |
+| Change the audio device while recording | The change is applied and recording continues |
+| Merge a call that is being recorded; record a conference leg by itself | Both are refused |
+| Attach a new event listener while recording | `Started` is sent again with `conferenceId` |
 
 Exercise the app using `LinphoneSdk` only. No Dart timer, raw handle, or manual
 `iterate()` is part of this test. Extra SDK features such as push and video

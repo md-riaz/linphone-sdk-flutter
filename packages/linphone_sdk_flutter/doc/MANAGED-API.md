@@ -19,10 +19,10 @@ the same managed session.
 control only when the matching capability is present, then still validate
 the relevant call or device state. The returned capability means the adapter
 advertises the contract; it does **not** mean a hardware/media test passed.
-All five adapters report all seven capabilities; `5.5.49-rc.3` and earlier
-releases do not have `conferencePresence`. An adapter that supports only basic
-calling may report an empty set. A missing capability must not be silently
-treated as a successful unused operation.
+All five adapters report all eight capabilities; `5.5.49-rc.3` and earlier
+releases do not have `conferencePresence` or `conferenceRecording`. An adapter
+that supports only basic calling may report an empty set. A missing capability
+must not be silently treated as a successful unused operation.
 
 | Capability | Advertised operation group |
 |---|---|
@@ -31,6 +31,7 @@ treated as a successful unused operation.
 | `SipCapability.doNotDisturb` | Decline new inbound calls without ending current calls |
 | `SipCapability.conference` | Create a local conference from existing calls; add, remove and end |
 | `SipCapability.conferencePresence` | Leave and rejoin the local conference; read a membership snapshot |
+| `SipCapability.conferenceRecording` | Start and stop one WAV recording of the local conference mix |
 | `SipCapability.audioDevices` | List input/output-capable native devices and apply supported selections |
 | `SipCapability.transfer` | Request blind transfer to a SIP URI or attended transfer to another live call |
 
@@ -62,7 +63,9 @@ or media is audible.
 `recording`), the native `state` name, optional `callId` and `conferenceId`
 values, and optional `remoteUri` (`Uri`) or `remoteDisplayName` for UI.
 Conference events also carry a `SipConference` snapshot in
-`SipEvent.conference` when the adapter reports `conferencePresence`. The
+`SipEvent.conference` when the adapter reports `conferencePresence`. A call
+recording event carries `callId`; a conference recording event carries
+`conferenceId` and no `callId`. The
 getters `registrationPhase`, `callPhase`, `conferencePhase` and
 `recordingPhase` map the native state to a typed phase; each is null for other
 event kinds. Treat remote identity as untrusted display data and always use
@@ -111,6 +114,8 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | `leaveConference(conferenceId)` | Take the local microphone and speaker out of the mix. Remote calls stay connected and hear each other; none is held or ended. |
 | `rejoinConference(conferenceId)` | Put the local user back into the mix. A running standalone call is held first. |
 | `getConference()` → `Future<SipConference?>` | The current local conference, or null when there is none. `SipConference` has `id`, native `state`, `phase`, `joined` and `callIds`. |
+| `startConferenceRecording(SipConferenceId conferenceId, SipRecordingPath filePath)` | Record the conference mix to a new WAV file. The conference must be active. |
+| `stopConferenceRecording(conferenceId)` | Stop and finalize the file. The file is complete only after the `Stopped` event. |
 
 The compatibility calls `dial(uri)`, `answer()` and `hangUp()` remain for a
 single-call client. To build a multi-call UI, consistently use the ID-based
@@ -140,11 +145,53 @@ queued a resume, so read their state from the following call events. If that can
 with state `RollbackFailed` (phase `failed`) carries the snapshot of what is
 still merged.
 
+## Recording a conference
+
+These operations require `SipCapability.conferenceRecording` (not in
+`5.5.49-rc.3` or earlier). Start once the conference phase is `active`, with a
+fresh absolute `.wav` path in a writable directory. The path rules are those of
+call recording, but nothing is pre-armed when dialing or answering, and an
+existing file is never overwritten. One conference recording can be active.
+
+```dart
+await sip.startConferenceRecording(
+  conferenceId,
+  SipRecordingPath(freshAbsoluteWavPath),
+);
+// Later:
+await sip.stopConferenceRecording(conferenceId);
+```
+
+The file holds the host microphone while the local user is `joined`, plus all
+remote legs. It is mono 16-bit at the mixer rate (16 kHz by default). Leave,
+rejoin, add and remove do not interrupt it. **Leaving keeps recording the
+remote legs only.**
+
+Events have `kind` `recording`, the `conferenceId` and no `callId`;
+`recordingPhase` is `started`, `stopped` or `failed`. The file is complete only
+after `stopped`; before that its WAV header is empty. Do not use the file after
+`failed`. A listener that attaches during a recording receives `started` again,
+so keep the path yourself. Events do not include it.
+
+The SDK writes the WAV header over the first 44 bytes of audio, so the header
+states 44 bytes more audio than the file holds. Code that parses the file must
+stop at its end.
+
+Ending the conference, its last leg hanging up, or `shutdown()` also finalizes
+the recording and reports `stopped` or `failed`. Do not depend on the order of
+that event and the conference's ended event.
+
+A recorded call cannot be merged, and a conference leg cannot start a call
+recording. A conference recording does not block audio device changes.
+
+Your app owns file names, storage, history, access, retention, playback,
+sharing, the recording indicator and any consent the law requires.
+
 ## Limits and platform differences
 
 - Up to eight calls can be live at once, with one local conference.
 - `dial(uri)` fails while another call is live; use `dialCall` for a second call.
-- Stop a recording before you hold, transfer or merge the call.
+- Stop a call recording before you hold, transfer or merge the call.
 - Hold and resume apply to standalone calls, not to conference participants.
 - Calls in one conference need different remote SIP addresses.
 - Do not disturb declines with a "busy" reason on iOS, macOS, Windows and Linux,
@@ -174,8 +221,8 @@ states, not SIP passwords, Authorization headers or private file paths.
 |---|---|
 | Audio calling and call controls | Managed facade, when advertised and the call state permits it |
 | Local conference | Managed facade, when advertised; not a remote conference server |
-| Call recording | Individual calls only in this contract; app chooses a fresh path and handles storage, access and retention |
-| Mixed conference recording or separate participant tracks | Not an advertised managed operation |
+| Call recording | Individual calls and the local conference mix; app chooses a fresh path and handles storage, access, retention, consent and playback |
+| Separate participant tracks | Not an advertised managed operation |
 | Blind or attended transfer | Managed facade when `SipCapability.transfer` is reported; provider and media outcomes still require verification |
 | Persistent call history and recording playback | App implements storage and playback; no managed history/player contract |
 | Push, OS call UI, background wake, OS-level DND | Host-app integrations; not provided by these foreground methods |

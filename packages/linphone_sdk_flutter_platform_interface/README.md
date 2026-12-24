@@ -25,6 +25,12 @@ channels that the default `MethodChannelLinphone` uses:
 - **Conference presence:** `leaveConference` and `rejoinConference` take
   `conferenceId`. `getConference` returns `null` or a snapshot map with `id`,
   `state`, `joined` (bool) and `callIds`.
+- **Conference recording:** `startConferenceRecording` takes `conferenceId`
+  and `filePath`; `stopConferenceRecording` takes `conferenceId`. Both return
+  `null`. Their events use kind `recording` with state `Started`, `Stopped` or
+  `Failed`, carry `conferenceId` and no `callId`. A new listener gets `Started`
+  again while recording is active. Send `Stopped` only for a finalized file
+  with audio, and finalize once before the mixer goes away.
 - **Events:** a map with `kind` (`registration`, `call`, `conference` or
   `recording`) and `state`, a native state name. Optional keys are `callId`,
   `conferenceId`, `remoteUri`, `remoteDisplayName` and, on conference events,

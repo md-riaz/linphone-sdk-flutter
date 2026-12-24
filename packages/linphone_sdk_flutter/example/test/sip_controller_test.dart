@@ -254,6 +254,60 @@ void main() {
     expect(sip.conference, isNull);
   });
 
+  test('a conference recording follows events through leave', () async {
+    sip.setAllowRecording(true);
+    await startConference();
+    await sip.toggleConferenceRecording();
+    final arguments = native.argumentsOf('startConferenceRecording')! as Map;
+    expect(arguments['conferenceId'], 'room');
+    expect(arguments['filePath'], endsWith('.wav'));
+    expect(sip.isConferenceRecording(sip.conferenceId), isTrue);
+    await sip.leaveConference();
+    await pumpEventQueue();
+    expect(sip.isConferenceRecording(sip.conferenceId), isTrue);
+    expect(sip.recordings, isEmpty);
+    await sip.toggleConferenceRecording();
+    expect(sip.isConferenceRecording(sip.conferenceId), isFalse);
+    expect(sip.recordings, [arguments['filePath']]);
+  });
+
+  test('ending a conference saves its recording', () async {
+    sip.setAllowRecording(true);
+    await startConference();
+    await sip.toggleConferenceRecording();
+    final path =
+        (native.argumentsOf('startConferenceRecording')! as Map)['filePath'];
+    const room = SipConferenceId('room');
+    await sip.endConference();
+    await pumpEventQueue();
+    expect(sip.inConference, isFalse);
+    expect(sip.isConferenceRecording(room), isFalse);
+    expect(sip.recordings, [path]);
+    expect(native.methods, isNot(contains('stopConferenceRecording')));
+  });
+
+  test('a refused conference recording shows no indicator', () async {
+    sip.setAllowRecording(true);
+    await startConference();
+    native.failures['startConferenceRecording'] = PlatformException(
+      code: 'RECORDING_ACTIVE',
+      message: 'A recording is already active.',
+    );
+    await sip.toggleConferenceRecording();
+    await pumpEventQueue();
+    expect(sip.isConferenceRecording(sip.conferenceId), isFalse);
+    expect(sip.recordings, isEmpty);
+    expect(messages, ['A recording is already active.']);
+  });
+
+  test('a conference is not recorded unless it is allowed', () async {
+    await startConference();
+    await sip.toggleConferenceRecording();
+    await pumpEventQueue();
+    expect(native.methods, isNot(contains('startConferenceRecording')));
+    expect(messages, [contains('Turn on call recording')]);
+  });
+
   test('a failed change keeps the conference', () async {
     await startConference();
     await native.emit({
