@@ -58,8 +58,8 @@ locally.
 
 The adapter implements and reports every managed capability: `multiCall`,
 `recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `audioDevices` and `transfer`. It
-allows one account, eight concurrent calls and one local conference.
+`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
+It allows one account, eight concurrent calls and one local conference.
 
 - The SDK configuration is held in memory, and push is disabled. Events and
   errors on the Flutter channels do not include credentials.

@@ -463,6 +463,18 @@ class SipController extends ChangeNotifier {
     await _sdk.startConferenceRecording(conference, path);
   });
 
+  /// One snapshot, or null when there is none. Errors are not shown, because
+  /// the statistics view asks again.
+  Future<SipConferenceStatistics?> loadConferenceStatistics() async {
+    final conference = _conferenceId;
+    if (conference == null) return null;
+    try {
+      return await _sdk.getConferenceStatistics(conference);
+    } on Object {
+      return null;
+    }
+  }
+
   Future<List<SipAudioDevice>> loadAudioDevices() async {
     var devices = const <SipAudioDevice>[];
     await _attempt(() async => devices = await _sdk.getAudioDevices());

@@ -21,12 +21,14 @@ import org.linphone.core.AuthInfo;
 import org.linphone.core.AudioDevice;
 import org.linphone.core.Call;
 import org.linphone.core.CallParams;
+import org.linphone.core.CallStats;
 import org.linphone.core.Conference;
 import org.linphone.core.ConferenceParams;
 import org.linphone.core.Core;
 import org.linphone.core.CoreListenerStub;
 import org.linphone.core.Factory;
 import org.linphone.core.GlobalState;
+import org.linphone.core.PayloadType;
 import org.linphone.core.Reason;
 import org.linphone.core.RegistrationState;
 import org.linphone.core.TransportType;
@@ -262,7 +264,7 @@ final class LinphoneSipEngine {
 
     List<String> getManagedCapabilities() {
         return Arrays.asList("multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                "conferencePresence", "conferenceRecording");
+                "conferencePresence", "conferenceRecording", "conferenceStatistics");
     }
 
     List<Map<String, String>> getCalls() {
@@ -694,17 +696,84 @@ final class LinphoneSipEngine {
 
     private Map<String, Object> conferenceSnapshot(Conference.State state) {
         List<String> members = new ArrayList<>();
-        if (core != null) {
-            for (Call call : core.getCalls()) {
-                if (isLive(call) && ownsConference(call.getConference())) members.add(idFor(call));
-            }
-        }
+        for (Call call : conferenceCalls()) members.add(idFor(call));
         Map<String, Object> snapshot = new HashMap<>();
         snapshot.put("id", conferenceId);
         snapshot.put("state", state.name());
         snapshot.put("joined", conference.isIn());
         snapshot.put("callIds", members);
         return snapshot;
+    }
+
+    private List<Call> conferenceCalls() {
+        List<Call> attached = new ArrayList<>();
+        if (core == null) return attached;
+        for (Call call : core.getCalls()) {
+            if (isLive(call) && ownsConference(call.getConference())) attached.add(call);
+        }
+        return attached;
+    }
+
+    /** A read-only snapshot taken on request; it emits nothing. */
+    Map<String, Object> getConferenceStatistics(String id) {
+        Conference current = requireConference(id);
+        List<Map<String, Object>> legs = new ArrayList<>();
+        for (Call call : conferenceCalls()) legs.add(callStatistics(call));
+        String filter = core.getEchoCancellerFilterName();
+        Map<String, Object> statistics = new HashMap<>();
+        statistics.put("conferenceId", conferenceId);
+        statistics.put("joined", current.isIn());
+        statistics.put("echoCancellationEnabled", core.isEchoCancellationEnabled());
+        statistics.put("echoCancellerFilter", filter == null || filter.isEmpty() ? null : filter);
+        statistics.put("inputRoute", route(current.getInputAudioDevice()));
+        statistics.put("outputRoute", route(current.getOutputAudioDevice()));
+        statistics.put("legs", legs);
+        return statistics;
+    }
+
+    // Only the type: device names can identify people.
+    private static String route(AudioDevice device) {
+        return device == null ? null : device.getType().name();
+    }
+
+    // The SDK returns 0 for values it does not know yet, so those stay null.
+    private Map<String, Object> callStatistics(Call call) {
+        Map<String, Object> leg = new HashMap<>();
+        leg.put("callId", idFor(call));
+        CallParams params = call.getCurrentParams();
+        PayloadType payload = params == null ? null : params.getUsedAudioPayloadType();
+        if (payload != null) {
+            String codec = payload.getMimeType();
+            if (codec != null && !codec.isEmpty()) leg.put("codec", codec);
+            if (payload.getClockRate() > 0) leg.put("clockRateHz", payload.getClockRate());
+        }
+        CallStats stats = call.getAudioStats();
+        if (stats == null) return leg;
+        long sent = stats.getRtpPacketSent();
+        long received = stats.getRtpPacketRecv();
+        leg.put("packetsSent", sent);
+        leg.put("packetsReceived", received);
+        if (received != 0) {
+            leg.put("packetsLost", stats.getRtpCumPacketLoss());
+            leg.put("packetsLate", stats.getLatePacketsCumulativeNumber());
+            leg.put("lossPercent", finite(stats.getLocalLossRate()));
+            leg.put("latePercent", finite(stats.getLocalLateRate()));
+            leg.put("receiveKbps", finite(stats.getDownloadBandwidth()));
+        }
+        if (sent != 0) leg.put("sendKbps", finite(stats.getUploadBandwidth()));
+        Double roundTrip = finite(stats.getRoundTripDelay() * 1000);
+        if (roundTrip != null && roundTrip > 0) {
+            leg.put("roundTripMs", roundTrip);
+            // Without a usable RTCP report this getter only logs a warning.
+            leg.put("remoteLossPercent", finite(stats.getReceiverLossRate()));
+        }
+        Double jitterBuffer = finite(stats.getJitterBufferSizeMs());
+        if (jitterBuffer != null && jitterBuffer > 0) leg.put("jitterBufferMs", jitterBuffer);
+        return leg;
+    }
+
+    private static Double finite(float value) {
+        return Float.isNaN(value) || Float.isInfinite(value) ? null : Double.valueOf(value);
     }
 
     private void emitConference(String event, Conference.State state) {

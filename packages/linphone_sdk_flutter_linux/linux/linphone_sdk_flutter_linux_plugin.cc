@@ -32,6 +32,7 @@ constexpr gint64 kUnregisterTimeoutUs = 8 * G_USEC_PER_SEC;
 template <typename T, void (*Unref)(T*)>
 using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 
+using linphone_sdk_flutter::AudioRouteName;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
 using linphone_sdk_flutter::HasSameRemote;
@@ -41,6 +42,7 @@ using linphone_sdk_flutter::JoiningInterruptsRecording;
 using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
+using linphone_sdk_flutter::ReadLegStatistics;
 using linphone_sdk_flutter::ReadLocalConference;
 using linphone_sdk_flutter::StartConferenceRecorder;
 using linphone_sdk_flutter::StopConferenceRecorder;
@@ -373,8 +375,61 @@ struct Session {
     fl_method_call_respond_success(message, value, nullptr);
   }
 
-  // Reports state, membership and joined changes. `event` names a failed
-  // operation that leaves the native conference state as it is.
+  static void SetOptional(FlValue* map, const char* key, const std::optional<int64_t>& value) {
+    if (value) fl_value_set_string_take(map, key, fl_value_new_int(*value));
+  }
+
+  static void SetOptional(FlValue* map, const char* key, const std::optional<double>& value) {
+    if (value) fl_value_set_string_take(map, key, fl_value_new_float(*value));
+  }
+
+  static void SetOptional(FlValue* map, const char* key, const char* value) {
+    if (value && *value) fl_value_set_string_take(map, key, fl_value_new_string(value));
+  }
+
+  // Leaves out every value that the SDK has not measured.
+  void GetConferenceStatistics(FlMethodCall* message, FlValue* args) {
+    PollConference();
+    const char* id = StringArgument(args, "conferenceId");
+    if (!id || !conference || conference_id != id) {
+      Fail(message, "NO_CONFERENCE", "This local conference is not active.");
+      return;
+    }
+    const auto snapshot = ReadLocalConference(core, conference.get());
+    g_autoptr(FlValue) value = fl_value_new_map();
+    fl_value_set_string_take(value, "conferenceId", fl_value_new_string(conference_id.c_str()));
+    fl_value_set_string_take(value, "joined", fl_value_new_bool(snapshot.joined));
+    fl_value_set_string_take(value, "echoCancellationEnabled",
+                             fl_value_new_bool(linphone_core_echo_cancellation_enabled(core)));
+    SetOptional(value, "echoCancellerFilter", linphone_core_get_echo_canceller_filter_name(core));
+    SetOptional(value, "inputRoute",
+                AudioRouteName(linphone_conference_get_input_audio_device(conference.get())));
+    SetOptional(value, "outputRoute",
+                AudioRouteName(linphone_conference_get_output_audio_device(conference.get())));
+    FlValue* legs = fl_value_new_list();
+    for (auto* call : snapshot.calls) {
+      const auto leg = ReadLegStatistics(call);
+      FlValue* entry = fl_value_new_map();
+      fl_value_set_string_take(entry, "callId", fl_value_new_string(CallId(call).c_str()));
+      SetOptional(entry, "codec", leg.codec.c_str());
+      SetOptional(entry, "clockRateHz", leg.clock_rate_hz);
+      SetOptional(entry, "packetsSent", leg.packets_sent);
+      SetOptional(entry, "packetsReceived", leg.packets_received);
+      SetOptional(entry, "packetsLost", leg.packets_lost);
+      SetOptional(entry, "packetsLate", leg.packets_late);
+      SetOptional(entry, "lossPercent", leg.loss_percent);
+      SetOptional(entry, "latePercent", leg.late_percent);
+      SetOptional(entry, "remoteLossPercent", leg.remote_loss_percent);
+      SetOptional(entry, "roundTripMs", leg.round_trip_ms);
+      SetOptional(entry, "jitterBufferMs", leg.jitter_buffer_ms);
+      SetOptional(entry, "receiveKbps", leg.receive_kbps);
+      SetOptional(entry, "sendKbps", leg.send_kbps);
+      fl_value_append_take(legs, entry);
+    }
+    fl_value_set_string_take(value, "legs", legs);
+    fl_method_call_respond_success(message, value, nullptr);
+  }
+
   // Closes the mixed recording and reports the finished file once.
   bool FinishConferenceRecording() {
     if (conference_recording.empty()) return false;
@@ -386,6 +441,8 @@ struct Session {
     return written;
   }
 
+  // Reports state, membership and joined changes. `event` names a failed
+  // operation that leaves the native conference state as it is.
   void PollConference(bool force = false, const char* event = nullptr) {
     if (!conference) return;
     auto snapshot = ReadLocalConference(core, conference.get());
@@ -1202,7 +1259,8 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   else if (method == "getManagedCapabilities") {
     g_autoptr(FlValue) capabilities = fl_value_new_list();
     for (const char* feature : {"multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                                "conferencePresence", "conferenceRecording"}) {
+                                "conferencePresence", "conferenceRecording",
+                                "conferenceStatistics"}) {
       fl_value_append_take(capabilities, fl_value_new_string(feature));
     }
     fl_method_call_respond_success(call, capabilities, nullptr);
@@ -1225,6 +1283,8 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     session->OperateConference(call, args, method);
   } else if (method == "getConference") {
     session->GetConference(call);
+  } else if (method == "getConferenceStatistics") {
+    session->GetConferenceStatistics(call, args);
   } else if (method == "getAudioDevices" || method == "setAudioDevices") {
     session->AudioDevices(call, args, method == "setAudioDevices");
   }

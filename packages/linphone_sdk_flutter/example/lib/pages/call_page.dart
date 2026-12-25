@@ -344,6 +344,14 @@ class _Controls extends StatelessWidget {
                     ? () => showTransferSheet(context, controller, call)
                     : null,
               ),
+            if (inConference &&
+                call.conferenceId == controller.conferenceId &&
+                controller.supports(SipCapability.conferenceStatistics))
+              _CallButton(
+                label: 'Stats',
+                icon: Icons.query_stats,
+                onPressed: () => showStatisticsSheet(context, controller),
+              ),
             if (controller.supports(SipCapability.conference))
               _CallButton(
                 label: 'Merge',

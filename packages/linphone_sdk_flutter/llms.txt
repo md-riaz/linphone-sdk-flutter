@@ -16,5 +16,8 @@ Use disposable test credentials and app-controlled writable recording paths.
 With SipCapability.conferenceRecording (not in 5.5.49-rc.3 or earlier), use
 startConferenceRecording and stopConferenceRecording; the file is complete only
 after the recording event reports Stopped.
+With SipCapability.conferenceStatistics (not in 5.5.49-rc.3 or earlier), poll
+getConferenceStatistics every 2-5 seconds while needed; null means not
+measured, never 0.
 
 - [Machine-readable managed contract](doc/managed-contract.json) for capabilities and channel contracts. Apps should still use the typed Dart methods.

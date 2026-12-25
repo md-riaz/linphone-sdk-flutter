@@ -269,6 +269,23 @@ Ending the conference finalizes the file, as do the last leg hanging up and
 consent and playback belong to your app. A conference leg cannot start a call
 recording.
 
+### Show conference statistics
+
+When `SipCapability.conferenceStatistics` is reported (not in `5.5.49-rc.3` or
+earlier), read a snapshot while your statistics view is open, every 2 to 5
+seconds, and stop when it closes:
+
+```dart
+final statistics = await sip.getConferenceStatistics(conferenceId);
+```
+
+Show a null value as not measured, not as 0. The packet counters are
+cumulative. Round-trip, jitter buffer and remote loss values follow RTCP
+reports; loss, late and bandwidth values can read 0 in the first second. The
+[field reference](MANAGED-API.md#conference-statistics) lists each unit. Mixer
+cuts, jitter buffer resets and ticker delay are not exposed by Liblinphone
+5.5.49. Thresholds, reporting and privacy belong to your app.
+
 ## 7. Offer transfers where the adapter supports them
 
 When `SipCapability.transfer` is present, offer blind and attended transfer.

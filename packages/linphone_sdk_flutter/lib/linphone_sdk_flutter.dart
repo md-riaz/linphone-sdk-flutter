@@ -10,9 +10,11 @@ export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_pla
         SipAudioDevice,
         SipAudioDeviceId,
         SipCallId,
+        SipCallStatistics,
         SipConference,
         SipConferenceId,
         SipConferencePhase,
+        SipConferenceStatistics,
         SipRecordingPhase,
         SipRegistrationPhase,
         SipDtmfTone,
@@ -254,6 +256,18 @@ final class LinphoneSdk {
         _requireValue(conferenceId.value, 'conferenceId');
         return platform.stopConferenceRecording(conferenceId);
       });
+
+  /// Reads the conference's audio statistics once.
+  ///
+  /// Nothing is pushed; ask again for newer values, every few seconds at most.
+  /// A null value was not measured. Requires
+  /// [SipCapability.conferenceStatistics].
+  Future<SipConferenceStatistics> getConferenceStatistics(
+    SipConferenceId conferenceId,
+  ) => _usingManaged((platform) {
+    _requireValue(conferenceId.value, 'conferenceId');
+    return platform.getConferenceStatistics(conferenceId);
+  });
 
   Future<List<SipAudioDevice>> getAudioDevices() =>
       _usingManaged((platform) => platform.getAudioDevices());

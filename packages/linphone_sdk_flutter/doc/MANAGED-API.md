@@ -19,10 +19,11 @@ the same managed session.
 control only when the matching capability is present, then still validate
 the relevant call or device state. The returned capability means the adapter
 advertises the contract; it does **not** mean a hardware/media test passed.
-All five adapters report all eight capabilities; `5.5.49-rc.3` and earlier
-releases do not have `conferencePresence` or `conferenceRecording`. An adapter
-that supports only basic calling may report an empty set. A missing capability
-must not be silently treated as a successful unused operation.
+All five adapters report all nine capabilities; `5.5.49-rc.3` and earlier
+releases do not have `conferencePresence`, `conferenceRecording` or
+`conferenceStatistics`. An adapter that supports only basic calling may report an
+empty set. A missing capability must not be silently treated as a successful
+unused operation.
 
 | Capability | Advertised operation group |
 |---|---|
@@ -32,6 +33,7 @@ must not be silently treated as a successful unused operation.
 | `SipCapability.conference` | Create a local conference from existing calls; add, remove and end |
 | `SipCapability.conferencePresence` | Leave and rejoin the local conference; read a membership snapshot |
 | `SipCapability.conferenceRecording` | Start and stop one WAV recording of the local conference mix |
+| `SipCapability.conferenceStatistics` | Read audio statistics of the local conference and its calls on request |
 | `SipCapability.audioDevices` | List input/output-capable native devices and apply supported selections |
 | `SipCapability.transfer` | Request blind transfer to a SIP URI or attended transfer to another live call |
 
@@ -116,6 +118,7 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | `getConference()` → `Future<SipConference?>` | The current local conference, or null when there is none. `SipConference` has `id`, native `state`, `phase`, `joined` and `callIds`. |
 | `startConferenceRecording(SipConferenceId conferenceId, SipRecordingPath filePath)` | Record the conference mix to a new WAV file. The conference must be active. |
 | `stopConferenceRecording(conferenceId)` | Stop and finalize the file. The file is complete only after the `Stopped` event. |
+| `getConferenceStatistics(SipConferenceId conferenceId)` → `Future<SipConferenceStatistics>` | One snapshot of the conference audio. No events are sent. |
 
 The compatibility calls `dial(uri)`, `answer()` and `hangUp()` remain for a
 single-call client. To build a multi-call UI, consistently use the ID-based
@@ -186,6 +189,54 @@ recording. A conference recording does not block audio device changes.
 
 Your app owns file names, storage, history, access, retention, playback,
 sharing, the recording indicator and any consent the law requires.
+
+## Conference statistics
+
+`getConferenceStatistics` requires `SipCapability.conferenceStatistics` (not in
+`5.5.49-rc.3` or earlier). It changes nothing and fails for an unknown
+conference.
+
+```dart
+final statistics = await sip.getConferenceStatistics(conferenceId);
+for (final leg in statistics.legs) {
+  final roundTrip = leg.roundTripMs; // Null until it has been measured.
+}
+```
+
+**A null value means not measured or not reported. It is never a zero,** so do
+not replace it with one.
+
+| `SipConferenceStatistics` | Meaning |
+|---|---|
+| `conferenceId` | The conference that was asked about |
+| `joined` | Whether the local user is in the mix |
+| `echoCancellationEnabled` | The Core's setting, which the SDK applies when the local user joins the mixer |
+| `echoCancellerFilter` | Echo canceller filter name of the Core; null for the SDK default |
+| `inputRoute`, `outputRoute` | Type of the conference's audio device, such as `Speaker`, `Bluetooth` or `Unknown`; null when the SDK reports none, for example after leaving. Device names and IDs are not included |
+| `legs` | One `SipCallStatistics` per call attached to the conference, in the order of `SipConference.callIds` |
+
+| `SipCallStatistics` | Unit and meaning |
+|---|---|
+| `callId` | The call |
+| `codec`, `clockRateHz` | Audio codec in use and its clock rate in Hz |
+| `packetsSent`, `packetsReceived` | RTP packets, cumulative for the stream |
+| `packetsLost` | Cumulative lost packets; duplicates can make it negative |
+| `packetsLate` | Cumulative packets that arrived too late to be played |
+| `lossPercent`, `latePercent` | Percent of incoming packets lost or late, measured by the SDK about once a second |
+| `remoteLossPercent` | Percent (0 to 100) loss that the remote end reports |
+| `roundTripMs` | Round-trip time in milliseconds |
+| `jitterBufferMs` | Jitter buffer size in milliseconds |
+| `receiveKbps`, `sendKbps` | Bandwidth in kbit/s |
+
+`packetsLost`, `remoteLossPercent`, `roundTripMs` and `jitterBufferMs` follow
+RTCP reports, which are exchanged every few seconds. Loss, late and bandwidth
+values are updated about once a second and can read 0 in the first second. Polling every 2 to 5 seconds is enough. Values that
+depend on received or sent packets are null until there are any, and round-trip
+and remote loss are null until a usable RTCP report arrives.
+
+Liblinphone 5.5.49 has no API for mixer cuts, jitter buffer resets or ticker
+delay, so they are not reported. Your app owns thresholds, quality judgments,
+reporting and privacy.
 
 ## Limits and platform differences
 

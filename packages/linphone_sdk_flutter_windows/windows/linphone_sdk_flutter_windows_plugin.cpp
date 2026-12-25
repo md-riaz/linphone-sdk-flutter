@@ -53,6 +53,7 @@ using CallRef = LinphonePtr<LinphoneCall, linphone_call_unref>;
 
 using Conference = LinphonePtr<LinphoneConference, linphone_conference_unref>;
 
+using linphone_sdk_flutter::AudioRouteName;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
 using linphone_sdk_flutter::HasSameRemote;
@@ -62,6 +63,7 @@ using linphone_sdk_flutter::JoiningInterruptsRecording;
 using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
+using linphone_sdk_flutter::ReadLegStatistics;
 using linphone_sdk_flutter::ReadLocalConference;
 using linphone_sdk_flutter::StartConferenceRecorder;
 using linphone_sdk_flutter::StopConferenceRecorder;
@@ -473,6 +475,56 @@ class Plugin final : public flutter::Plugin {
       return;
     }
     result.Success(ConferenceValue(ReadLocalConference(core_, conference_.get())));
+  }
+
+  // Leaves out every value that the SDK has not measured.
+  void GetConferenceStatistics(const flutter::MethodCall<EncodableValue>& args,
+                               MethodResult& result) {
+    const auto* id = GetString(args, "conferenceId");
+    if (!core_ || !conference_ || !id || *id != conference_id_ ||
+        delete_conference_after_iterate_) {
+      result.Error("CONFERENCE_NOT_FOUND", "The managed conference is not active.");
+      return;
+    }
+    const auto set = [](EncodableMap& map, const char* key, const auto& value) {
+      if (value) map[EncodableValue(key)] = EncodableValue(*value);
+    };
+    const auto set_text = [](EncodableMap& map, const char* key, const char* value) {
+      if (value && *value) map[EncodableValue(key)] = EncodableValue(value);
+    };
+    const auto snapshot = ReadLocalConference(core_, conference_.get());
+    EncodableList legs;
+    for (auto* call : snapshot.calls) {
+      const auto leg = ReadLegStatistics(call);
+      EncodableMap entry{{EncodableValue("callId"), EncodableValue(CallId(call))}};
+      set_text(entry, "codec", leg.codec.c_str());
+      set(entry, "clockRateHz", leg.clock_rate_hz);
+      set(entry, "packetsSent", leg.packets_sent);
+      set(entry, "packetsReceived", leg.packets_received);
+      set(entry, "packetsLost", leg.packets_lost);
+      set(entry, "packetsLate", leg.packets_late);
+      set(entry, "lossPercent", leg.loss_percent);
+      set(entry, "latePercent", leg.late_percent);
+      set(entry, "remoteLossPercent", leg.remote_loss_percent);
+      set(entry, "roundTripMs", leg.round_trip_ms);
+      set(entry, "jitterBufferMs", leg.jitter_buffer_ms);
+      set(entry, "receiveKbps", leg.receive_kbps);
+      set(entry, "sendKbps", leg.send_kbps);
+      legs.emplace_back(std::move(entry));
+    }
+    EncodableMap value{
+        {EncodableValue("conferenceId"), EncodableValue(conference_id_)},
+        {EncodableValue("joined"), EncodableValue(snapshot.joined)},
+        {EncodableValue("echoCancellationEnabled"),
+         EncodableValue(linphone_core_echo_cancellation_enabled(core_) != 0)},
+        {EncodableValue("legs"), EncodableValue(std::move(legs))},
+    };
+    set_text(value, "echoCancellerFilter", linphone_core_get_echo_canceller_filter_name(core_));
+    set_text(value, "inputRoute",
+             AudioRouteName(linphone_conference_get_input_audio_device(conference_.get())));
+    set_text(value, "outputRoute",
+             AudioRouteName(linphone_conference_get_output_audio_device(conference_.get())));
+    result.Success(EncodableValue(std::move(value)));
   }
 
   bool Start(MethodResult& result) {
@@ -1197,6 +1249,7 @@ class Plugin final : public flutter::Plugin {
           EncodableValue("doNotDisturb"), EncodableValue("conference"),
           EncodableValue("audioDevices"), EncodableValue("transfer"),
           EncodableValue("conferencePresence"), EncodableValue("conferenceRecording"),
+          EncodableValue("conferenceStatistics"),
       }));
     } else if (method == "getCalls") {
       GetCalls(result);
@@ -1228,6 +1281,8 @@ class Plugin final : public flutter::Plugin {
       ConferenceCommand(method, call, result);
     } else if (method == "getConference") {
       GetConference(result);
+    } else if (method == "getConferenceStatistics") {
+      GetConferenceStatistics(call, result);
     } else if (method == "getAudioDevices" || method == "setAudioDevices") {
       AudioDevices(method, call, result);
     } else if (method == "shutdown") {

@@ -15,6 +15,9 @@ enum SipCapability {
 
   /// Recording the local conference mix to one WAV file.
   conferenceRecording,
+
+  /// Audio statistics of the local conference, read on request.
+  conferenceStatistics,
 }
 
 /// Call ownership relative to the local SIP account.
@@ -99,6 +102,102 @@ final class SipConference {
   final List<SipCallId> callIds;
 
   SipConferencePhase get phase => SipConferencePhase.fromNative(state);
+}
+
+/// Audio statistics of the local conference at one moment.
+///
+/// A null value means not measured or not reported; it is never a zero.
+final class SipConferenceStatistics {
+  const SipConferenceStatistics({
+    required this.conferenceId,
+    required this.joined,
+    required this.echoCancellationEnabled,
+    this.echoCancellerFilter,
+    this.inputRoute,
+    this.outputRoute,
+    required this.legs,
+  });
+
+  final SipConferenceId conferenceId;
+
+  /// Whether the local microphone and speaker are part of the mix.
+  final bool joined;
+
+  /// The Core's setting, which the SDK applies when the local user joins.
+  final bool echoCancellationEnabled;
+
+  /// Configured echo canceller filter, or null for the SDK default.
+  final String? echoCancellerFilter;
+
+  /// Type of the conference's input device, such as Bluetooth or Unknown.
+  final String? inputRoute;
+
+  /// Type of the conference's output device, such as Speaker.
+  final String? outputRoute;
+
+  /// One entry per call attached to the conference.
+  final List<SipCallStatistics> legs;
+}
+
+/// Audio statistics of one call in the conference.
+///
+/// A null value means not measured; it is never a zero.
+final class SipCallStatistics {
+  const SipCallStatistics({
+    required this.callId,
+    this.codec,
+    this.clockRateHz,
+    this.packetsSent,
+    this.packetsReceived,
+    this.packetsLost,
+    this.packetsLate,
+    this.lossPercent,
+    this.latePercent,
+    this.remoteLossPercent,
+    this.roundTripMs,
+    this.jitterBufferMs,
+    this.receiveKbps,
+    this.sendKbps,
+  });
+
+  final SipCallId callId;
+
+  /// Audio codec in use, as its MIME subtype.
+  final String? codec;
+  final int? clockRateHz;
+
+  /// RTP packets sent since the stream started.
+  final int? packetsSent;
+
+  /// RTP packets received since the stream started.
+  final int? packetsReceived;
+
+  /// Cumulative lost packets. Duplicates can make it negative.
+  final int? packetsLost;
+
+  /// Cumulative packets that arrived too late to be played.
+  final int? packetsLate;
+
+  /// Percent of incoming packets lost, measured about once a second.
+  final double? lossPercent;
+
+  /// Percent of incoming packets that came late, measured about once a second.
+  final double? latePercent;
+
+  /// Loss rate that the remote end reports for what it receives, 0 to 100.
+  final double? remoteLossPercent;
+
+  /// Round-trip time in milliseconds.
+  final double? roundTripMs;
+
+  /// Jitter buffer size in milliseconds.
+  final double? jitterBufferMs;
+
+  /// Download bandwidth in kbit/s.
+  final double? receiveKbps;
+
+  /// Upload bandwidth in kbit/s.
+  final double? sendKbps;
 }
 
 /// A currently exposed native audio device or route.

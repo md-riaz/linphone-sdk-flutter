@@ -39,6 +39,9 @@ class FakeSip {
   bool conferenceRecording = true;
   bool _recordingMix = false;
 
+  /// False imitates an adapter without `conferenceStatistics`.
+  bool conferenceStatistics = true;
+
   /// Whether the local user is in the conference.
   bool joined = false;
   bool _account = false;
@@ -146,6 +149,7 @@ class FakeSip {
           'transfer',
           if (presence) 'conferencePresence',
           if (conferenceRecording) 'conferenceRecording',
+          if (conferenceStatistics) 'conferenceStatistics',
         ];
       case 'register':
         // The Apple adapters refuse a second account in one session.
@@ -189,6 +193,17 @@ class FakeSip {
         await _mixRecording('Started');
       case 'stopConferenceRecording':
         await _mixRecording('Stopped');
+      case 'getConferenceStatistics':
+        return {
+          'conferenceId': 'room',
+          'joined': joined,
+          'echoCancellationEnabled': true,
+          'outputRoute': 'Speaker',
+          'legs': [
+            for (final member in _members)
+              {'callId': member, 'codec': 'opus', 'packetsSent': 0},
+          ],
+        };
       case 'endConference':
         for (final member in _members) {
           await setState(member, 'End');

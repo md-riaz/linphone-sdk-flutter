@@ -11,11 +11,14 @@ void main() {
     WidgetTester tester,
     Size size, {
     bool conferenceRecording = true,
+    bool conferenceStatistics = true,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
-    native = FakeSip()..conferenceRecording = conferenceRecording;
+    native = FakeSip()
+      ..conferenceRecording = conferenceRecording
+      ..conferenceStatistics = conferenceStatistics;
     await tester.pumpWidget(const SoftphoneApp());
     await tester.pumpAndSettle();
   }
@@ -217,6 +220,70 @@ void main() {
       await closeApp(tester);
     });
   }
+
+  testWidgets('conference statistics are polled only while open', (
+    tester,
+  ) async {
+    await openApp(tester, const Size(320, 568));
+    await signIn(tester);
+    await native.connect(await native.receive('sip:200@pbx.test'));
+    await native.receive('sip:201@pbx.test');
+    await tester.pumpAndSettle();
+
+    Future<void> press(String key) async {
+      await tester.ensureVisible(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+    }
+
+    int asked() => native.methods
+        .where((method) => method == 'getConferenceStatistics')
+        .length;
+
+    await press('Answer');
+    expect(find.byKey(const Key('Stats')), findsNothing);
+    await press('Merge');
+    expect(asked(), 0);
+    await press('Stats');
+    expect(find.text('Conference statistics'), findsOneWidget);
+    expect(find.text('opus'), findsNWidgets(2));
+    expect(find.text('Not measured'), findsWidgets);
+    expect(find.text('0'), findsNWidgets(2));
+    await tester.pump(const Duration(seconds: 2));
+    expect(asked(), 2);
+
+    Navigator.of(tester.element(find.text('Conference statistics'))).pop();
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 10));
+    expect(asked(), 2);
+
+    // It closes by itself when the conference ends.
+    await press('Stats');
+    await native.setState('call-1', 'End');
+    await native.setState('call-2', 'End');
+    await tester.pumpAndSettle();
+    expect(find.text('Conference statistics'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await closeApp(tester);
+  });
+
+  testWidgets('no statistics control without support', (tester) async {
+    await openApp(tester, phone, conferenceStatistics: false);
+    await signIn(tester);
+    await native.connect(await native.receive('sip:200@pbx.test'));
+    await native.receive('sip:201@pbx.test');
+    await tester.pumpAndSettle();
+    for (final key in ['Answer', 'Merge']) {
+      await tester.ensureVisible(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+    }
+    expect(find.byKey(const Key('Leave')), findsOneWidget);
+    expect(find.byKey(const Key('Stats')), findsNothing);
+    await closeApp(tester);
+  });
 
   testWidgets('a message does not cover the hang-up button', (tester) async {
     await openApp(tester, phone);

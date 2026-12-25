@@ -81,8 +81,8 @@ but not missing media plugins or resources.
 
 The adapter implements and reports every managed capability: `multiCall`,
 `recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `audioDevices` and `transfer`. It
-allows one account, eight concurrent calls and one local conference. The
+`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
+It allows one account, eight concurrent calls and one local conference. The
 loopback test above did not cover recording, transfer, conference, do not
 disturb or device selection.
 
@@ -129,12 +129,14 @@ URI rules without contacting a SIP server.
 LINPHONE_SDK_ROOT=<prefix> bash tool/verify_local_conference.sh
 ```
 
-Run it from this package's directory. It needs a C++ compiler and `pulseaudio`. Four SDK Cores call each other over
-loopback with virtual audio devices. The test checks by tone who hears whom
-while the host merges, leaves, consults, rejoins and removes calls, that a
-failed merge keeps the calls connected, and which voices each closed mixed
-recording contains. It exercises `local_conference.h`,
-which the Windows adapter shares, but no sound card, SIP provider or network.
+Run it from this package's directory. It needs a C++ compiler and `pulseaudio`.
+Four SDK Cores call each other over loopback with virtual audio devices. The
+test checks by tone who hears whom while the host merges, leaves, consults,
+rejoins and removes calls, and which voices each closed mixed recording
+contains. It also checks that a failed merge keeps the calls connected, and
+that statistics are empty until measured and plausible afterwards. It exercises
+`local_conference.h`, which the Windows adapter shares, but no sound card, SIP
+provider or network.
 
 ## License
 
