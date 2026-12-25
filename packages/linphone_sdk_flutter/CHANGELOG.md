@@ -7,8 +7,9 @@ Pre-release candidate pinned to Liblinphone 5.5.49.
   audio statistics (`conferenceStatistics`).
 - **Behavior change:** a conference stays when one remote call is left. Android,
   iOS, macOS and Linux used to turn it back into a normal call.
-- Fix missing software echo cancellation on PCMU and PCMA calls. Standalone
-  calls now use Speex; conferences use WebRTC when it is available.
+- Fix missing software echo cancellation on PCMU and PCMA calls. On
+  devices without a built-in canceller, standalone calls now use Speex, and
+  conferences use WebRTC when it is available.
 - Android: fix finished recordings that were reported as failed.
 - Windows: fix a CMake error that stopped the default build, and do not load the
   SDK's AVX2 plugin on processors without AVX2.
