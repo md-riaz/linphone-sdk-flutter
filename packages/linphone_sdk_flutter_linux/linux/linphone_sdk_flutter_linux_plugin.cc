@@ -390,7 +390,6 @@ struct Session {
 
   // Leaves out every value that the SDK has not measured.
   void GetConferenceStatistics(FlMethodCall* message, FlValue* args) {
-    PollConference();
     const char* id = StringArgument(args, "conferenceId");
     if (!id || !conference || conference_id != id) {
       Fail(message, "NO_CONFERENCE", "This local conference is not active.");

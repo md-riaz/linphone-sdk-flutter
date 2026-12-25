@@ -177,7 +177,10 @@ class _StatisticsState extends State<_Statistics> {
     _asking = true;
     final latest = await widget.controller.loadConferenceStatistics();
     _asking = false;
-    if (mounted) setState(() => _latest = latest);
+    if (!mounted) return;
+    setState(() => _latest = latest);
+    // The conference can end before the listener above is added.
+    _closeWithoutConference();
   }
 
   String _name(SipCallId id) {
