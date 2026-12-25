@@ -1,6 +1,6 @@
 name: linphone_sdk_flutter_platform_interface
 description: Shared Dart contract for platform adapters exposing the Liblinphone SIP SDK to Flutter.
-version: 5.5.49-rc.3
+version: 5.5.49-rc.4
 homepage: https://github.com/md-riaz/linphone-sdk-flutter
 repository: https://github.com/md-riaz/linphone-sdk-flutter/tree/main/packages/linphone_sdk_flutter_platform_interface
 issue_tracker: https://github.com/md-riaz/linphone-sdk-flutter/issues

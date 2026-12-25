@@ -13,6 +13,24 @@ checks used production SIP services or credentials.
 | macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
 | Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
 
+## Release candidate 4
+
+`5.5.49-rc.4` changes the native adapters and adds conference APIs.
+
+- Linux: `verify_local_conference.sh` ran four real SDK Cores over loopback with
+  virtual audio. It covers leaving, rejoining, membership, mixed recordings,
+  statistics, failed merges and which echo canceller each stream starts. The
+  debug example built. The example was not used for calls.
+- Android: fixtures with fake SDK objects passed and three arm64 debug APKs
+  built. None was run on a device.
+- Windows: the plugin source passed a MinGW syntax check. The extraction list
+  now yields every required file from the official archive. No MSVC build or run.
+- iOS and macOS: `ManagedCallControls.swift` type-checked against the SDK's Swift
+  wrapper. No Xcode build or run.
+
+No SIP provider, real microphone or speaker was used. How well echo is removed
+was not measured.
+
 ## Release candidate 3
 
 `5.5.49-rc.3` changes the example app, its documentation and release tooling.

@@ -12,7 +12,7 @@ the native SDK and its event loop.
 This is an unofficial, independent project. It is not affiliated with or
 endorsed by Belledonne Communications.
 
-> **Release candidate.** `5.5.49-rc.3` is for evaluation, not production. Only
+> **Release candidate.** `5.5.49-rc.4` is for evaluation, not production. Only
 > Linux has completed a SIP call test, over loopback with virtual audio
 > devices. No target has been tested with real audio hardware. See
 > [platform support](#platform-support).
@@ -24,11 +24,9 @@ endorsed by Belledonne Communications.
 - Hold, resume, reject, microphone mute and DTMF
 - Blind and attended transfer
 - Local audio conference mixed on the device, which the local user can leave
-  and rejoin (leave and rejoin are not in `5.5.49-rc.3` or earlier)
-- WAV recording of individual calls and of the local conference mix (the mix
-  is not in `5.5.49-rc.3` or earlier)
-- Audio statistics of the local conference, read on request (not in
-  `5.5.49-rc.3` or earlier)
+  and rejoin
+- WAV recording of individual calls and of the local conference mix
+- Audio statistics of the local conference, read on request
 - Audio input and output selection
 - Do not disturb for new incoming calls
 - Typed registration, call, conference and recording events
@@ -56,7 +54,7 @@ lists the checks and their evidence.
 ## Install
 
 ```sh
-flutter pub add linphone_sdk_flutter:5.5.49-rc.3
+flutter pub add linphone_sdk_flutter:5.5.49-rc.4
 ```
 
 Add only this package; Flutter selects the platform adapter. The packages do
@@ -151,7 +149,7 @@ shows raw SDK states and errors for testing.
 - [Getting started](docs/GETTING-STARTED.md): setup by platform and troubleshooting
 - [Softphone guide](packages/linphone_sdk_flutter/doc/SOFTPHONE.md): calls, recording, transfer and conferences
 - [Managed API reference](packages/linphone_sdk_flutter/doc/MANAGED-API.md): methods, events and errors
-- [API documentation](https://pub.dev/documentation/linphone_sdk_flutter/5.5.49-rc.3/): generated Dart reference
+- [API documentation](https://pub.dev/documentation/linphone_sdk_flutter/5.5.49-rc.4/): generated Dart reference
 - [Expert SDK access](docs/NATIVE-API.md): raw C bindings and the Android Java API
 - [Versioning](docs/VERSIONING.md): how package versions follow the SDK version
 - [SDK provenance](docs/PROVENANCE.md): native sources and checksums

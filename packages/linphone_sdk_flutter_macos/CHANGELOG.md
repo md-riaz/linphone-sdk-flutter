@@ -1,3 +1,17 @@
+## 5.5.49-rc.4
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add conference leave and rejoin, membership snapshots, mixed recording and
+  audio statistics.
+- Keep a conference when one remote call is left.
+- Use the Speex echo canceller for standalone calls on devices without a built-in
+  canceller, because the SDK's WebRTC canceller turns itself off for PCMU and
+  PCMA. Conferences use WebRTC when it is available.
+- Fix `createConference`, which always reported failure.
+- Refuse to merge two calls to the same remote address, which made the SDK hang
+  up one of them.
+
 ## 5.5.49-rc.3
 
 Pre-release candidate pinned to Liblinphone 5.5.49. No native code or API changes since rc.2.

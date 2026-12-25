@@ -3,7 +3,7 @@
 For maintainers. Every release covers Android, iOS, Windows x64 desktop, macOS
 and Linux together; there are no single-platform releases.
 
-[5.5.49-rc.2 is published](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.2).
+[5.5.49-rc.3 is published](https://pub.dev/packages/linphone_sdk_flutter/versions/5.5.49-rc.3).
 A source-only release candidate can precede device sign-off. It must disclose the outstanding live checks, pass release package
 checks, and use the same upstream pins as the proposed stable release.
 The full runtime protocol still gates stable publication.
@@ -91,7 +91,7 @@ confirmation prompts. To deliberately publish from a non-interactive terminal,
 use the exact candidate version as an explicit guard:
 
 ```powershell
-py -3 tool/publish_rc.py --non-interactive --confirm-version 5.5.49-rc.2
+py -3 tool/publish_rc.py --non-interactive --confirm-version 5.5.49-rc.4
 ```
 
 This uses Pub's `--force` only after the script's archive, version, Git-clean,

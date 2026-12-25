@@ -8,7 +8,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  linphone_sdk_flutter: 5.5.49-rc.3
+  linphone_sdk_flutter: 5.5.49-rc.4
   material_ui: 1.14.0
 dev_dependencies:
   flutter_test:
