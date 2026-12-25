@@ -25,6 +25,10 @@ checks its SHA-256 and copies the DLLs, SIP grammars, CA bundle and other
 runtime files into the app bundle. Distribute the whole bundle; the executable
 does not work on its own.
 
+Releases through `5.5.49-rc.3` do not extract `bctoolbox.lib` from the download,
+so CMake stops with "Pinned Liblinphone BCToolbox import library is missing."
+Use the offline setup below with those releases.
+
 For an offline build, download the same archive, check it against the SHA-256 in
 [`windows/linphone_sdk.cmake`](windows/linphone_sdk.cmake) and extract it. The
 directory must contain `include`, `lib`, `bin` and `share`:
@@ -57,6 +61,10 @@ It allows one account, eight concurrent calls and one local conference.
   for up to eight seconds. A timeout is not reported as a successful unregister.
 - Every call merged into a conference must have a different remote SIP address.
 - A conference stays when one remote call is left.
+- Standalone calls use the Speex echo canceller. Conferences use WebRTC when the
+  processor supports AVX2 and Speex otherwise. The WebRTC plugin is bundled in
+  `lib/mediastreamer/plugins-avx2` and loaded only after that check. Do not move
+  it to `lib/mediastreamer/plugins`, where the SDK loads it on every processor.
 - The SDK checks the registrar's TLS certificate and hostname. TLS protects
   signalling, not media.
 
@@ -67,7 +75,9 @@ There is no video, push or background call delivery.
 Build the example from a clean checkout and start it once from a different
 working directory, to catch missing runtime files. With two disposable accounts
 on a test SIP server, check registration, calls and audio in both directions,
-mute, hang-up, unregister and a second registration. Also check denied
+mute, hang-up, unregister and a second registration. Check echo with a real
+speaker and microphone in PCMU, PCMA and wideband calls and in a three-party
+conference, also without `libmswebrtc.dll` or AVX2. Also check denied
 microphone access and an untrusted TLS certificate. The
 [runtime test protocol](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/RUNTIME-VERIFICATION.md)
 has the full list.

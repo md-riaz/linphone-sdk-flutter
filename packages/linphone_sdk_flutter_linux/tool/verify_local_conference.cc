@@ -45,6 +45,7 @@ LinphoneCore* host = nullptr;
 std::vector<Peer> peers{{"anna", 25071, 500}, {"ben", 25072, 700}, {"cleo", 25073, 900}};
 
 [[noreturn]] void Fail(const std::string& what) {
+  std::fflush(stdout);
   std::fprintf(stderr, "FAIL: %s\n", what.c_str());
   std::_Exit(1);
 }
@@ -308,7 +309,7 @@ void TestLeaveAndRejoin() {
 
   // Merge the held call while parked: the SDK alone does not rejoin here.
   Check(sdk::LeaveLocalMixer(conference), "leave again");
-  Check(linphone_conference_add_participant(conference, cleo.host_leg) == 0, "add the held third call");
+  Check(sdk::AddConferenceCall(conference, cleo.host_leg), "add the held third call");
   Check(sdk::JoinLocalMixer(conference), "rejoin with three calls");
   Check(Eventually([&] { return Running(cleo) && Members(conference).size() == 3; }), "three calls are members");
   CheckHears(anna, cleo.tone, "cleo");
@@ -478,6 +479,81 @@ void TestStatistics() {
   HangUpAll();
 }
 
+// The log is the only place that shows which canceller a stream really uses.
+// Host streams only: the peers never enable echo cancellation.
+// A canceller also starts again whenever the mixer changes, so count the first
+// start after the SDK sets the delay, which it does once per stream.
+int speex_streams = 0, webrtc_streams = 0;
+bool new_stream = false;
+
+void CountCancellers(LinphoneLoggingService*, const char*, LinphoneLogLevel, const char* message) {
+  if (std::strstr(message, "Setting echo canceller delay with value")) new_stream = true;
+  const bool speex = std::strstr(message, "Initializing speex echo canceler") != nullptr;
+  const bool webrtc = std::strstr(message, "initializing echo canceler 3") != nullptr;
+  if (!new_stream || (!speex && !webrtc)) return;
+  new_stream = false;
+  ++(speex ? speex_streams : webrtc_streams);
+}
+
+void CheckCancellers(int speex, int webrtc, const std::string& what) {
+  Pump(500);
+  std::printf("    new streams with Speex %d, WebRTC %d\n", speex_streams, webrtc_streams);
+  Check(speex_streams == speex && webrtc_streams == webrtc, what);
+  Check(std::strcmp(linphone_core_get_echo_canceller_filter_name(host), sdk::kStandaloneEchoCanceller) == 0,
+        "Speex is selected for the next stream");
+  speex_streams = webrtc_streams = 0;
+}
+
+void OfferOnly(const std::string& codec) {
+  auto* types = linphone_core_get_audio_payload_types(host);
+  for (auto* entry = types; entry; entry = entry->next) {
+    auto* type = static_cast<LinphonePayloadType*>(entry->data);
+    linphone_payload_type_enable(type, codec.empty() || codec == linphone_payload_type_get_mime_type(type));
+  }
+  bctbx_list_free_with_data(types, [](void* type) {
+    linphone_payload_type_unref(static_cast<LinphonePayloadType*>(type));
+  });
+}
+
+void TestEchoCancellers(const std::string& codec) {
+  auto &anna = peers[0], &ben = peers[1], &cleo = peers[2];
+  const bool webrtc = linphone_core_is_media_filter_supported(host, sdk::kMixerEchoCanceller);
+  const auto mixer = [&](const std::string& what) {
+    CheckCancellers(webrtc ? 0 : 1, webrtc ? 1 : 0, codec + ": " + what);
+  };
+  OfferOnly(codec);
+  linphone_core_enable_echo_cancellation(host, TRUE);
+  speex_streams = webrtc_streams = 0;
+  DialAndWait(anna);
+  CheckCancellers(1, 0, codec + ": a standalone call uses Speex");
+  DialAndWait(ben);
+  CheckCancellers(1, 0, codec + ": so does a second one");
+  auto* conference = Merge({anna.host_leg, ben.host_leg});
+  mixer("the mixer has its own canceller");
+  sdk::LeaveLocalMixer(conference);
+  DialAndWait(cleo);
+  CheckCancellers(1, 0, codec + ": a call beside the conference uses Speex");
+  Check(sdk::JoinLocalMixer(conference), "rejoin");
+  mixer("rejoining uses the mixer's canceller");
+  Check(sdk::AddConferenceCall(conference, cleo.host_leg), "add the third call");
+  Check(Eventually([&] { return Running(cleo) && Members(conference).size() == 3; }), "three members");
+  CheckCancellers(0, 0, codec + ": adding a call while joined keeps the mixer's stream");
+  Check(sdk::RemoveConferenceCall(conference, cleo.host_leg), "remove the third call");
+  Check(Eventually([&] { return State(cleo) == LinphoneCallStatePaused; }), "it is held");
+  sdk::LeaveLocalMixer(conference);
+  linphone_call_resume(cleo.host_leg);
+  Check(Eventually([&] { return Running(cleo); }), "resume it");
+  CheckCancellers(1, 0, codec + ": a former leg uses Speex again");
+  linphone_conference_terminate(conference);
+  linphone_conference_unref(conference);
+  HangUpAll();
+  DialAndWait(anna);
+  CheckCancellers(1, 0, codec + ": a call after the conference uses Speex");
+  HangUpAll();
+  linphone_core_enable_echo_cancellation(host, FALSE);
+  OfferOnly("");
+}
+
 void TestPartialMerge() {
   auto &anna = peers[0], &ben = peers[1], &cleo = peers[2];
   DialAndWait(anna);
@@ -523,6 +599,7 @@ int main(int argc, char** argv) {
   linphone_logging_service_set_log_level_mask(linphone_logging_service_get(),
                                               std::getenv("VERBOSE") ? 0x3c : 0);
   host = StartCore(kHostPort, "sip:host@127.0.0.1");
+  sdk::UseStandaloneEchoCanceller(host);
   auto* callbacks = linphone_factory_create_core_cbs(linphone_factory_get());
   linphone_core_cbs_set_call_state_changed(callbacks, &OnPeerCall);
   for (auto& peer : peers) {
@@ -540,6 +617,17 @@ int main(int argc, char** argv) {
   TestLeaveAndRejoin();
   TestRecording();
   TestStatistics();
+  auto* log = linphone_logging_service_get();
+  if (std::getenv("VERBOSE") == nullptr) linphone_logging_service_set_log_level_mask(log, 0x3c);
+  auto* log_callbacks = linphone_factory_create_logging_service_cbs(linphone_factory_get());
+  linphone_logging_service_cbs_set_log_message_written(log_callbacks, &CountCancellers);
+  linphone_logging_service_add_callbacks(log, log_callbacks);
+  TestEchoCancellers("PCMU");
+  TestEchoCancellers("PCMA");
+  TestEchoCancellers("opus");
+  if (std::getenv("VERBOSE") == nullptr) linphone_logging_service_set_log_level_mask(log, 0);
+  linphone_logging_service_remove_callbacks(log, log_callbacks);
+  linphone_logging_service_cbs_unref(log_callbacks);
   TestPartialMerge();
   TestSameRemote();
   for (auto& peer : peers) {
@@ -550,6 +638,6 @@ int main(int argc, char** argv) {
   linphone_core_stop(host);
   linphone_core_unref(host);
   linphone_core_cbs_unref(callbacks);
-  std::puts("PASS: local conference leave, rejoin, membership, recording, statistics and merge rollback with real SDK media.");
+  std::puts("PASS: local conference leave, rejoin, membership, recording, statistics, echo cancellers and merge rollback with real SDK media.");
   return 0;
 }

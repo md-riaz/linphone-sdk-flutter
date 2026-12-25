@@ -66,6 +66,8 @@ final class LinphoneSipEngine {
 
     private static final long UNREGISTER_TIMEOUT_MS = 8000L;
     private static final int MAX_CALLS = 8;
+    private static final String STANDALONE_ECHO_CANCELLER = "MSSpeexEC";
+    private static final String MIXER_ECHO_CANCELLER = "MSWebRTCAEC";
     // Never expose SDK memory addresses or reuse a public ID after shutdown.
     private static final AtomicLong NEXT_ID = new AtomicLong(1L);
 
@@ -607,10 +609,10 @@ final class LinphoneSipEngine {
         List<Call> added = new ArrayList<>();
         try {
             for (Call call : selected) {
-                check(candidate.addParticipant(call), "The SDK could not add a call to the conference.");
+                check(addToMixer(candidate, call), "The SDK could not add a call to the conference.");
                 added.add(call);
             }
-            if (!candidate.isIn()) check(candidate.enter(), "The SDK could not join the local mixer.");
+            if (!candidate.isIn()) check(enterMixer(candidate), "The SDK could not join the local mixer.");
             if (candidate.getState() == Conference.State.CreationFailed || conference == null) {
                 throw new Failure("SDK_REJECTED", "The SDK could not activate the conference.");
             }
@@ -622,6 +624,36 @@ final class LinphoneSipEngine {
         }
         syncConference();
         return id;
+    }
+
+    // Without a hardware echo canceller the SDK uses WebRTC by default. That needs
+    // at least 16 kHz, so 8 kHz calls (PCMU, PCMA) would get none. A stream picks
+    // its canceller when it is created, so Speex stays selected and WebRTC is
+    // selected only while the SDK creates the 16 kHz mixer's local stream.
+    private String mixerEchoCanceller() {
+        return core.isMediaFilterSupported(MIXER_ECHO_CANCELLER)
+                ? MIXER_ECHO_CANCELLER : STANDALONE_ECHO_CANCELLER;
+    }
+
+    /** Also joins the local user when the call is running. */
+    private int addToMixer(Conference target, Call call) {
+        final Core owner = core;
+        owner.setEchoCancellerFilterName(mixerEchoCanceller());
+        try {
+            return target.addParticipant(call);
+        } finally {
+            owner.setEchoCancellerFilterName(STANDALONE_ECHO_CANCELLER);
+        }
+    }
+
+    private int enterMixer(Conference target) {
+        final Core owner = core;
+        owner.setEchoCancellerFilterName(mixerEchoCanceller());
+        try {
+            return target.enter();
+        } finally {
+            owner.setEchoCancellerFilterName(STANDALONE_ECHO_CANCELLER);
+        }
     }
 
     private void rollbackConference(Conference candidate, List<Call> added) {
@@ -651,10 +683,10 @@ final class LinphoneSipEngine {
             if (isLive(member) && ownsConference(member.getConference())) requireDistinctRemote(member, call);
         }
         requireCurrentCallNotRecording();
-        check(current.addParticipant(call), "The SDK could not add the call to the conference.");
+        check(addToMixer(current, call), "The SDK could not add the call to the conference.");
         // The SDK joins the local user for a running leg but not for a held one.
         // The snapshot stays the authority when another call blocks the audio.
-        if (ownsConference(current) && !current.isIn()) current.enter();
+        if (ownsConference(current) && !current.isIn()) enterMixer(current);
         syncConference();
     }
 
@@ -683,7 +715,7 @@ final class LinphoneSipEngine {
         Conference current = requireActiveConference(id);
         if (!current.isIn()) {
             requireCurrentCallNotRecording();
-            check(current.enter(), "The SDK could not rejoin the conference while another call uses the audio.");
+            check(enterMixer(current), "The SDK could not rejoin the conference while another call uses the audio.");
             if (!current.isIn()) throw new Failure("SDK_REJECTED", "The SDK did not rejoin the conference.");
         }
         syncConference();
@@ -719,12 +751,11 @@ final class LinphoneSipEngine {
         Conference current = requireConference(id);
         List<Map<String, Object>> legs = new ArrayList<>();
         for (Call call : conferenceCalls()) legs.add(callStatistics(call));
-        String filter = core.getEchoCancellerFilterName();
         Map<String, Object> statistics = new HashMap<>();
         statistics.put("conferenceId", conferenceId);
         statistics.put("joined", current.isIn());
         statistics.put("echoCancellationEnabled", core.isEchoCancellationEnabled());
-        statistics.put("echoCancellerFilter", filter == null || filter.isEmpty() ? null : filter);
+        statistics.put("echoCancellerFilter", mixerEchoCanceller());
         statistics.put("inputRoute", route(current.getInputAudioDevice()));
         statistics.put("outputRoute", route(current.getOutputAudioDevice()));
         statistics.put("legs", legs);
@@ -1007,6 +1038,7 @@ final class LinphoneSipEngine {
             video.setAutomaticallyInitiate(false);
             starting.setVideoActivationPolicy(video);
             starting.addListener(nativeListener);
+            starting.setEchoCancellerFilterName(STANDALONE_ECHO_CANCELLER);
             check(starting.start(), "Liblinphone could not start.");
             return starting;
         } catch (RuntimeException | LinkageError failure) {

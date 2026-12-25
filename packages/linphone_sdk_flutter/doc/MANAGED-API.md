@@ -148,6 +148,22 @@ queued a resume, so read their state from the following call events. If that can
 with state `RollbackFailed` (phase `failed`) carries the snapshot of what is
 still merged.
 
+### Echo cancellation
+
+iOS and many Android phones cancel echo in the audio device, and the SDK then
+uses no software canceller. The rest of this section is about other devices.
+
+The SDK's WebRTC canceller needs at least 16 kHz. When it is the default, as in
+`5.5.49-rc.3` and earlier, the SDK runs 8 kHz calls (PCMU, PCMA) without software
+echo cancellation. The adapters therefore use Speex for every standalone call, including wideband ones, and
+WebRTC for the local user in the 16 kHz conference mixer. Each join selects it
+again, and calls outside the mixer keep Speex.
+
+Conferences also use Speex when the WebRTC plugin is missing or, on Windows,
+when the processor has no AVX2. The choice was checked in the logs of the Linux
+SDK only. How well
+echo is removed with a real microphone and speaker is untested.
+
 ## Recording a conference
 
 These operations require `SipCapability.conferenceRecording` (not in
@@ -211,7 +227,7 @@ not replace it with one.
 | `conferenceId` | The conference that was asked about |
 | `joined` | Whether the local user is in the mix |
 | `echoCancellationEnabled` | The Core's setting, which the SDK applies when the local user joins the mixer |
-| `echoCancellerFilter` | Echo canceller filter name of the Core; null for the SDK default |
+| `echoCancellerFilter` | Software echo canceller that the SDK selects for the local user in the mixer. It is not used while the setting is off or the audio device cancels echo itself, as on iOS and many Android phones |
 | `inputRoute`, `outputRoute` | Type of the conference's audio device, such as `Speaker`, `Bluetooth` or `Unknown`; null when the SDK reports none, for example after leaving. Device names and IDs are not included |
 | `legs` | One `SipCallStatistics` per call attached to the conference, in the order of `SipConference.callIds` |
 

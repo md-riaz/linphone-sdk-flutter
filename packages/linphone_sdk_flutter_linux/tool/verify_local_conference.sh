@@ -14,7 +14,7 @@ trap cleanup EXIT
 libdir=$sdk/lib
 [[ -e $libdir/liblinphone.so ]] || libdir=$sdk/lib64
 c++ -std=c++17 -Wall -Wextra -Werror -I"$sdk/include" "$here/verify_local_conference.cc" \
-  -L"$libdir" -llinphone -Wl,-rpath,"$libdir" -Wl,-rpath-link,"$libdir" -o "$work/verify"
+  -L"$libdir" -llinphone -lbctoolbox -Wl,-rpath,"$libdir" -Wl,-rpath-link,"$libdir" -o "$work/verify"
 
 # A private audio server: the host microphone plays a tone, its speaker is mute.
 # module-sine-source would deliver sound in one-second bursts with gaps.

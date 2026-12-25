@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include "include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h"
+#include "cpu_features.h"
 #include "incoming_call_policy.h"
 #include "local_conference.h"
 
@@ -53,6 +54,7 @@ using CallRef = LinphonePtr<LinphoneCall, linphone_call_unref>;
 
 using Conference = LinphonePtr<LinphoneConference, linphone_conference_unref>;
 
+using linphone_sdk_flutter::AddConferenceCall;
 using linphone_sdk_flutter::AudioRouteName;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
@@ -519,7 +521,7 @@ class Plugin final : public flutter::Plugin {
          EncodableValue(linphone_core_echo_cancellation_enabled(core_) != 0)},
         {EncodableValue("legs"), EncodableValue(std::move(legs))},
     };
-    set_text(value, "echoCancellerFilter", linphone_core_get_echo_canceller_filter_name(core_));
+    set_text(value, "echoCancellerFilter", linphone_sdk_flutter::MixerEchoCanceller(core_));
     set_text(value, "inputRoute",
              AudioRouteName(linphone_conference_get_input_audio_device(conference_.get())));
     set_text(value, "outputRoute",
@@ -542,9 +544,8 @@ class Plugin final : public flutter::Plugin {
         factory, PathUtf8(*share / L"linphone").c_str());
     linphone_factory_set_sound_resources_dir(
         factory, PathUtf8(*share / L"sounds" / L"linphone").c_str());
-    linphone_factory_set_msplugins_dir(
-        factory, PathUtf8(share->parent_path() / L"lib" / L"mediastreamer" / L"plugins")
-            .c_str());
+    const auto media = share->parent_path() / L"lib" / L"mediastreamer";
+    linphone_factory_set_msplugins_dir(factory, PathUtf8(media / L"plugins").c_str());
     // A null config path keeps SIP credentials out of a persisted linphonerc.
     core_ = linphone_factory_create_core_3(factory, nullptr, nullptr, nullptr);
     if (!core_) {
@@ -572,6 +573,13 @@ class Plugin final : public flutter::Plugin {
                                "conference_type", "local");
     linphone_core_verify_server_certificates(core_, TRUE);
     linphone_core_verify_server_cn(core_, TRUE);
+
+    // Merely loading the WebRTC plugin can crash a CPU without AVX2. Without the
+    // plugin every stream uses Speex.
+    if (linphone_sdk_flutter::CpuRunsAvx2()) {
+      linphone_core_reload_ms_plugins(core_, PathUtf8(media / L"plugins-avx2").c_str());
+    }
+    linphone_sdk_flutter::UseStandaloneEchoCanceller(core_);
 
     if (linphone_core_start(core_) != 0) {
       Stop();
@@ -1163,7 +1171,7 @@ class Plugin final : public flutter::Plugin {
           return;
         }
         CallRef leg(linphone_call_ref(call), linphone_call_unref);
-        accepted = linphone_conference_add_participant(conference, leg.get()) == 0;
+        accepted = AddConferenceCall(conference, leg.get());
         // The SDK joins the local user for a running leg but not for a held
         // one. The snapshot shows it when another call blocks the audio.
         if (accepted) JoinLocalMixer(conference);
