@@ -6,7 +6,7 @@ Flutter plugin's age. For a native 5.5.49 pin:
 
 | Package version | Meaning |
 |---|---|
-| `5.5.49-rc.3` | Unstable release candidate for Liblinphone 5.5.49 |
+| `5.5.49-rc.4` | Unstable release candidate for Liblinphone 5.5.49 |
 | `5.5.49` | Stable release on that exact SDK |
 | `5.5.49+1`, `5.5.49+2` | Compatible wrapper corrections on the same SDK |
 
@@ -19,8 +19,8 @@ other SemVer tools may ignore them for ordering, so do not deduce native
 compatibility from a version string outside this policy.
 
 The app-facing package and its adapters accept only sibling releases built
-against the same exact native SDK. For RC 2 the range is
-`>=5.5.49-rc.3 <5.5.50-0`. The upper bound excludes even prereleases of
+against the same exact native SDK. For RC 4 the range is
+`>=5.5.49-rc.4 <5.5.50-0`. The upper bound excludes even prereleases of
 the next SDK. Compatible wrapper fixes on the same SDK can resolve together;
 do not make breaking sibling API changes within that range. The native SDK
 pin itself remains exact on all targets. Apps add only `linphone_sdk_flutter`.
