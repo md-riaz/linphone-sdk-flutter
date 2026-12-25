@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -127,6 +129,120 @@ Future<void> showAudioSheet(
       ),
     ),
   );
+}
+
+/// Read-only audio statistics of the conference.
+Future<void> showStatisticsSheet(
+  BuildContext context,
+  SipController controller,
+) => _showSheet(context, (context) => _Statistics(controller: controller));
+
+/// Asks for a snapshot only while it is on screen.
+class _Statistics extends StatefulWidget {
+  const _Statistics({required this.controller});
+
+  final SipController controller;
+
+  @override
+  State<_Statistics> createState() => _StatisticsState();
+}
+
+class _StatisticsState extends State<_Statistics> {
+  late final Timer _timer;
+  SipConferenceStatistics? _latest;
+  bool _asking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_closeWithoutConference);
+    // The SDK updates the values every second or slower.
+    _timer = Timer.periodic(const Duration(seconds: 2), (_) => _load());
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _timer.cancel();
+    widget.controller.removeListener(_closeWithoutConference);
+    super.dispose();
+  }
+
+  void _closeWithoutConference() {
+    if (!widget.controller.inConference) _closeSheet(context);
+  }
+
+  Future<void> _load() async {
+    if (_asking) return;
+    _asking = true;
+    final latest = await widget.controller.loadConferenceStatistics();
+    _asking = false;
+    if (mounted) setState(() => _latest = latest);
+  }
+
+  String _name(SipCallId id) {
+    final call = widget.controller.calls
+        .where((call) => call.id == id)
+        .firstOrNull;
+    return call == null ? 'Call' : widget.controller.nameOf(call);
+  }
+
+  static String _show(Object? value, [String unit = '']) => switch (value) {
+    null => 'Not measured',
+    final double number => '${number.toStringAsFixed(1)}$unit',
+    _ => '$value$unit',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final latest = _latest;
+    Widget row(String label, String value) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Row(
+        spacing: 12,
+        children: [
+          Expanded(child: Text(label)),
+          Flexible(child: Text(value, textAlign: TextAlign.end)),
+        ],
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text('Conference statistics', style: theme.textTheme.titleLarge),
+        if (latest == null)
+          const Text('No statistics are available.')
+        else ...[
+          row('You', latest.joined ? 'In the conference' : 'Left'),
+          row(
+            'Echo cancellation',
+            latest.echoCancellationEnabled ? 'On' : 'Off',
+          ),
+          row('Echo canceller', latest.echoCancellerFilter ?? 'SDK default'),
+          row('Input route', latest.inputRoute ?? 'Not available'),
+          row('Output route', latest.outputRoute ?? 'Not available'),
+          for (final leg in latest.legs) ...[
+            const SizedBox(height: 12),
+            Text(_name(leg.callId), style: theme.textTheme.titleMedium),
+            row('Codec', _show(leg.codec)),
+            row('Clock rate', _show(leg.clockRateHz, ' Hz')),
+            row('Packets sent', _show(leg.packetsSent)),
+            row('Packets received', _show(leg.packetsReceived)),
+            row('Packets lost', _show(leg.packetsLost)),
+            row('Packets late', _show(leg.packetsLate)),
+            row('Loss', _show(leg.lossPercent, ' %')),
+            row('Late', _show(leg.latePercent, ' %')),
+            row('Loss at the other end', _show(leg.remoteLossPercent, ' %')),
+            row('Round trip', _show(leg.roundTripMs, ' ms')),
+            row('Jitter buffer', _show(leg.jitterBufferMs, ' ms')),
+            row('Receiving', _show(leg.receiveKbps, ' kbit/s')),
+            row('Sending', _show(leg.sendKbps, ' kbit/s')),
+          ],
+        ],
+      ],
+    );
+  }
 }
 
 Future<void> showTransferSheet(

@@ -2,12 +2,15 @@ package dev.riaz.linphone_sdk_flutter_android;
 
 import org.linphone.core.Account;
 import org.linphone.core.Address;
+import org.linphone.core.AudioDevice;
 import org.linphone.core.Call;
 import org.linphone.core.CallParams;
+import org.linphone.core.CallStats;
 import org.linphone.core.Conference;
 import org.linphone.core.ConferenceParams;
 import org.linphone.core.Core;
 import org.linphone.core.CoreListenerStub;
+import org.linphone.core.PayloadType;
 import org.linphone.core.Reason;
 
 import java.io.File;
@@ -21,6 +24,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -58,6 +62,7 @@ public final class VerifyManagedSipEngine {
     private boolean mixerStartFails;
     private boolean mixerWritesAudio = true;
     private int mixerStops;
+    private String echoFilter = "";
     private final ConferenceParams conferenceParams = proxy(ConferenceParams.class, (o, m, a) -> {
         if ("setOneParticipantConferenceEnabled".equals(m.getName())) oneParticipantEnabled = (Boolean) a[0];
         return null;
@@ -68,7 +73,7 @@ public final class VerifyManagedSipEngine {
 
     public static void main(String[] args) throws Exception {
         new VerifyManagedSipEngine().verify();
-        System.out.println("PASS: managed Android call IDs, controls, DND selection, conference and call/conference recording fixtures.");
+        System.out.println("PASS: managed Android call IDs, controls, DND selection, conference, call/conference recording and conference statistics fixtures.");
     }
 
     private void verify() throws Exception {
@@ -88,6 +93,7 @@ public final class VerifyManagedSipEngine {
 
         verifyConference(firstId, secondId);
         verifyConferenceRecording(firstId, secondId);
+        verifyConferenceStatistics(firstId, secondId);
 
         engine.setDoNotDisturb(true);
         check(ringingDisabled, "DND disables ringing only on managed Core");
@@ -404,6 +410,106 @@ public final class VerifyManagedSipEngine {
         }
     }
 
+    private void verifyConferenceStatistics(String firstId, String secondId) throws Exception {
+        check(engine.getManagedCapabilities().contains("conferenceStatistics"), "statistics capability");
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        String id = engine.createConference(List.of(firstId, secondId));
+        int before = events.size();
+        expectFailure("NO_CONFERENCE", () -> engine.getConferenceStatistics("stale"));
+
+        first.codec = "opus";
+        first.stats = stats(Map.ofEntries(Map.entry("getRtpPacketSent", 50L),
+                Map.entry("getRtpPacketRecv", 40L), Map.entry("getRtpCumPacketLoss", -1),
+                Map.entry("getLatePacketsCumulativeNumber", 3L), Map.entry("getLocalLossRate", 1.5f),
+                Map.entry("getLocalLateRate", 2.5f), Map.entry("getReceiverLossRate", 4f),
+                Map.entry("getRoundTripDelay", 0.25f), Map.entry("getJitterBufferSizeMs", 60f),
+                Map.entry("getDownloadBandwidth", 32f), Map.entry("getUploadBandwidth", 24f)));
+        Map<String, Object> statistics = engine.getConferenceStatistics(id);
+        check(id.equals(statistics.get("conferenceId")) && Boolean.TRUE.equals(statistics.get("joined"))
+                && Boolean.TRUE.equals(statistics.get("echoCancellationEnabled"))
+                && statistics.get("echoCancellerFilter") == null
+                && "Microphone".equals(statistics.get("inputRoute"))
+                && "Speaker".equals(statistics.get("outputRoute")), "conference values: " + statistics);
+        List<?> legs = (List<?>) statistics.get("legs");
+        check(legs.size() == 2 && engine.getConference().get("callIds")
+                .equals(List.of(leg(statistics, 0).get("callId"), leg(statistics, 1).get("callId"))),
+                "legs follow callIds");
+        Map<String, Object> expected = new HashMap<>();
+        expected.put("callId", firstId);
+        expected.put("codec", "opus");
+        expected.put("clockRateHz", 48000);
+        expected.put("packetsSent", 50L);
+        expected.put("packetsReceived", 40L);
+        expected.put("packetsLost", -1);
+        expected.put("packetsLate", 3L);
+        expected.put("lossPercent", 1.5);
+        expected.put("latePercent", 2.5);
+        expected.put("remoteLossPercent", 4.0);
+        expected.put("roundTripMs", 250.0);
+        expected.put("jitterBufferMs", 60.0);
+        expected.put("receiveKbps", 32.0);
+        expected.put("sendKbps", 24.0);
+        check(expected.equals(leg(statistics, 0)), "all known values: " + leg(statistics, 0));
+        check(leg(statistics, 1).equals(Map.of("callId", secondId)), "no stats object");
+
+        // No packets or RTCP yet: the fake fails on any getter it was not given.
+        first.stats = stats(Map.of("getRtpPacketSent", 0L, "getRtpPacketRecv", 0L,
+                "getRoundTripDelay", 0f, "getJitterBufferSizeMs", 0f));
+        Map<String, Object> waiting = leg(engine.getConferenceStatistics(id), 0);
+        check(waiting.keySet().equals(Set.of("callId", "codec", "clockRateHz",
+                "packetsSent", "packetsReceived")) && waiting.get("packetsSent").equals(0L),
+                "unknown values are null: " + waiting);
+
+        first.stats = stats(Map.of("getRtpPacketSent", 0L, "getRtpPacketRecv", 9L,
+                "getRtpCumPacketLoss", 0, "getLatePacketsCumulativeNumber", 0L,
+                "getLocalLossRate", 0f, "getLocalLateRate", Float.NaN,
+                "getDownloadBandwidth", Float.POSITIVE_INFINITY, "getRoundTripDelay", Float.NaN,
+                "getJitterBufferSizeMs", Float.NaN));
+        echoFilter = "MSWebRTCAEC";
+        statistics = engine.getConferenceStatistics(id);
+        Map<String, Object> zero = leg(statistics, 0);
+        check(Integer.valueOf(0).equals(zero.get("packetsLost"))
+                && Double.valueOf(0).equals(zero.get("lossPercent")), "real zero loss");
+        for (String key : new String[]{"latePercent", "receiveKbps", "sendKbps", "roundTripMs",
+                "remoteLossPercent", "jitterBufferMs"}) {
+            check(zero.get(key) == null, key + " is null");
+        }
+        check(echoFilter.equals(statistics.get("echoCancellerFilter")), "echo canceller filter");
+        check(events.size() == before, "statistics emit no event");
+
+        engine.leaveConference(id);
+        before = events.size();
+        statistics = engine.getConferenceStatistics(id);
+        check(Boolean.FALSE.equals(statistics.get("joined")) && statistics.get("inputRoute") == null
+                && statistics.get("outputRoute") == null && events.size() == before,
+                "local user left");
+        engine.endConference(id);
+        terminated(listener);
+        expectFailure("NO_CONFERENCE", () -> engine.getConferenceStatistics(id));
+        first.stats = null;
+        first.codec = null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> leg(Map<String, Object> statistics, int index) {
+        return ((List<Map<String, Object>>) statistics.get("legs")).get(index);
+    }
+
+    private static CallStats stats(Map<String, Object> values) {
+        return proxy(CallStats.class, (o, m, a) -> {
+            Object value = values.get(m.getName());
+            if (value == null) throw new AssertionError("Unexpected CallStats: " + m);
+            return value;
+        });
+    }
+
+    private static AudioDevice device(AudioDevice.Type type) {
+        return proxy(AudioDevice.class, (o, m, a) -> {
+            if ("getType".equals(m.getName())) return type;
+            throw new AssertionError("Unexpected AudioDevice: " + m);
+        });
+    }
+
     private String lastEvent() {
         return events.get(events.size() - 1);
     }
@@ -439,6 +545,8 @@ public final class VerifyManagedSipEngine {
             case "getNativePointer": return 101L;
             case "getState": return mixerState;
             case "isIn": return joined;
+            case "getInputAudioDevice": return joined ? device(AudioDevice.Type.Microphone) : null;
+            case "getOutputAudioDevice": return joined ? device(AudioDevice.Type.Speaker) : null;
             case "enter":
                 enters++;
                 if (refuseEnter) return -1;
@@ -486,6 +594,8 @@ public final class VerifyManagedSipEngine {
             case "getCalls": return new Call[]{first.call, second.call, incoming.call, third.call};
             case "getCurrentCall": return currentCall;
             case "getDefaultAccount": return account;
+            case "isEchoCancellationEnabled": return true;
+            case "getEchoCancellerFilterName": return echoFilter;
             case "createConferenceParams": return conferenceParams;
             case "createConferenceWithParams":
                 created++;
@@ -498,6 +608,16 @@ public final class VerifyManagedSipEngine {
         }
     }
 
+    private static PayloadType payload(String codec) {
+        return codec == null ? null : proxy(PayloadType.class, (o, m, a) -> {
+            switch (m.getName()) {
+                case "getMimeType": return codec;
+                case "getClockRate": return 48000;
+                default: throw new AssertionError("Unexpected PayloadType: " + m);
+            }
+        });
+    }
+
     private final class FakeCall {
         final long pointer;
         Call.State state;
@@ -506,9 +626,12 @@ public final class VerifyManagedSipEngine {
         String recordPath;
         Address remote;
         boolean recording;
+        String codec;
+        CallStats stats;
         final CallParams params = proxy(CallParams.class, (o, m, a) -> {
             if ("getRecordFile".equals(m.getName())) return recordPath;
             if ("isRecording".equals(m.getName())) return recording;
+            if ("getUsedAudioPayloadType".equals(m.getName())) return payload(codec);
             throw new AssertionError("Unexpected CallParams: " + m);
         });
         final Call call = proxy(Call.class, (o, m, a) -> invoke(o, m, a));
@@ -523,6 +646,7 @@ public final class VerifyManagedSipEngine {
                 case "getDir": return pointer == 33L ? Call.Dir.Incoming : Call.Dir.Outgoing;
                 case "getRemoteAddress": return remote;
                 case "getConference": return members.contains(call) ? mixer : null;
+                case "getAudioStats": return stats;
                 case "getCurrentParams":
                 case "getParams": return params;
                 case "pause": state = Call.State.Paused; return 0;

@@ -85,6 +85,19 @@ endpoints. Play each finished file and record the result for each platform.
 | Merge a call that is being recorded; record a conference leg by itself | Both are refused |
 | Attach a new event listener while recording | `Started` is sent again with `conferenceId` |
 
+Check conference statistics with a conference of at least two independent SIP
+endpoints.
+
+| Check | Expected result |
+|---|---|
+| Read right after the merge, then every few seconds | Unmeasured fields are null, not 0; packet counts grow; codec and clock rate match the negotiated media |
+| Read after RTCP reports arrive | Round trip and remote loss get values where the peer sends usable reports |
+| Add known loss and delay on a lab network | Loss, late, round trip and jitter buffer values change in the expected direction |
+| Leave and rejoin | `joined` follows; routes are null when the SDK reports no device; legs stay listed |
+| Change the audio device | Route types follow; no device name or ID appears |
+| Remove or hang up a leg | It is no longer listed |
+| Ask after the conference ended | The request fails; no state changes and no events result from any read |
+
 Exercise the app using `LinphoneSdk` only. No Dart timer, raw handle, or manual
 `iterate()` is part of this test. Extra SDK features such as push and video
 need separate test coverage before being advertised. If comparing call sound

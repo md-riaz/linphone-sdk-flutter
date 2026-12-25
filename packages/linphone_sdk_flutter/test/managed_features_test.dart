@@ -33,6 +33,7 @@ void main() {
           'conference',
           'conferencePresence',
           'conferenceRecording',
+          'conferenceStatistics',
           'futureVendorOnly',
         ],
         'dialCall' => first.value,
@@ -67,6 +68,7 @@ void main() {
       SipCapability.conference,
       SipCapability.conferencePresence,
       SipCapability.conferenceRecording,
+      SipCapability.conferenceStatistics,
     });
     expect(
       await sip.dialCall(
@@ -347,6 +349,154 @@ void main() {
     await expectLater(sip.stopConferenceRecording(mixer), active);
   });
 
+  const statistics = <String, Object?>{
+    'conferenceId': 'm1',
+    'joined': true,
+    'echoCancellationEnabled': false,
+    'legs': <Object?>[],
+  };
+  const fullLeg = <String, Object?>{
+    'callId': 'c1',
+    'codec': 'opus',
+    'clockRateHz': 48000,
+    'packetsSent': 500,
+    'packetsReceived': 490,
+    'packetsLost': -1,
+    'packetsLate': 2,
+    'lossPercent': 1.5,
+    'latePercent': 0.5,
+    'remoteLossPercent': 2,
+    'roundTripMs': 42.5,
+    'jitterBufferMs': 60,
+    'receiveKbps': 31.5,
+    'sendKbps': 32,
+  };
+  List<Object?> measured(SipCallStatistics leg) => [
+    leg.codec,
+    leg.clockRateHz,
+    leg.packetsSent,
+    leg.packetsReceived,
+    leg.packetsLost,
+    leg.packetsLate,
+    leg.lossPercent,
+    leg.latePercent,
+    leg.remoteLossPercent,
+    leg.roundTripMs,
+    leg.jitterBufferMs,
+    leg.receiveKbps,
+    leg.sendKbps,
+  ];
+  Future<SipConferenceStatistics> statisticsOf(Object? reply) {
+    messenger.setMockMethodCallHandler(methods, (call) async {
+      commands.add(call);
+      return reply;
+    });
+    return sip.getConferenceStatistics(mixer);
+  }
+
+  test('conference statistics decode every field', () async {
+    final result = await statisticsOf({
+      ...statistics,
+      'echoCancellerFilter': 'MSWebRTCAEC',
+      'inputRoute': 'Bluetooth',
+      'outputRoute': 'Speaker',
+      'legs': [fullLeg],
+    });
+    expect(commands.single.method, 'getConferenceStatistics');
+    expect(commands.single.arguments, {'conferenceId': 'm1'});
+    expect(result.conferenceId, mixer);
+    expect(result.joined, isTrue);
+    expect(result.echoCancellationEnabled, isFalse);
+    expect(result.echoCancellerFilter, 'MSWebRTCAEC');
+    expect(result.inputRoute, 'Bluetooth');
+    expect(result.outputRoute, 'Speaker');
+    expect(result.legs.single.callId, first);
+    expect(measured(result.legs.single), [
+      'opus',
+      48000,
+      500,
+      490,
+      -1,
+      2,
+      1.5,
+      0.5,
+      2.0,
+      42.5,
+      60.0,
+      31.5,
+      32.0,
+    ]);
+    expect(() => result.legs.clear(), throwsUnsupportedError);
+  });
+
+  test('unmeasured statistics stay null and zero stays zero', () async {
+    final result = await statisticsOf({
+      ...statistics,
+      'legs': [
+        {'callId': 'c1'},
+        {for (final key in fullLeg.keys) key: null, 'callId': 'c2'},
+        {'callId': 'c3', 'packetsSent': 0, 'lossPercent': 0},
+      ],
+    });
+    expect(result.echoCancellerFilter, isNull);
+    expect(result.inputRoute, isNull);
+    expect(result.outputRoute, isNull);
+    expect(measured(result.legs[0]), everyElement(isNull));
+    expect(measured(result.legs[1]), everyElement(isNull));
+    expect(result.legs[2].packetsSent, 0);
+    expect(result.legs[2].lossPercent, 0.0);
+    expect(result.legs[2].packetsReceived, isNull);
+  });
+
+  test('malformed statistics are format errors', () async {
+    for (final malformed in <Object?>[
+      null,
+      'm1',
+      {...statistics, 'conferenceId': ''},
+      {...statistics, 'joined': 1},
+      {...statistics}..remove('echoCancellationEnabled'),
+      {...statistics, 'outputRoute': 3},
+      {...statistics}..remove('legs'),
+      {
+        ...statistics,
+        'legs': [<String, Object?>{}],
+      },
+      for (final entry in <String, Object>{
+        'codec': 8,
+        'packetsSent': 1.5,
+        'roundTripMs': '42',
+      }.entries)
+        {
+          ...statistics,
+          'legs': [
+            {...fullLeg, entry.key: entry.value},
+          ],
+        },
+    ]) {
+      await expectLater(
+        statisticsOf(malformed),
+        throwsFormatException,
+        reason: '$malformed',
+      );
+    }
+  });
+
+  test('native statistics errors reach the caller', () async {
+    messenger.setMockMethodCallHandler(methods, (_) async {
+      throw PlatformException(code: 'CONFERENCE_NOT_FOUND');
+    });
+    await expectLater(
+      sip.getConferenceStatistics(mixer),
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'CONFERENCE_NOT_FOUND',
+        ),
+      ),
+    );
+  });
+
   test('incoming early media remains an actionable incoming phase', () {
     const event = SipEvent(
       SipEventKind.call,
@@ -378,6 +528,10 @@ void main() {
       await expectLater(sip.leaveConference(blank), throwsArgumentError);
       await expectLater(sip.rejoinConference(blank), throwsArgumentError);
       await expectLater(
+        sip.getConferenceStatistics(blank),
+        throwsArgumentError,
+      );
+      await expectLater(
         sip.startConferenceRecording(blank, path),
         throwsArgumentError,
       );
@@ -408,6 +562,10 @@ void main() {
       );
       await expectLater(
         sip.stopConferenceRecording(mixer),
+        throwsA(isA<MissingPluginException>()),
+      );
+      await expectLater(
+        sip.getConferenceStatistics(mixer),
         throwsA(isA<MissingPluginException>()),
       );
     },

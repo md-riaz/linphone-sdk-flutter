@@ -378,6 +378,19 @@ class _ManagedSoftphoneState extends State<ManagedSoftphone> {
                 () => sdk.stopConferenceRecording(id),
               ),
             ],
+            if (has(SipCapability.conferenceStatistics))
+              action('Conference statistics', () async {
+                final statistics = await sdk.getConferenceStatistics(id);
+                if (!mounted) return;
+                setState(
+                  () => message = [
+                    for (final leg in statistics.legs)
+                      '${leg.callId.value}: ${leg.codec ?? 'not measured'}, '
+                          'received ${leg.packetsReceived ?? 'not measured'}, '
+                          'lost ${leg.packetsLost ?? 'not measured'}',
+                  ].join('\n'),
+                );
+              }),
             action('End conference', () async {
               await sdk.endConference(id);
               if (mounted) setState(() => conference = null);

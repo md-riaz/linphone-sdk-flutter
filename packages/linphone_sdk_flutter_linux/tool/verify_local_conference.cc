@@ -430,6 +430,54 @@ void TestRecording() {
   HangUpAll();
 }
 
+// Statistics are empty before media flows and plausible afterwards.
+void TestStatistics() {
+  auto &anna = peers[0], &ben = peers[1];
+  auto* address = linphone_factory_create_address(linphone_factory_get(), "sip:nobody@127.0.0.1:25999");
+  auto* unanswered = linphone_call_ref(linphone_core_invite_address(host, address));
+  linphone_address_unref(address);
+  const auto nothing = sdk::ReadLegStatistics(unanswered);
+  Check(!nothing.packets_lost && !nothing.loss_percent && !nothing.round_trip_ms && !nothing.jitter_buffer_ms &&
+            !nothing.receive_kbps && !nothing.send_kbps && !nothing.remote_loss_percent,
+        "an unanswered call has no measurements");
+  linphone_call_terminate(unanswered);
+  Eventually([&] { return sdk::IsEndedCallState(linphone_call_get_state(unanswered)); });
+  linphone_call_unref(unanswered);
+
+  DialAndWait(anna);
+  DialAndWait(ben);
+  auto* conference = Merge({anna.host_leg, ben.host_leg});
+  Check(sdk::AudioRouteName(linphone_conference_get_input_audio_device(conference)) &&
+            sdk::AudioRouteName(linphone_conference_get_output_audio_device(conference)),
+        "a joined conference has audio routes");
+  for (auto* peer : {&anna, &ben}) {
+    Check(Eventually([&] {
+            const auto leg = sdk::ReadLegStatistics(peer->host_leg);
+            return leg.round_trip_ms && leg.jitter_buffer_ms && leg.remote_loss_percent && leg.receive_kbps > 1.0;
+          }), "RTCP reports fill in the measurements");
+    const auto leg = sdk::ReadLegStatistics(peer->host_leg);
+    std::printf("    %s %lld Hz, sent %lld, received %lld, lost %lld, late %lld, loss %.1f%%, late %.1f%%, "
+                "remote loss %.1f%%, round trip %.2f ms, jitter buffer %.1f ms, %.1f/%.1f kbit/s\n",
+                leg.codec.c_str(), static_cast<long long>(leg.clock_rate_hz.value_or(-1)),
+                static_cast<long long>(*leg.packets_sent), static_cast<long long>(*leg.packets_received),
+                static_cast<long long>(*leg.packets_lost), static_cast<long long>(*leg.packets_late),
+                *leg.loss_percent, *leg.late_percent, *leg.remote_loss_percent, *leg.round_trip_ms,
+                *leg.jitter_buffer_ms, *leg.receive_kbps, *leg.send_kbps);
+    Check(!leg.codec.empty() && leg.clock_rate_hz && *leg.packets_sent > 0 && *leg.packets_received > 0 &&
+              *leg.round_trip_ms < 1000 && *leg.jitter_buffer_ms < 1000 && *leg.receive_kbps < 1000 &&
+              *leg.send_kbps > 1 && *leg.send_kbps < 1000 && *leg.loss_percent >= 0 && *leg.loss_percent <= 100,
+          "the values are plausible in the documented units");
+  }
+  sdk::LeaveLocalMixer(conference);
+  Check(!sdk::AudioRouteName(linphone_conference_get_input_audio_device(conference)),
+        "there is no audio route after leaving");
+  const auto before = *sdk::ReadLegStatistics(anna.host_leg).packets_received;
+  Pump(1000);
+  Check(*sdk::ReadLegStatistics(anna.host_leg).packets_received > before, "legs still count after leaving");
+  linphone_conference_unref(conference);
+  HangUpAll();
+}
+
 void TestPartialMerge() {
   auto &anna = peers[0], &ben = peers[1], &cleo = peers[2];
   DialAndWait(anna);
@@ -491,6 +539,7 @@ int main(int argc, char** argv) {
   RegisterHost();
   TestLeaveAndRejoin();
   TestRecording();
+  TestStatistics();
   TestPartialMerge();
   TestSameRemote();
   for (auto& peer : peers) {
@@ -501,6 +550,6 @@ int main(int argc, char** argv) {
   linphone_core_stop(host);
   linphone_core_unref(host);
   linphone_core_cbs_unref(callbacks);
-  std::puts("PASS: local conference leave, rejoin, membership, recording and merge rollback with real SDK media.");
+  std::puts("PASS: local conference leave, rejoin, membership, recording, statistics and merge rollback with real SDK media.");
   return 0;
 }

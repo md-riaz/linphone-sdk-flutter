@@ -133,6 +133,9 @@ abstract class LinphonePlatform extends PlatformInterface {
   ) => throw UnimplementedError('startConferenceRecording');
   Future<void> stopConferenceRecording(SipConferenceId conferenceId) =>
       throw UnimplementedError('stopConferenceRecording');
+  Future<SipConferenceStatistics> getConferenceStatistics(
+    SipConferenceId conferenceId,
+  ) => throw UnimplementedError('getConferenceStatistics');
   Future<List<SipAudioDevice>> getAudioDevices() =>
       throw UnimplementedError('getAudioDevices');
   Future<void> setAudioDevices({
@@ -260,6 +263,48 @@ final class MethodChannelLinphone extends LinphonePlatform {
       callIds: List.unmodifiable(
         callIds.map((id) => SipCallId(_text(id, 'callIds'))),
       ),
+    );
+  }
+
+  static bool _flag(Object? value, String field) {
+    if (value is! bool) {
+      throw FormatException('Invalid native SDK field: $field.');
+    }
+    return value;
+  }
+
+  static int? _optionalInt(Object? value, String field) {
+    if (value == null || value is int) return value as int?;
+    throw FormatException('Invalid native SDK field: $field.');
+  }
+
+  static double? _optionalDouble(Object? value, String field) {
+    if (value == null) return null;
+    if (value is! num) {
+      throw FormatException('Invalid native SDK field: $field.');
+    }
+    return value.toDouble();
+  }
+
+  static SipCallStatistics _callStatistics(Object? value) {
+    final leg = _object(value);
+    int? count(String field) => _optionalInt(leg[field], field);
+    double? measure(String field) => _optionalDouble(leg[field], field);
+    return SipCallStatistics(
+      callId: SipCallId(_text(leg['callId'], 'callId')),
+      codec: _optionalText(leg['codec'], 'codec'),
+      clockRateHz: count('clockRateHz'),
+      packetsSent: count('packetsSent'),
+      packetsReceived: count('packetsReceived'),
+      packetsLost: count('packetsLost'),
+      packetsLate: count('packetsLate'),
+      lossPercent: measure('lossPercent'),
+      latePercent: measure('latePercent'),
+      remoteLossPercent: measure('remoteLossPercent'),
+      roundTripMs: measure('roundTripMs'),
+      jitterBufferMs: measure('jitterBufferMs'),
+      receiveKbps: measure('receiveKbps'),
+      sendKbps: measure('sendKbps'),
     );
   }
 
@@ -420,6 +465,38 @@ final class MethodChannelLinphone extends LinphonePlatform {
       _methods.invokeMethod<void>('stopConferenceRecording', {
         'conferenceId': conferenceId.value,
       });
+  @override
+  Future<SipConferenceStatistics> getConferenceStatistics(
+    SipConferenceId conferenceId,
+  ) async {
+    final statistics = _object(
+      await _methods.invokeMethod<Object?>('getConferenceStatistics', {
+        'conferenceId': conferenceId.value,
+      }),
+    );
+    final legs = statistics['legs'];
+    if (legs is! List<Object?>) {
+      throw const FormatException('Invalid native SDK field: legs.');
+    }
+    return SipConferenceStatistics(
+      conferenceId: SipConferenceId(
+        _text(statistics['conferenceId'], 'conferenceId'),
+      ),
+      joined: _flag(statistics['joined'], 'joined'),
+      echoCancellationEnabled: _flag(
+        statistics['echoCancellationEnabled'],
+        'echoCancellationEnabled',
+      ),
+      echoCancellerFilter: _optionalText(
+        statistics['echoCancellerFilter'],
+        'echoCancellerFilter',
+      ),
+      inputRoute: _optionalText(statistics['inputRoute'], 'inputRoute'),
+      outputRoute: _optionalText(statistics['outputRoute'], 'outputRoute'),
+      legs: List.unmodifiable(legs.map(_callStatistics)),
+    );
+  }
+
   @override
   Future<List<SipAudioDevice>> getAudioDevices() async => List.unmodifiable(
     (await _list('getAudioDevices')).map((value) {

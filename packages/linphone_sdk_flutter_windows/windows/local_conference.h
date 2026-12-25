@@ -4,6 +4,10 @@
 #include <linphone/core.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 // Local mixer rules shared by the Linux and Windows adapters. Keep both copies
@@ -70,6 +74,88 @@ inline bool ConferenceHasRemote(LinphoneCore* core, const LinphoneConference* co
   const auto members = ConferenceCalls(core, conference);
   return std::any_of(members.begin(), members.end(),
                      [&](const auto* member) { return HasSameRemote(member, call); });
+}
+
+// Audio statistics of one leg. The SDK reports 0 for values that it has not
+// measured, so those are empty here and a real zero stays a zero.
+struct LegStatistics {
+  std::string codec;
+  std::optional<int64_t> clock_rate_hz, packets_sent, packets_received, packets_lost, packets_late;
+  std::optional<double> loss_percent, late_percent, remote_loss_percent, round_trip_ms,
+      jitter_buffer_ms, receive_kbps, send_kbps;
+};
+
+inline LegStatistics ReadLegStatistics(LinphoneCall* call) {
+  LegStatistics leg;
+  const auto measured = [](double value) {
+    return std::isfinite(value) ? std::optional<double>(value) : std::nullopt;
+  };
+  const auto positive = [](double value) {
+    return std::isfinite(value) && value > 0 ? std::optional<double>(value) : std::nullopt;
+  };
+  const auto* params = linphone_call_get_current_params(call);
+  if (const auto* codec =
+          params ? linphone_call_params_get_used_audio_payload_type(params) : nullptr) {
+    if (const char* name = linphone_payload_type_get_mime_type(codec)) leg.codec = name;
+    const int rate = linphone_payload_type_get_clock_rate(codec);
+    if (rate > 0) leg.clock_rate_hz = rate;
+  }
+  auto* stats = linphone_call_get_audio_stats(call);
+  if (!stats) return leg;
+  leg.packets_sent = static_cast<int64_t>(linphone_call_stats_get_rtp_packet_sent(stats));
+  leg.packets_received = static_cast<int64_t>(linphone_call_stats_get_rtp_packet_recv(stats));
+  if (*leg.packets_received > 0) {
+    leg.packets_lost = linphone_call_stats_get_rtp_cum_packet_loss(stats);
+    leg.packets_late =
+        static_cast<int64_t>(linphone_call_stats_get_late_packets_cumulative_number(stats));
+    leg.loss_percent = measured(linphone_call_stats_get_local_loss_rate(stats));
+    leg.late_percent = measured(linphone_call_stats_get_local_late_rate(stats));
+    leg.receive_kbps = measured(linphone_call_stats_get_download_bandwidth(stats));
+  }
+  if (*leg.packets_sent > 0) {
+    leg.send_kbps = measured(linphone_call_stats_get_upload_bandwidth(stats));
+  }
+  leg.jitter_buffer_ms = positive(linphone_call_stats_get_jitter_buffer_size_ms(stats));
+  leg.round_trip_ms = positive(linphone_call_stats_get_round_trip_delay(stats) * 1000.0);
+  // A round trip needs a report from the peer, and so does the loss it saw.
+  if (leg.round_trip_ms) {
+    leg.remote_loss_percent = measured(linphone_call_stats_get_receiver_loss_rate(stats));
+  }
+  linphone_call_stats_unref(stats);
+  return leg;
+}
+
+// The kind of device only: device names can identify people.
+inline const char* AudioRouteName(const LinphoneAudioDevice* device) {
+  if (!device) return nullptr;
+  switch (linphone_audio_device_get_type(device)) {
+    case LinphoneAudioDeviceTypeMicrophone:
+      return "Microphone";
+    case LinphoneAudioDeviceTypeEarpiece:
+      return "Earpiece";
+    case LinphoneAudioDeviceTypeSpeaker:
+      return "Speaker";
+    case LinphoneAudioDeviceTypeBluetooth:
+      return "Bluetooth";
+    case LinphoneAudioDeviceTypeBluetoothA2DP:
+      return "BluetoothA2DP";
+    case LinphoneAudioDeviceTypeTelephony:
+      return "Telephony";
+    case LinphoneAudioDeviceTypeAuxLine:
+      return "AuxLine";
+    case LinphoneAudioDeviceTypeGenericUsb:
+      return "GenericUsb";
+    case LinphoneAudioDeviceTypeHeadset:
+      return "Headset";
+    case LinphoneAudioDeviceTypeHeadphones:
+      return "Headphones";
+    case LinphoneAudioDeviceTypeHearingAid:
+      return "HearingAid";
+    case LinphoneAudioDeviceTypeHdmi:
+      return "Hdmi";
+    default:
+      return "Unknown";
+  }
 }
 
 inline LinphoneConference* CreateLocalConference(LinphoneCore* core) {

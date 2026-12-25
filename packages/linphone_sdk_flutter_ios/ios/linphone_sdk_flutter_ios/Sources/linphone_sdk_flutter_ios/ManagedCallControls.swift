@@ -21,7 +21,7 @@ final class ManagedCallControls {
         "removeConferenceCall", "leaveConference", "rejoinConference", "getConference",
         "endConference", "getAudioDevices", "setAudioDevices",
         "transferCall", "transferCallToCall",
-        "startConferenceRecording", "stopConferenceRecording",
+        "startConferenceRecording", "stopConferenceRecording", "getConferenceStatistics",
     ]
 
     private struct ConferenceSnapshot: Equatable {
@@ -170,7 +170,8 @@ final class ManagedCallControls {
         switch method {
         case "getManagedCapabilities":
             return ["multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                    "conferencePresence", "conferenceRecording"]
+                    "conferencePresence", "conferenceRecording",
+                    "conferenceStatistics"]
         case "getCalls":
             return try liveCalls(sdk).map { call in
                 var snapshot = addressing(call)
@@ -360,6 +361,10 @@ final class ManagedCallControls {
             syncConference(sdk)
         case "getConference":
             return conferenceSnapshot(sdk)?.wire
+        case "getConferenceStatistics":
+            let target = try requireConference(args)
+            guard let sdk else { throw ManagedCallFailure("NOT_READY", "Start the managed Core first.") }
+            return try conferenceStatistics(target, id: string(args, "conferenceId"), sdk: sdk)
         case "endConference":
             let target = try requireConference(args)
             finishConferenceRecording()
@@ -499,6 +504,54 @@ final class ManagedCallControls {
 
     private func conferenceCalls(_ sdk: Core?) -> [Call] {
         liveCalls(sdk).filter { conferenceId(for: $0) != nil }
+    }
+
+    private func conferenceStatistics(_ target: Conference, id: String, sdk: Core) -> [String: Any] {
+        var result: [String: Any] = [
+            "conferenceId": id,
+            "joined": target.isIn,
+            "echoCancellationEnabled": sdk.echoCancellationEnabled,
+            "legs": conferenceCalls(sdk).compactMap(legStatistics),
+        ]
+        result["echoCancellerFilter"] = sdk.echoCancellerFilterName.flatMap { $0.isEmpty ? nil : $0 }
+        // Only the device type: names and ids can identify people.
+        result["inputRoute"] = target.inputAudioDevice.map { String(describing: $0.type) }
+        result["outputRoute"] = target.outputAudioDevice.map { String(describing: $0.type) }
+        return result
+    }
+
+    // Absent keys mean unavailable. The SDK returns 0 for values it does not know yet.
+    private func legStatistics(_ call: Call) -> [String: Any]? {
+        guard let id = try? identify(call) else { return nil }
+        var leg: [String: Any] = ["callId": id]
+        if let payload = call.currentParams?.usedAudioPayloadType {
+            leg["codec"] = payload.mimeType.isEmpty ? nil : payload.mimeType
+            leg["clockRateHz"] = payload.clockRate > 0 ? payload.clockRate : nil
+        }
+        guard let stats = call.audioStats else { return leg }
+        let sent = stats.rtpPacketSent
+        let received = stats.rtpPacketRecv
+        leg["packetsSent"] = Int(clamping: sent)
+        leg["packetsReceived"] = Int(clamping: received)
+        if received > 0 {
+            leg["packetsLost"] = Int(clamping: stats.rtpCumPacketLoss)
+            leg["packetsLate"] = Int(clamping: stats.latePacketsCumulativeNumber)
+            leg["lossPercent"] = finite(stats.localLossRate)
+            leg["latePercent"] = finite(stats.localLateRate)
+            leg["receiveKbps"] = finite(stats.downloadBandwidth)
+        }
+        if sent > 0 { leg["sendKbps"] = finite(stats.uploadBandwidth) }
+        if let delay = finite(stats.roundTripDelay), delay > 0 {
+            leg["roundTripMs"] = delay * 1000
+            // Without a usable RTCP report the getter only logs a warning.
+            leg["remoteLossPercent"] = finite(stats.receiverLossRate)
+        }
+        if let jitter = finite(stats.jitterBufferSizeMs), jitter > 0 { leg["jitterBufferMs"] = jitter }
+        return leg
+    }
+
+    private func finite(_ value: Float) -> Double? {
+        value.isFinite ? Double(value) : nil
     }
 
     private func conferenceSnapshot(_ sdk: Core?, state: Conference.State? = nil) -> ConferenceSnapshot? {

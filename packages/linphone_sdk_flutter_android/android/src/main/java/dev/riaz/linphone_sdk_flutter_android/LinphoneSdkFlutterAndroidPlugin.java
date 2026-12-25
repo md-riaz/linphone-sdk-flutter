@@ -319,6 +319,11 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     dispatch(result, () -> attachedEngine.stopConferenceRecording(conferenceId));
                     break;
                 }
+                case "getConferenceStatistics": {
+                    String conferenceId = requiredString(method, "conferenceId", true);
+                    dispatchValue(result, () -> attachedEngine.getConferenceStatistics(conferenceId));
+                    break;
+                }
                 case "createConference": {
                     List<String> ids = requiredStringList(method, "callIds");
                     dispatchValue(result, () -> attachedEngine.createConference(ids));

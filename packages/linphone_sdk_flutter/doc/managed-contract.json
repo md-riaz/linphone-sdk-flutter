@@ -97,6 +97,11 @@
       "stopConferenceRecording": [
         "conferenceId"
       ]
+    },
+    "conferenceStatistics": {
+      "getConferenceStatistics": [
+        "conferenceId"
+      ]
     }
   },
   "dartTypes": {

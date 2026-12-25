@@ -27,6 +27,8 @@ endorsed by Belledonne Communications.
   and rejoin (leave and rejoin are not in `5.5.49-rc.3` or earlier)
 - WAV recording of individual calls and of the local conference mix (the mix
   is not in `5.5.49-rc.3` or earlier)
+- Audio statistics of the local conference, read on request (not in
+  `5.5.49-rc.3` or earlier)
 - Audio input and output selection
 - Do not disturb for new incoming calls
 - Typed registration, call, conference and recording events

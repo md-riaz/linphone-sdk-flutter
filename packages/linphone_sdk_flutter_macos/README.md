@@ -49,8 +49,8 @@ it in System Settings > Privacy & Security > Microphone.
 
 The adapter implements and reports every managed capability: `multiCall`,
 `recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `audioDevices` and `transfer`. It
-allows one account, eight concurrent calls and one local conference, owned by a
+`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
+It allows one account, eight concurrent calls and one local conference, owned by a
 single Flutter engine.
 
 - The SDK configuration is held in memory, so credentials are not written to a
