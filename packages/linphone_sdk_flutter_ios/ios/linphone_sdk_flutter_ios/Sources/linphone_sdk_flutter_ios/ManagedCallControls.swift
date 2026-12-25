@@ -53,6 +53,7 @@ final class ManagedCallControls {
 
     func configure(_ sdk: Core) {
         sdk.maxCalls = 8
+        sdk.echoCancellerFilterName = Self.standaloneEchoCanceller
         applyDnd(sdk)
     }
 
@@ -329,7 +330,7 @@ final class ManagedCallControls {
             let call = try mergeableCall(string(args, "callId"), sdk)
             try requireDistinctRemote(call, from: conferenceCalls(sdk)[...])
             try requireCurrentCallNotRecording(sdk)
-            try target.addParticipant(call: call)
+            try withMixerEchoCanceller(target) { try target.addParticipant(call: call) }
             // The SDK joins the local user for a running leg but not for a held
             // one. The snapshot shows it when another call blocks the audio.
             _ = join(target)
@@ -513,7 +514,7 @@ final class ManagedCallControls {
             "echoCancellationEnabled": sdk.echoCancellationEnabled,
             "legs": conferenceCalls(sdk).compactMap(legStatistics),
         ]
-        result["echoCancellerFilter"] = sdk.echoCancellerFilterName.flatMap { $0.isEmpty ? nil : $0 }
+        result["echoCancellerFilter"] = mixerEchoCanceller(sdk)
         // Only the device type: names and ids can identify people.
         result["inputRoute"] = target.inputAudioDevice.map { String(describing: $0.type) }
         result["outputRoute"] = target.outputAudioDevice.map { String(describing: $0.type) }
@@ -583,8 +584,28 @@ final class ManagedCallControls {
         reportConference(sdk)
     }
 
+    // Without a built-in echo canceller the SDK uses WebRTC by default. That needs
+    // at least 16 kHz, so 8 kHz calls (PCMU, PCMA) would get none. A stream picks
+    // its canceller when it is created, so Speex stays selected and WebRTC is
+    // selected only while the SDK creates the 16 kHz mixer's local stream.
+    private static let standaloneEchoCanceller = "MSSpeexEC"
+    private static let mixerEchoCanceller = "MSWebRTCAEC"
+
+    private func mixerEchoCanceller(_ sdk: Core) -> String {
+        sdk.isMediaFilterSupported(filtername: Self.mixerEchoCanceller)
+            ? Self.mixerEchoCanceller : Self.standaloneEchoCanceller
+    }
+
+    // Wrap each SDK call that can join the local user.
+    private func withMixerEchoCanceller<T>(_ target: Conference, _ join: () throws -> T) rethrows -> T {
+        guard let sdk = target.core else { return try join() }
+        sdk.echoCancellerFilterName = mixerEchoCanceller(sdk)
+        defer { sdk.echoCancellerFilterName = Self.standaloneEchoCanceller }
+        return try join()
+    }
+
     private func join(_ target: Conference) -> Bool {
-        if !target.isIn { _ = target.enter() }
+        if !target.isIn { withMixerEchoCanceller(target) { _ = target.enter() } }
         return target.isIn
     }
 
@@ -601,7 +622,7 @@ final class ManagedCallControls {
     private func merge(_ calls: [Call], into target: Conference) -> Bool {
         var joined: [Call] = []
         for call in calls {
-            guard (try? target.addParticipant(call: call)) != nil else { break }
+            guard (try? withMixerEchoCanceller(target) { try target.addParticipant(call: call) }) != nil else { break }
             joined.append(call)
         }
         if joined.count == calls.count, join(target) { return true }

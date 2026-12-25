@@ -32,6 +32,7 @@ constexpr gint64 kUnregisterTimeoutUs = 8 * G_USEC_PER_SEC;
 template <typename T, void (*Unref)(T*)>
 using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 
+using linphone_sdk_flutter::AddConferenceCall;
 using linphone_sdk_flutter::AudioRouteName;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
@@ -389,7 +390,6 @@ struct Session {
 
   // Leaves out every value that the SDK has not measured.
   void GetConferenceStatistics(FlMethodCall* message, FlValue* args) {
-    PollConference();
     const char* id = StringArgument(args, "conferenceId");
     if (!id || !conference || conference_id != id) {
       Fail(message, "NO_CONFERENCE", "This local conference is not active.");
@@ -401,7 +401,7 @@ struct Session {
     fl_value_set_string_take(value, "joined", fl_value_new_bool(snapshot.joined));
     fl_value_set_string_take(value, "echoCancellationEnabled",
                              fl_value_new_bool(linphone_core_echo_cancellation_enabled(core)));
-    SetOptional(value, "echoCancellerFilter", linphone_core_get_echo_canceller_filter_name(core));
+    SetOptional(value, "echoCancellerFilter", linphone_sdk_flutter::MixerEchoCanceller(core));
     SetOptional(value, "inputRoute",
                 AudioRouteName(linphone_conference_get_input_audio_device(conference.get())));
     SetOptional(value, "outputRoute",
@@ -579,6 +579,7 @@ struct Session {
     }
     linphone_core_verify_server_certificates(core, TRUE);
     linphone_core_verify_server_cn(core, TRUE);
+    linphone_sdk_flutter::UseStandaloneEchoCanceller(core);
     if (linphone_core_start(core) != 0) {
       Stop();
       return false;
@@ -1147,7 +1148,7 @@ struct Session {
           Fail(message, "RECORDING_ACTIVE", "Stop recording the current call before merging.");
           return;
         }
-        ok = linphone_conference_add_participant(conf, call) == 0;
+        ok = AddConferenceCall(conf, call);
         // The SDK joins the local user for a running leg but not for a held
         // one. The snapshot shows it when another call blocks the audio.
         if (ok) JoinLocalMixer(conf);

@@ -92,6 +92,8 @@ disturb or device selection.
 - Stop a call recording before holding the call or changing audio devices. A
   conference recording does not block device changes.
 - Calls in one conference need different remote SIP addresses.
+- Standalone calls use the Speex echo canceller. Conferences use WebRTC when the
+  SDK build includes the `libmswebrtc` media plugin and Speex otherwise.
 - A conference stays when one remote call is left. Earlier releases turned that
   call back into a normal call.
 - The SDK configuration is held in memory, so credentials are not written to a
@@ -134,7 +136,9 @@ Four SDK Cores call each other over loopback with virtual audio devices. The
 test checks by tone who hears whom while the host merges, leaves, consults,
 rejoins and removes calls, and which voices each closed mixed recording
 contains. It also checks that a failed merge keeps the calls connected, and
-that statistics are empty until measured and plausible afterwards. It exercises
+that statistics are empty until measured and plausible afterwards. For PCMU,
+PCMA and Opus it reads from the SDK log which echo canceller each stream
+starts, not how well it removes echo. It exercises
 `local_conference.h`, which the Windows adapter shares, but no sound card, SIP
 provider or network.
 

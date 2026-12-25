@@ -31,7 +31,8 @@ if(NOT _linphone_windows_prefix)
     string(STRIP "${_linphone_cached_hash}" _linphone_cached_hash)
   endif()
   if(NOT _linphone_cached_hash STREQUAL _linphone_windows_sha256 OR
-     NOT EXISTS "${_linphone_windows_prefix}/lib/liblinphone.lib")
+     NOT EXISTS "${_linphone_windows_prefix}/lib/liblinphone.lib" OR
+     NOT EXISTS "${_linphone_windows_prefix}/lib/bctoolbox.lib")
     set(_archive_hash "")
     if(EXISTS "${_linphone_windows_zip}")
       file(SHA256 "${_linphone_windows_zip}" _archive_hash)
@@ -56,6 +57,7 @@ if(NOT _linphone_windows_prefix)
         linphone-sdk/win64/bin
         linphone-sdk/win64/include
         linphone-sdk/win64/lib/liblinphone.lib
+        linphone-sdk/win64/lib/bctoolbox.lib
         linphone-sdk/win64/lib/mediastreamer/plugins/libmswasapi.dll
         linphone-sdk/win64/lib/mediastreamer/plugins/libmswebrtc.dll
         linphone-sdk/win64/share/belr
@@ -82,7 +84,7 @@ set(_linphone_runtime_names
   srtp2.dll turbojpeg.dll xerces-c.dll xml2.dll yuv.dll zlib1.dll ZXing.dll
 )
 set(_linphone_required_entries
-  include/linphone/linphonecore.h lib/liblinphone.lib
+  include/linphone/linphonecore.h lib/liblinphone.lib lib/bctoolbox.lib
   lib/mediastreamer/plugins/libmswasapi.dll
   lib/mediastreamer/plugins/libmswebrtc.dll
   share/belr/grammars/sip_grammar.belr

@@ -126,7 +126,8 @@ final class SipConferenceStatistics {
   /// The Core's setting, which the SDK applies when the local user joins.
   final bool echoCancellationEnabled;
 
-  /// Configured echo canceller filter, or null for the SDK default.
+  /// Software echo canceller selected for the local user in the mixer. Unused
+  /// when the audio device cancels echo itself.
   final String? echoCancellerFilter;
 
   /// Type of the conference's input device, such as Bluetooth or Unknown.

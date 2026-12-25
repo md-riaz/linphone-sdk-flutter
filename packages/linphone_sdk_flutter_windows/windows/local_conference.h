@@ -158,6 +158,41 @@ inline const char* AudioRouteName(const LinphoneAudioDevice* device) {
   }
 }
 
+// The SDK default is the WebRTC canceller when its media plugin is loaded. It
+// needs at least 16 kHz, so the SDK runs 8 kHz calls (PCMU, PCMA) without any
+// echo cancellation. Speex covers every rate. The local mixer runs at 16 kHz.
+//
+// A stream picks its canceller when it is created, and the SDK creates a call's
+// stream long before the call is answered or resumed. So Speex stays selected,
+// and WebRTC is selected only while the SDK creates the mixer's local stream.
+constexpr char kStandaloneEchoCanceller[] = "MSSpeexEC";
+constexpr char kMixerEchoCanceller[] = "MSWebRTCAEC";
+
+inline void UseStandaloneEchoCanceller(LinphoneCore* core) {
+  linphone_core_set_echo_canceller_filter_name(core, kStandaloneEchoCanceller);
+}
+
+// The canceller of the local user's stream in the mixer.
+inline const char* MixerEchoCanceller(LinphoneCore* core) {
+  return linphone_core_is_media_filter_supported(core, kMixerEchoCanceller)
+             ? kMixerEchoCanceller
+             : kStandaloneEchoCanceller;
+}
+
+// Keep it alive around each SDK call that can join the local user.
+class MixerEchoCancellerScope {
+ public:
+  explicit MixerEchoCancellerScope(LinphoneCore* core) : core_(core) {
+    linphone_core_set_echo_canceller_filter_name(core_, MixerEchoCanceller(core_));
+  }
+  ~MixerEchoCancellerScope() { UseStandaloneEchoCanceller(core_); }
+  MixerEchoCancellerScope(const MixerEchoCancellerScope&) = delete;
+  MixerEchoCancellerScope& operator=(const MixerEchoCancellerScope&) = delete;
+
+ private:
+  LinphoneCore* core_;
+};
+
 inline LinphoneConference* CreateLocalConference(LinphoneCore* core) {
   // SDK 5.5.49 crashes when it creates a conference without an account.
   if (!linphone_core_get_default_account(core)) return nullptr;
@@ -202,8 +237,17 @@ inline bool LeaveLocalMixer(LinphoneConference* conference) {
 
 // Fails while a standalone call is still being set up.
 inline bool JoinLocalMixer(LinphoneConference* conference) {
-  if (!linphone_conference_is_in(conference)) linphone_conference_enter(conference);
+  if (!linphone_conference_is_in(conference)) {
+    const MixerEchoCancellerScope echo(linphone_conference_get_core(conference));
+    linphone_conference_enter(conference);
+  }
   return linphone_conference_is_in(conference);
+}
+
+// Also joins the local user when the call is running, but not when it is held.
+inline bool AddConferenceCall(LinphoneConference* conference, LinphoneCall* call) {
+  const MixerEchoCancellerScope echo(linphone_conference_get_core(conference));
+  return linphone_conference_add_participant(conference, call) == 0;
 }
 
 // Joins every leg and the local user, or takes the admitted legs out again.
@@ -211,7 +255,7 @@ inline bool JoinLocalMixer(LinphoneConference* conference) {
 inline bool MergeCalls(LinphoneConference* conference, const std::vector<LinphoneCall*>& legs) {
   std::vector<LinphoneCall*> joined;
   for (auto* leg : legs) {
-    if (linphone_conference_add_participant(conference, leg) != 0) break;
+    if (!AddConferenceCall(conference, leg)) break;
     joined.push_back(leg);
   }
   if (joined.size() == legs.size() && JoinLocalMixer(conference)) return true;

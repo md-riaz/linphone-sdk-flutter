@@ -59,8 +59,18 @@ install(DIRECTORY
 )
 install(FILES
   "${_linphone_windows_prefix}/lib/mediastreamer/plugins/libmswasapi.dll"
-  "${_linphone_windows_prefix}/lib/mediastreamer/plugins/libmswebrtc.dll"
   DESTINATION "${_linphone_windows_bundle}/lib/mediastreamer/plugins" COMPONENT Runtime
+)
+# The SDK loads every plugin in its plugin directory. This one is compiled for
+# AVX2, so the adapter loads it from its own directory after a processor check.
+install(FILES
+  "${_linphone_windows_prefix}/lib/mediastreamer/plugins/libmswebrtc.dll"
+  DESTINATION "${_linphone_windows_bundle}/lib/mediastreamer/plugins-avx2" COMPONENT Runtime
+)
+# Releases up to 5.5.49-rc.3 left a copy in the plugin directory of the bundle.
+install(CODE
+  "file(REMOVE \"${_linphone_windows_bundle}/lib/mediastreamer/plugins/libmswebrtc.dll\")"
+  COMPONENT Runtime
 )
 install(FILES
   "${_linphone_windows_prefix}/share/doc/linphone-sdk/LICENSE.md"

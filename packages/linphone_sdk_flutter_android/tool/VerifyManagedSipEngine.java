@@ -62,7 +62,8 @@ public final class VerifyManagedSipEngine {
     private boolean mixerStartFails;
     private boolean mixerWritesAudio = true;
     private int mixerStops;
-    private String echoFilter = "";
+    private String echoFilter = "MSSpeexEC";
+    private boolean webRtcAvailable;
     private final ConferenceParams conferenceParams = proxy(ConferenceParams.class, (o, m, a) -> {
         if ("setOneParticipantConferenceEnabled".equals(m.getName())) oneParticipantEnabled = (Boolean) a[0];
         return null;
@@ -427,7 +428,7 @@ public final class VerifyManagedSipEngine {
         Map<String, Object> statistics = engine.getConferenceStatistics(id);
         check(id.equals(statistics.get("conferenceId")) && Boolean.TRUE.equals(statistics.get("joined"))
                 && Boolean.TRUE.equals(statistics.get("echoCancellationEnabled"))
-                && statistics.get("echoCancellerFilter") == null
+                && "MSSpeexEC".equals(statistics.get("echoCancellerFilter"))
                 && "Microphone".equals(statistics.get("inputRoute"))
                 && "Speaker".equals(statistics.get("outputRoute")), "conference values: " + statistics);
         List<?> legs = (List<?>) statistics.get("legs");
@@ -465,7 +466,7 @@ public final class VerifyManagedSipEngine {
                 "getLocalLossRate", 0f, "getLocalLateRate", Float.NaN,
                 "getDownloadBandwidth", Float.POSITIVE_INFINITY, "getRoundTripDelay", Float.NaN,
                 "getJitterBufferSizeMs", Float.NaN));
-        echoFilter = "MSWebRTCAEC";
+        webRtcAvailable = true;
         statistics = engine.getConferenceStatistics(id);
         Map<String, Object> zero = leg(statistics, 0);
         check(Integer.valueOf(0).equals(zero.get("packetsLost"))
@@ -474,7 +475,8 @@ public final class VerifyManagedSipEngine {
                 "remoteLossPercent", "jitterBufferMs"}) {
             check(zero.get(key) == null, key + " is null");
         }
-        check(echoFilter.equals(statistics.get("echoCancellerFilter")), "echo canceller filter");
+        check("MSWebRTCAEC".equals(statistics.get("echoCancellerFilter")), "the mixer uses WebRTC when it is available");
+        check("MSSpeexEC".equals(echoFilter), "reading statistics keeps Speex selected");
         check(events.size() == before, "statistics emit no event");
 
         engine.leaveConference(id);
@@ -540,14 +542,21 @@ public final class VerifyManagedSipEngine {
         });
     }
 
+    private void checkMixerEcho() {
+        check(echoFilter.equals(webRtcAvailable ? "MSWebRTCAEC" : "MSSpeexEC"), "canceller while joining");
+    }
+
     private Object conference(Object o, Method m, Object[] a) throws IOException {
         switch (m.getName()) {
             case "getNativePointer": return 101L;
-            case "getState": return mixerState;
+            case "getState":
+                check("MSSpeexEC".equals(echoFilter), "Speex is selected outside mixer joins");
+                return mixerState;
             case "isIn": return joined;
             case "getInputAudioDevice": return joined ? device(AudioDevice.Type.Microphone) : null;
             case "getOutputAudioDevice": return joined ? device(AudioDevice.Type.Speaker) : null;
             case "enter":
+                checkMixerEcho();
                 enters++;
                 if (refuseEnter) return -1;
                 if (!ignoreEnter) joined = true;
@@ -565,6 +574,7 @@ public final class VerifyManagedSipEngine {
                 return 0;
             case "getParticipantCount": return members.size();
             case "addParticipant":
+                checkMixerEcho();
                 adds++;
                 if (rejectedAdd == a[0]) return -1;
                 members.add((Call) a[0]);
@@ -595,7 +605,8 @@ public final class VerifyManagedSipEngine {
             case "getCurrentCall": return currentCall;
             case "getDefaultAccount": return account;
             case "isEchoCancellationEnabled": return true;
-            case "getEchoCancellerFilterName": return echoFilter;
+            case "isMediaFilterSupported": return webRtcAvailable && "MSWebRTCAEC".equals(a[0]);
+            case "setEchoCancellerFilterName": echoFilter = (String) a[0]; return null;
             case "createConferenceParams": return conferenceParams;
             case "createConferenceWithParams":
                 created++;

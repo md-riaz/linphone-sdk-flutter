@@ -2,6 +2,7 @@
 """Test native build/packaging rules with local fixtures; no SDK code or SIP."""
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -86,6 +87,32 @@ int main() { return 0; }
             (ROOT / "packages/linphone_sdk_flutter_linux/linux/local_conference.h").read_bytes(),
             (ROOT / "packages/linphone_sdk_flutter_windows/windows/local_conference.h").read_bytes())
 
+    def test_windows_sdk_download_extracts_everything_it_requires(self):
+        script = (ROOT / "packages/linphone_sdk_flutter_windows/windows/linphone_sdk.cmake").read_text()
+        extracted = re.findall(r"^ +linphone-sdk/win64/(\S+)$", script, re.M)
+        required = re.search(r"set\(_linphone_required_entries\n(.*?)\n\)", script, re.S)[1].split()
+        self.assertIn("lib/bctoolbox.lib", required)
+        for entry in required:
+            self.assertTrue(any(entry == item or entry.startswith(item + "/") for item in extracted), entry)
+
+    @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
+    def test_windows_avx2_check(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            write(root, "cpu.cc", """
+#include "cpu_features.h"
+using linphone_sdk_flutter::SupportsAvx2;
+constexpr uint32_t kFma = 1u << 12, kOsXsave = 1u << 27, kAvx = 1u << 28, kAvx2 = 1u << 5;
+static_assert(SupportsAvx2(kFma | kOsXsave | kAvx, kAvx2, 0x7));
+static_assert(!SupportsAvx2(kFma | kOsXsave | kAvx, 0, 0x7));
+static_assert(!SupportsAvx2(kOsXsave | kAvx, kAvx2, 0x7));
+static_assert(!SupportsAvx2(kFma | kAvx, kAvx2, 0x7));
+static_assert(!SupportsAvx2(kFma | kOsXsave, kAvx2, 0x7));
+static_assert(!SupportsAvx2(kFma | kOsXsave | kAvx, kAvx2, 0x3));
+""")
+            run("c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                "-I", str(ROOT / "packages/linphone_sdk_flutter_windows/windows"), str(root / "cpu.cc"))
+
     def test_windows_resources_resolve_to_runner_directory(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
@@ -126,9 +153,13 @@ add_subdirectory(plugin)
             write(root, "sdk/lib/bctoolbox.lib", "fixture import library")
             build = root / "build"
             run("cmake", "-S", str(root), "-B", str(build))
+            stale = build / "runner/lib/mediastreamer/plugins/libmswebrtc.dll"
+            write(build, str(stale.relative_to(build)), "copy from an older release")
             run("cmake", "--install", str(build), "--component", "Runtime")
+            self.assertFalse(stale.exists())
             for path, content in resources.items():
-                self.assertEqual((build / "runner" / path).read_text(), content)
+                installed = path.replace("plugins/libmswebrtc", "plugins-avx2/libmswebrtc")
+                self.assertEqual((build / "runner" / installed).read_text(), content)
             self.assertEqual(
                 (build / "runner/share/licenses/linphone-sdk/LICENSE.md").read_text(),
                 "fixture license",
