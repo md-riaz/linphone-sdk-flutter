@@ -9,7 +9,7 @@ checks used production SIP services or credentials.
 |---|---|---|
 | Android | Pinned Maven AAR and Java/Dart bridge contracts checked; advanced arm64 smoke APK built and passed 16 KiB ZIP alignment | APK not installed; device Core, permissions, callbacks and two-way audio unverified |
 | iOS | 5.5.49 SwiftPM, device/simulator Mach-O exports and Swift syntax checked | Native Apple CI did not start because of GitHub billing; Xcode/device runtime unverified |
-| Windows x64 | Official ZIP, provisioning, adapter cross-compile and PE exports checked | Real MSVC Flutter build, Windows load and two-way audio unverified |
+| Windows x64 | Official ZIP checksum verified; MSVC Flutter example built and bundled | RDP conference statistics show active Opus RTP on two legs and MSWebRTCAEC enabled; physical-device speech and echo outcome unverified |
 | macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
 | Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
 
@@ -23,13 +23,27 @@ checks used production SIP services or credentials.
   debug example built. The example was not used for calls.
 - Android: fixtures with fake SDK objects passed and three arm64 debug APKs
   built. None was run on a device.
-- Windows: the plugin source passed a MinGW syntax check. The extraction list
-  now yields every required file from the official archive. No MSVC build or run.
+- Windows: on Windows 10 Pro x64 through RDP, Flutter 3.50.3 / Dart 3.14.3 and
+  Visual Studio Community 2026 built the example with MSVC. The official Windows
+  SDK archive SHA-256 matched the pin in [provenance](PROVENANCE.md); the bundle
+  included its native DLLs, grammar, CA bundle, sounds, WASAPI plugin and the
+  AVX2 WebRTC plugin. The executable stayed running when launched from a separate
+  working directory.
+- Windows RDP conference: redirected `Remote Audio` endpoints were available. A
+  conference statistics capture showed the local participant joined with echo
+  cancellation `On` using `MSWebRTCAEC`; leg 102 negotiated Opus at 48 kHz and
+  reported 3,125 sent / 2,397 received RTP packets, zero lost and late packets,
+  0.0% remote loss, 10.5 ms round trip, and nonzero send/receive bitrates.
+  This establishes active conference RTP, not subjective two-way speech or
+  physical speaker/microphone echo performance. Routes were reported `Unknown`
+  over RDP. The capture included a second leg (103), but its complete statistics
+  were not recorded.
 - iOS and macOS: `ManagedCallControls.swift` type-checked against the SDK's Swift
   wrapper. No Xcode build or run.
 
-No SIP provider, real microphone or speaker was used. How well echo is removed
-was not measured.
+No physical microphone or speaker was used. The Windows RDP conference used a
+non-production SIP endpoint; how well echo is removed and whether speech was
+heard at either endpoint were not measured.
 
 ## Release candidate 3
 
