@@ -1,0 +1,97 @@
+# Temporary trial, not for main: does xcross build the example for iOS?
+# Runs on Apple hardware, because Apple's SDK licence requires it.
+name: xcross trial
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/optimistic-keller-0ky3o7]
+    paths: [.github/workflows/xcross-trial.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  xcode:
+    name: Reference (flutter build ios)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.3'
+      - run: xcodebuild -version && swift --version && flutter pub get
+      - run: flutter build ios --debug --no-codesign --no-pub
+        working-directory: packages/linphone_sdk_flutter/example
+      - if: success()
+        run: ls -la build/ios/iphoneos/Runner.app/Frameworks
+        working-directory: packages/linphone_sdk_flutter/example
+
+  xcross:
+    name: xcross
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      XCROSS_SHA: bb206491924f0fe2e9a41f5b8e119fb0d0c4a42c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.3'
+      - name: Build xcross from the pinned commit
+        run: |
+          set -euo pipefail
+          dev="$(xcode-select -p)"
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          echo "XDG_CONFIG_HOME=$RUNNER_TEMP/xcross-config" >> "$GITHUB_ENV"
+          echo "XCROSS_CACHE_DIR=$RUNNER_TEMP/xcross-cache" >> "$GITHUB_ENV"
+          brew install --quiet lld llvm
+          git init -q "$RUNNER_TEMP/xcross"
+          cd "$RUNNER_TEMP/xcross"
+          git fetch -q --depth 1 https://github.com/arxdeus/xcross "$XCROSS_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$XCROSS_SHA"
+          flutter precache --ios
+          dart pub get
+          (cd packages/xcross && dart run tool/build_xcross.dart)
+          bin="$(find "$PWD/packages/xcross/build/cli" -path '*/bundle/bin/xcross' -type f | head -1)"
+          test -n "$bin"
+          {
+            echo "$dev/Toolchains/XcodeDefault.xctoolchain/usr/bin"
+            echo "$(brew --prefix llvm)/bin"
+            echo "$(brew --prefix lld)/bin"
+            dirname "$bin"
+          } >> "$GITHUB_PATH"
+      - name: Install the iOS SDK from the runner's Xcode
+        run: |
+          xcodebuild -version; swift --version; which swift clang ld64.lld
+          xcross sdk install "$(cd "$DEVELOPER_DIR/../.." && pwd -P)"
+      - run: flutter pub get
+      - name: Debug build
+        id: debug
+        run: xcross --verbose flutter build --debug --no-pub
+        working-directory: packages/linphone_sdk_flutter/example
+      - name: Inspect the debug app
+        run: |
+          set -euo pipefail
+          app="$(find build/xcross-ios -maxdepth 1 -name '*.app' | head -1)"
+          ls -la "$app" "$app/Frameworks"; du -sh "$app"
+          exe="$app/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Info.plist")"
+          file "$exe"; otool -L "$exe"
+          nm "$exe" | grep -i -c 'linphone_sdk_flutter_ios'
+          grep -r -l -a 'LinphoneSdkFlutterIos' "$app" | head
+          cat "$app/Info.plist" | plutil -p - | grep -i -E 'microphone|background|audio|voip|BundleId' || true
+        working-directory: packages/linphone_sdk_flutter/example
+      - name: Release build
+        if: ${{ !cancelled() && steps.debug.outcome != 'skipped' }}
+        run: |
+          xcross --verbose flutter build --release --ipa --no-pub
+          ls -la build/xcross-ios
+        working-directory: packages/linphone_sdk_flutter/example
