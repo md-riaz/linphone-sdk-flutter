@@ -18,6 +18,42 @@ enum SipCapability {
 
   /// Audio statistics of the local conference, read on request.
   conferenceStatistics,
+
+  /// SIP result, remote hold, transfer progress and audio route of a call.
+  callDetails,
+
+  /// Audio statistics of one call, read on request.
+  callStatistics,
+
+  /// Order and selection of the audio codecs.
+  audioCodecs,
+
+  /// STUN and ICE settings.
+  natPolicy,
+
+  /// Software gain of the microphone.
+  microphoneGain,
+
+  /// Sound file for incoming calls.
+  ringtone,
+
+  /// A separate output device for the ringtone.
+  ringerDevice,
+
+  /// Muting the local microphone in the conference mix.
+  conferenceMicrophone,
+
+  /// Worst values and audio faults of a whole conference.
+  conferenceAudioSummary,
+
+  /// Playing a local WAV file while there is no call.
+  playback,
+
+  /// Name and version that the SDK sends in the SIP User-Agent header.
+  userAgent,
+
+  /// Sending REGISTER again on request.
+  registrationRefresh,
 }
 
 /// Call ownership relative to the local SIP account.
@@ -55,6 +91,78 @@ enum SipCallPhase {
   };
 }
 
+/// Reason sent to the caller when an incoming call is rejected.
+enum SipRejectReason { declined, busy }
+
+/// How a finished call ended, as the native SDK recorded it.
+enum SipCallOutcome {
+  completed,
+  aborted,
+  missed,
+  declined,
+  earlyAborted,
+  acceptedElsewhere,
+  declinedElsewhere,
+  unknown;
+
+  static SipCallOutcome fromNative(String status) => switch (status) {
+    'Success' => completed,
+    'Aborted' => aborted,
+    'Missed' => missed,
+    'Declined' => declined,
+    'EarlyAborted' => earlyAborted,
+    'AcceptedElsewhere' => acceptedElsewhere,
+    'DeclinedElsewhere' => declinedElsewhere,
+    _ => unknown,
+  };
+}
+
+/// Last SIP result the native SDK holds for a call or a registration.
+///
+/// It can hold a success such as 200, so check the call or registration phase
+/// before treating it as a failure.
+final class SipResult {
+  const SipResult({this.sipCode, this.reason, this.retryAfter});
+
+  /// SIP status code, or null when no SIP response was received.
+  final int? sipCode;
+
+  /// Native reason name, such as Busy, Forbidden or IOError.
+  final String? reason;
+
+  /// Wait time that the server asked for.
+  final Duration? retryAfter;
+}
+
+/// What the native SDK knows about a call besides its state.
+///
+/// Needs [SipCapability.callDetails].
+final class SipCallDetails {
+  const SipCallDetails({
+    this.remoteHeld,
+    this.transferState,
+    this.outcome,
+    this.result,
+    this.inputDeviceId,
+    this.outputDeviceId,
+  });
+
+  /// Whether the remote side holds this call. Null before media is negotiated.
+  final bool? remoteHeld;
+
+  /// Native state of a transfer requested on this call, such as
+  /// OutgoingProgress, Connected or Error. Null when none was requested.
+  final String? transferState;
+
+  /// Set only when the call has ended.
+  final SipCallOutcome? outcome;
+  final SipResult? result;
+
+  /// Devices in use by this call. Null when the SDK reports none.
+  final SipAudioDeviceId? inputDeviceId;
+  final SipAudioDeviceId? outputDeviceId;
+}
+
 /// One live or transitional call in the managed SDK.
 final class SipCall {
   const SipCall({
@@ -64,6 +172,7 @@ final class SipCall {
     this.remoteUri,
     this.remoteDisplayName,
     this.conferenceId,
+    this.details,
   });
 
   /// Session-local opaque ID; never persist it or use a remote number as an ID.
@@ -73,6 +182,9 @@ final class SipCall {
   final Uri? remoteUri;
   final SipConferenceId? conferenceId;
   final String? remoteDisplayName;
+
+  /// Null for adapters without [SipCapability.callDetails].
+  final SipCallDetails? details;
   SipCallPhase get phase => SipCallPhase.fromNative(state);
 }
 
@@ -86,6 +198,7 @@ final class SipConference {
     required this.state,
     required this.joined,
     required this.callIds,
+    this.microphoneMuted,
   });
 
   final SipConferenceId id;
@@ -100,6 +213,10 @@ final class SipConference {
 
   /// Calls attached to the native conference, in Core call order.
   final List<SipCallId> callIds;
+
+  /// Whether the local microphone is muted in the mix. Null for adapters
+  /// without [SipCapability.conferenceMicrophone].
+  final bool? microphoneMuted;
 
   SipConferencePhase get phase => SipConferencePhase.fromNative(state);
 }
@@ -140,7 +257,7 @@ final class SipConferenceStatistics {
   final List<SipCallStatistics> legs;
 }
 
-/// Audio statistics of one call in the conference.
+/// Audio statistics of one call.
 ///
 /// A null value means not measured; it is never a zero.
 final class SipCallStatistics {
@@ -201,6 +318,73 @@ final class SipCallStatistics {
   final double? sendKbps;
 }
 
+/// Audio quality of one conference from its start until now or its end.
+///
+/// The adapter samples the calls about once a second. Each `worst` value is the
+/// highest that any call reached, and is null when it was never measured.
+final class SipConferenceAudioSummary {
+  const SipConferenceAudioSummary({
+    required this.conferenceId,
+    required this.duration,
+    required this.legCount,
+    this.worstLossPercent,
+    this.worstLatePercent,
+    this.worstRemoteLossPercent,
+    this.worstRoundTripMs,
+    this.worstJitterBufferMs,
+    this.mixerCuts,
+    this.mixerCutMs,
+    this.jitterBufferResets,
+    this.worstTickerDelayMs,
+  });
+
+  final SipConferenceId conferenceId;
+  final Duration duration;
+
+  /// Calls that took part, including those that left.
+  final int legCount;
+  final double? worstLossPercent;
+  final double? worstLatePercent;
+  final double? worstRemoteLossPercent;
+  final double? worstRoundTripMs;
+  final double? worstJitterBufferMs;
+
+  /// How often the mixer discarded queued speech of a participant.
+  ///
+  /// This and the values below come from SDK log messages. They are null when
+  /// the adapter cannot read the SDK log, and count for the whole Core, so a
+  /// call outside the conference can add to them.
+  final int? mixerCuts;
+
+  /// Total speech discarded by [mixerCuts], in milliseconds.
+  final int? mixerCutMs;
+
+  /// How often a jitter buffer restarted because it did not settle.
+  final int? jitterBufferResets;
+
+  /// Longest reported delay of the audio thread, in milliseconds.
+  final int? worstTickerDelayMs;
+}
+
+/// An audio codec of the native SDK.
+final class SipAudioCodec {
+  const SipAudioCodec({
+    required this.id,
+    required this.name,
+    required this.clockRateHz,
+    required this.channels,
+    required this.enabled,
+  });
+
+  final SipAudioCodecId id;
+
+  /// MIME subtype, such as opus or PCMU.
+  final String name;
+  final int clockRateHz;
+  final int channels;
+  final bool enabled;
+}
+
 /// A currently exposed native audio device or route.
 final class SipAudioDevice {
   const SipAudioDevice({
@@ -208,12 +392,17 @@ final class SipAudioDevice {
     required this.name,
     required this.canRecord,
     required this.canPlay,
+    this.type,
   });
 
   final SipAudioDeviceId id;
   final String name;
   final bool canRecord;
   final bool canPlay;
+
+  /// Native type name, such as Speaker, Earpiece, Bluetooth or Unknown. Null
+  /// for adapters without [SipCapability.callDetails].
+  final String? type;
 }
 
 /// Opaque call identifier. Do not infer or persist the underlying SDK value.
@@ -224,6 +413,11 @@ extension type const SipConferenceId(String value) {}
 
 /// Opaque input/output route identifier from the current device snapshot.
 extension type const SipAudioDeviceId(String value) {}
+
+/// Audio codec identifier in the form `name/clockRate/channels`.
+///
+/// It stays the same across sessions, so an app can store the user's order.
+extension type const SipAudioCodecId(String value) {}
 
 /// A local destination for an explicitly requested WAV recording.
 ///

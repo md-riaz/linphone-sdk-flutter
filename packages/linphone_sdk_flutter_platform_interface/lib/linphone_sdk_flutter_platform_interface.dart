@@ -8,7 +8,15 @@ export 'src/sip_managed_types.dart';
 enum SipTransport { udp, tcp, tls }
 
 /// The origin of a state transition.
-enum SipEventKind { registration, call, conference, recording }
+enum SipEventKind {
+  registration,
+  call,
+  conference,
+  recording,
+
+  /// The list of audio devices changed. Read it with `getAudioDevices`.
+  audioDevices,
+}
 
 /// A state transition from the native engine.
 final class SipEvent {
@@ -20,6 +28,8 @@ final class SipEvent {
     this.remoteUri,
     this.remoteDisplayName,
     this.conference,
+    this.details,
+    this.result,
   });
   final SipEventKind kind;
 
@@ -36,6 +46,15 @@ final class SipEvent {
   /// Null for other events and for adapters without
   /// [SipCapability.conferencePresence].
   final SipConference? conference;
+
+  /// Details of the call, for call events only.
+  ///
+  /// A call event is also sent when only these change. Needs
+  /// [SipCapability.callDetails].
+  final SipCallDetails? details;
+
+  /// Last SIP result, for registration events only.
+  final SipResult? result;
 
   SipCallPhase? get callPhase =>
       kind == SipEventKind.call ? SipCallPhase.fromNative(state) : null;
@@ -89,8 +108,10 @@ abstract class LinphonePlatform extends PlatformInterface {
     SipCallId callId, {
     SipRecordingPath? recordFilePath,
   }) => throw UnimplementedError('answerCall');
-  Future<void> rejectCall(SipCallId callId) =>
-      throw UnimplementedError('rejectCall');
+  Future<void> rejectCall(
+    SipCallId callId, {
+    SipRejectReason reason = SipRejectReason.declined,
+  }) => throw UnimplementedError('rejectCall');
   Future<void> hangUpCall(SipCallId callId) =>
       throw UnimplementedError('hangUpCall');
   Future<void> holdCall(SipCallId callId) =>
@@ -142,6 +163,38 @@ abstract class LinphonePlatform extends PlatformInterface {
     SipAudioDeviceId? inputId,
     SipAudioDeviceId? outputId,
   }) => throw UnimplementedError('setAudioDevices');
+  Future<SipCallStatistics> getCallStatistics(SipCallId callId) =>
+      throw UnimplementedError('getCallStatistics');
+  Future<List<SipAudioCodec>> getAudioCodecs() =>
+      throw UnimplementedError('getAudioCodecs');
+  Future<void> setAudioCodecs(List<SipAudioCodecId> codecIds) =>
+      throw UnimplementedError('setAudioCodecs');
+  Future<void> setNatPolicy({String? stunServer, required bool iceEnabled}) =>
+      throw UnimplementedError('setNatPolicy');
+  Future<void> setMicrophoneGain(double decibels) =>
+      throw UnimplementedError('setMicrophoneGain');
+  Future<void> setRingtone(String? filePath) =>
+      throw UnimplementedError('setRingtone');
+  Future<void> setRingerDevice(SipAudioDeviceId deviceId) =>
+      throw UnimplementedError('setRingerDevice');
+  Future<void> setConferenceMicrophoneMuted(
+    SipConferenceId conferenceId,
+    bool muted,
+  ) => throw UnimplementedError('setConferenceMicrophoneMuted');
+  Future<SipConferenceAudioSummary?> getConferenceAudioSummary() =>
+      throw UnimplementedError('getConferenceAudioSummary');
+  Future<void> startPlayback(
+    String filePath, {
+    Duration? start,
+    Duration? end,
+  }) => throw UnimplementedError('startPlayback');
+  Future<void> stopPlayback() => throw UnimplementedError('stopPlayback');
+  Future<bool> isPlaybackActive() =>
+      throw UnimplementedError('isPlaybackActive');
+  Future<void> setUserAgent(String name, String version) =>
+      throw UnimplementedError('setUserAgent');
+  Future<void> refreshRegistration() =>
+      throw UnimplementedError('refreshRegistration');
 }
 
 /// Method/event channel shared by all officially endorsed native adapters.
@@ -169,6 +222,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
       'registration' => SipEventKind.registration,
       'conference' => SipEventKind.conference,
       'recording' => SipEventKind.recording,
+      'audioDevices' => SipEventKind.audioDevices,
       _ => throw const FormatException('Unknown Liblinphone event kind.'),
     };
     return SipEvent(
@@ -186,6 +240,8 @@ final class MethodChannelLinphone extends LinphonePlatform {
         'remoteDisplayName',
       ),
       conference: _optionalConference(raw['conference']),
+      details: _optionalDetails(raw['details']),
+      result: _optionalResult(raw['result']),
     );
   }
 
@@ -263,8 +319,55 @@ final class MethodChannelLinphone extends LinphonePlatform {
       callIds: List.unmodifiable(
         callIds.map((id) => SipCallId(_text(id, 'callIds'))),
       ),
+      microphoneMuted: _optionalFlag(
+        conference['microphoneMuted'],
+        'microphoneMuted',
+      ),
     );
   }
+
+  static SipResult? _optionalResult(Object? value) {
+    if (value == null) return null;
+    final result = _object(value);
+    final retryAfter = _optionalInt(
+      result['retryAfterSeconds'],
+      'retryAfterSeconds',
+    );
+    return SipResult(
+      sipCode: _optionalInt(result['sipCode'], 'sipCode'),
+      reason: _optionalText(result['reason'], 'reason'),
+      retryAfter: retryAfter == null ? null : Duration(seconds: retryAfter),
+    );
+  }
+
+  static SipCallDetails? _optionalDetails(Object? value) {
+    if (value == null) return null;
+    final details = _object(value);
+    final outcome = _optionalText(details['outcome'], 'outcome');
+    return SipCallDetails(
+      remoteHeld: _optionalFlag(details['remoteHeld'], 'remoteHeld'),
+      transferState: _optionalText(details['transferState'], 'transferState'),
+      outcome: outcome == null ? null : SipCallOutcome.fromNative(outcome),
+      result: _optionalResult(details['result']),
+      inputDeviceId: _optionalId(
+        details['inputDeviceId'],
+        'inputDeviceId',
+        SipAudioDeviceId.new,
+      ),
+      outputDeviceId: _optionalId(
+        details['outputDeviceId'],
+        'outputDeviceId',
+        SipAudioDeviceId.new,
+      ),
+    );
+  }
+
+  static bool? _optionalFlag(Object? value, String field) =>
+      value == null ? null : _flag(value, field);
+
+  static int _int(Object? value, String field) =>
+      _optionalInt(value, field) ??
+      (throw FormatException('Missing native SDK field: $field.'));
 
   static bool _flag(Object? value, String field) {
     if (value is! bool) {
@@ -367,6 +470,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
           'conferenceId',
           SipConferenceId.new,
         ),
+        details: _optionalDetails(call['details']),
       );
     }),
   );
@@ -389,7 +493,12 @@ final class MethodChannelLinphone extends LinphonePlatform {
     if (recordFilePath != null) 'recordFilePath': recordFilePath.value,
   });
   @override
-  Future<void> rejectCall(SipCallId callId) => _call('rejectCall', callId);
+  Future<void> rejectCall(
+    SipCallId callId, {
+    SipRejectReason reason = SipRejectReason.declined,
+  }) => _call('rejectCall', callId, {
+    if (reason != SipRejectReason.declined) 'reason': reason.name,
+  });
   @override
   Future<void> hangUpCall(SipCallId callId) => _call('hangUpCall', callId);
   @override
@@ -511,6 +620,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
         name: _text(device['name'], 'name'),
         canRecord: device['canRecord']! as bool,
         canPlay: device['canPlay']! as bool,
+        type: _optionalText(device['type'], 'type'),
       );
     }),
   );
@@ -523,4 +633,109 @@ final class MethodChannelLinphone extends LinphonePlatform {
     if (inputId != null) 'inputId': inputId.value,
     if (outputId != null) 'outputId': outputId.value,
   });
+
+  @override
+  Future<SipCallStatistics> getCallStatistics(SipCallId callId) async =>
+      _callStatistics(
+        await _methods.invokeMethod<Object?>('getCallStatistics', {
+          'callId': callId.value,
+        }),
+      );
+
+  @override
+  Future<List<SipAudioCodec>> getAudioCodecs() async => List.unmodifiable(
+    (await _list('getAudioCodecs')).map((value) {
+      final codec = _object(value);
+      return SipAudioCodec(
+        id: SipAudioCodecId(_text(codec['id'], 'id')),
+        name: _text(codec['name'], 'name'),
+        clockRateHz: _int(codec['clockRateHz'], 'clockRateHz'),
+        channels: _int(codec['channels'], 'channels'),
+        enabled: _flag(codec['enabled'], 'enabled'),
+      );
+    }),
+  );
+  @override
+  Future<void> setAudioCodecs(List<SipAudioCodecId> codecIds) =>
+      _methods.invokeMethod<void>('setAudioCodecs', {
+        'codecIds': codecIds.map((id) => id.value).toList(growable: false),
+      });
+  @override
+  Future<void> setNatPolicy({String? stunServer, required bool iceEnabled}) =>
+      _methods.invokeMethod<void>('setNatPolicy', {
+        if (stunServer != null) 'stunServer': stunServer,
+        'iceEnabled': iceEnabled,
+      });
+  @override
+  Future<void> setMicrophoneGain(double decibels) =>
+      _methods.invokeMethod<void>('setMicrophoneGain', {'decibels': decibels});
+  @override
+  Future<void> setRingtone(String? filePath) => _methods.invokeMethod<void>(
+    'setRingtone',
+    {if (filePath != null) 'filePath': filePath},
+  );
+  @override
+  Future<void> setRingerDevice(SipAudioDeviceId deviceId) => _methods
+      .invokeMethod<void>('setRingerDevice', {'deviceId': deviceId.value});
+  @override
+  Future<void> setConferenceMicrophoneMuted(
+    SipConferenceId conferenceId,
+    bool muted,
+  ) => _methods.invokeMethod<void>('setConferenceMicrophoneMuted', {
+    'conferenceId': conferenceId.value,
+    'muted': muted,
+  });
+
+  @override
+  Future<SipConferenceAudioSummary?> getConferenceAudioSummary() async {
+    final value = await _methods.invokeMethod<Object?>(
+      'getConferenceAudioSummary',
+    );
+    if (value == null) return null;
+    final summary = _object(value);
+    int? count(String field) => _optionalInt(summary[field], field);
+    double? measure(String field) => _optionalDouble(summary[field], field);
+    return SipConferenceAudioSummary(
+      conferenceId: SipConferenceId(
+        _text(summary['conferenceId'], 'conferenceId'),
+      ),
+      duration: Duration(
+        milliseconds: _int(summary['durationMs'], 'durationMs'),
+      ),
+      legCount: _int(summary['legCount'], 'legCount'),
+      worstLossPercent: measure('worstLossPercent'),
+      worstLatePercent: measure('worstLatePercent'),
+      worstRemoteLossPercent: measure('worstRemoteLossPercent'),
+      worstRoundTripMs: measure('worstRoundTripMs'),
+      worstJitterBufferMs: measure('worstJitterBufferMs'),
+      mixerCuts: count('mixerCuts'),
+      mixerCutMs: count('mixerCutMs'),
+      jitterBufferResets: count('jitterBufferResets'),
+      worstTickerDelayMs: count('worstTickerDelayMs'),
+    );
+  }
+
+  @override
+  Future<void> startPlayback(
+    String filePath, {
+    Duration? start,
+    Duration? end,
+  }) => _methods.invokeMethod<void>('startPlayback', {
+    'filePath': filePath,
+    if (start != null) 'startMs': start.inMilliseconds,
+    if (end != null) 'endMs': end.inMilliseconds,
+  });
+  @override
+  Future<void> stopPlayback() => _methods.invokeMethod<void>('stopPlayback');
+  @override
+  Future<bool> isPlaybackActive() async => _flag(
+    await _methods.invokeMethod<Object?>('isPlaybackActive'),
+    'isPlaybackActive',
+  );
+  @override
+  Future<void> setUserAgent(String name, String version) => _methods
+      .invokeMethod<void>('setUserAgent', {'name': name, 'version': version});
+  @override
+  Future<void> refreshRegistration() =>
+      _methods.invokeMethod<void>('refreshRegistration');
 }
