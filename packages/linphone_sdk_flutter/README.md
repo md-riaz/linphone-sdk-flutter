@@ -136,7 +136,7 @@ shows raw SDK states and errors for testing.
 - Audio only. The managed API has no video, chat or presence.
 - One SIP account and one local conference at a time.
 - TLS protects signalling, not media. The managed API has no setting to require
-  SRTP or ZRTP, and none for STUN, TURN or codecs.
+  SRTP or ZRTP, and none for TURN.
 - A conference recording is one mixed file, without separate participant
   tracks. It is complete only after it is stopped.
 - Calls in one conference need different remote SIP addresses.

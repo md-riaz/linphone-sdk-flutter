@@ -8,9 +8,9 @@ checks used production SIP services or credentials.
 | Target | Build or dependency check | SDK runtime / device check |
 |---|---|---|
 | Android | Pinned Maven AAR and Java/Dart bridge contracts checked; advanced arm64 smoke APK built and passed 16 KiB ZIP alignment | APK not installed; device Core, permissions, callbacks and two-way audio unverified |
-| iOS | 5.5.49 SwiftPM, device/simulator Mach-O exports and Swift syntax checked | Native Apple CI did not start because of GitHub billing; Xcode/device runtime unverified |
+| iOS | 5.5.49 SwiftPM and device/simulator Mach-O exports checked; the rc.4 debug example built unsigned with Xcode 16.4 | Never signed, installed or run; Core, calls and audio unverified |
 | Windows x64 | Official ZIP checksum verified; MSVC Flutter example built and bundled | RDP conference statistics show active Opus RTP on two legs and MSWebRTCAEC enabled; physical-device speech and echo outcome unverified |
-| macOS | 5.5.49 SwiftPM, both Mach-O architectures and Swift syntax checked; supported floor 13 | Native Apple CI did not start because of GitHub billing; Xcode/runtime unverified |
+| macOS | 5.5.49 SwiftPM and both Mach-O architectures checked; the rc.4 debug example built with Xcode 16.4 on Apple silicon and Intel; supported floor 13 | Never run; Core, calls and audio unverified |
 | Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
 
 ## Release candidate 4
@@ -39,7 +39,12 @@ checks used production SIP services or credentials.
   over RDP. The capture included a second leg (103), but its complete statistics
   were not recorded.
 - iOS and macOS: `ManagedCallControls.swift` type-checked against the SDK's Swift
-  wrapper. No Xcode build or run.
+  wrapper. After the release, the unchanged rc.4 adapters built on GitHub's
+  macOS 15 runners with Xcode 16.4 and Flutter 3.50.3: the iOS example unsigned
+  and the macOS example on Apple silicon and Intel, all in debug mode. The iOS
+  example also built with Xcode 26.6. None was run.
+- The same [native build run](https://github.com/md-riaz/linphone-sdk-flutter/actions/runs/52219671282)
+  built the Android arm64 and Windows x64 debug examples.
 
 No physical microphone or speaker was used. The Windows RDP conference used a
 non-production SIP endpoint; how well echo is removed and whether speech was
@@ -124,7 +129,8 @@ fixture checks still pass.
 - Windows: MinGW x64 C++ object compiled against pinned Flutter/SDK headers.
   This is not a full MSVC Flutter build or runtime test.
 - iOS and macOS: Swift syntax checked and APIs compared to the exact shared
-  SDK wrapper. No Xcode build or device execution was performed.
+  SDK wrapper. No Xcode build or device execution was performed for this
+  candidate.
 
 These facade preparation checks do not establish hardware audio, transfer,
 recording, DND, or mixer behavior on an actual device.

@@ -19,9 +19,10 @@ the same managed session.
 control only when the matching capability is present, then still validate
 the relevant call or device state. The returned capability means the adapter
 advertises the contract; it does **not** mean a hardware/media test passed.
-All five adapters report all nine capabilities; `5.5.49-rc.3` and earlier
-releases do not have `conferencePresence`, `conferenceRecording` or
-`conferenceStatistics`. An adapter that supports only basic calling may report an
+All five adapters report every capability in the table, except that iOS and
+Android do not report `ringerDevice`. `5.5.49-rc.3` and earlier releases do not
+have `conferencePresence`, `conferenceRecording` or `conferenceStatistics`, and
+`5.5.49-rc.4` and earlier do not have those from `callDetails` on. An adapter that supports only basic calling may report an
 empty set. A missing capability must not be silently treated as a successful
 unused operation.
 
@@ -36,6 +37,18 @@ unused operation.
 | `SipCapability.conferenceStatistics` | Read audio statistics of the local conference and its calls on request |
 | `SipCapability.audioDevices` | List input/output-capable native devices and apply supported selections |
 | `SipCapability.transfer` | Request blind transfer to a SIP URI or attended transfer to another live call |
+| `SipCapability.callDetails` | SIP result, outcome, remote hold, transfer state and audio devices of a call; reject as busy; device list events |
+| `SipCapability.callStatistics` | Read audio statistics of one call on request |
+| `SipCapability.audioCodecs` | List, order and disable audio codecs |
+| `SipCapability.natPolicy` | Use STUN and ICE |
+| `SipCapability.microphoneGain` | Set the software microphone gain |
+| `SipCapability.ringtone` | Choose the sound for incoming calls |
+| `SipCapability.ringerDevice` | Ring on a separate output device; desktop only |
+| `SipCapability.conferenceMicrophone` | Mute the local microphone in the conference mix |
+| `SipCapability.conferenceAudioSummary` | Read the worst values and audio faults of a whole conference |
+| `SipCapability.playback` | Play a local WAV file while there is no call |
+| `SipCapability.userAgent` | Set the SIP User-Agent header |
+| `SipCapability.registrationRefresh` | Send REGISTER again on request |
 
 Check the running capability set rather than hard-coding a desktop/mobile
 allowlist. SDK symbol presence, an adapter build, a smoke start, real SIP
@@ -61,8 +74,8 @@ unless the method documents a stronger result. It does not prove that a
 registrar accepted credentials, a peer answered, a conference leg joined,
 or media is audible.
 
-`SipEvent` carries a typed `kind` (`registration`, `call`, `conference` or
-`recording`), the native `state` name, optional `callId` and `conferenceId`
+`SipEvent` carries a typed `kind` (`registration`, `call`, `conference`,
+`recording` or `audioDevices`), the native `state` name, optional `callId` and `conferenceId`
 values, and optional `remoteUri` (`Uri`) or `remoteDisplayName` for UI.
 Conference events also carry a `SipConference` snapshot in
 `SipEvent.conference` when the adapter reports `conferencePresence`. A call
@@ -84,6 +97,20 @@ Use a fresh `getCalls()` snapshot to reconcile the current live-call UI
 after resume or an ambiguous transition. Do not store transient IDs as
 persistent recording or history identifiers.
 
+With `callDetails`, call events and `getCalls()` rows carry `SipCallDetails`, and
+registration events carry a `SipResult` in `SipEvent.result`. A call event is
+also sent when only the transfer state or the audio device changes, so a repeated
+state is an update, not a new transition. An `audioDevices` event says that the
+device list changed; read it again.
+
+| Field | Meaning |
+|---|---|
+| `details.remoteHeld` | The remote side holds the call |
+| `details.transferState` | Native state of a transfer requested on this call |
+| `details.outcome` | How an ended call ended: completed, missed, declined, answered or declined elsewhere, and so on |
+| `details.result`, `result` | Last SIP status code, native reason name and Retry-After. It can be a success, so check the phase first |
+| `details.inputDeviceId`, `details.outputDeviceId` | Audio devices in use |
+
 ## Operations
 
 Call IDs, conference IDs and audio device IDs are distinct opaque
@@ -100,7 +127,7 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | `getCalls()` → `Future<List<SipCall>>` | Current live calls; each has a `SipCallId`, native state, typed phase and direction. Optional remote identity and conference ID depend on adapter data. Not a call-history API. |
 | `dialCall(Uri uri, {SipRecordingPath? recordFilePath})` → `Future<SipCallId>` | Start an outgoing audio call and return its ID. Optional recording path preparation does not auto-record. |
 | `answerCall(SipCallId callId, {SipRecordingPath? recordFilePath})` | Answer that incoming call, optionally preparing its recording destination before media. |
-| `rejectCall(callId)`, `hangUpCall(callId)` | Decline an incoming call or end the selected call. They are not interchangeable UI labels. |
+| `rejectCall(callId, {reason})`, `hangUpCall(callId)` | Decline an incoming call, as `declined` or `busy`, or end the selected call. They are not interchangeable UI labels. |
 | `holdCall(callId)`, `resumeCall(callId)` | Request a change on that call; wait for state events. |
 | `sendDtmf(SipCallId callId, SipDtmfTone tone)` | One tone per call: `digit0` through `digit9`, `a` through `d`, `star` or `pound`. |
 | `transferCall(SipCallId callId, Uri uri)` | Request a blind transfer to a SIP destination. Its future does not prove remote acceptance. |
@@ -123,6 +150,28 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 The compatibility calls `dial(uri)`, `answer()` and `hangUp()` remain for a
 single-call client. To build a multi-call UI, consistently use the ID-based
 methods rather than invoking compatibility calls to pick an implicit leg.
+
+## Settings and information
+
+These need the matching capability from the table above.
+
+| Method | Meaning |
+|---|---|
+| `getCallStatistics(callId)` → `Future<SipCallStatistics>` | One snapshot of a call's audio, with the fields described under conference statistics |
+| `getAudioCodecs()`, `setAudioCodecs(List<SipAudioCodecId>)` | List codecs in priority order; enable exactly the given ones in that order for new calls. IDs such as `opus/48000/2` can be stored |
+| `setNatPolicy({stunServer, iceEnabled})` | Replace the STUN and ICE settings for new calls. No STUN server is built in |
+| `setMicrophoneGain(double decibels)` | Software gain; 0 changes nothing |
+| `setRingtone(String? filePath)` | WAV file for incoming calls; null restores the default |
+| `setRingerDevice(SipAudioDeviceId)` | Output device for ringing only |
+| `setConferenceMicrophoneMuted(conferenceId, muted)` | Mute only the local user in the mix. The state is in `SipConference.microphoneMuted` |
+| `getConferenceAudioSummary()` → `Future<SipConferenceAudioSummary?>` | See [conference audio summary](#conference-audio-summary) |
+| `startPlayback(filePath, {start, end})`, `stopPlayback()`, `isPlaybackActive()` | Play a WAV file or a part of it. Fails during a call; a new call stops it. No events are sent |
+| `setUserAgent(name, version)` | Set it before `register` |
+| `refreshRegistration()` | Register again, for example after a network change. Fails when no account is registered |
+
+The settings start the native Core when needed, so you can apply them before
+`register`. They last until `shutdown()` and are never written to disk: store the
+user's choice in your app and apply it again in each session.
 
 ## Leaving and rejoining a conference
 
@@ -250,9 +299,27 @@ values are updated about once a second and can read 0 in the first second. Polli
 depend on received or sent packets are null until there are any, and round-trip
 and remote loss are null until a usable RTCP report arrives.
 
-Liblinphone 5.5.49 has no API for mixer cuts, jitter buffer resets or ticker
-delay, so they are not reported. Your app owns thresholds, quality judgments,
-reporting and privacy.
+Your app owns thresholds, quality judgments, reporting and privacy.
+
+## Conference audio summary
+
+`getConferenceAudioSummary()` describes the current conference, or the last one
+when there is none. Read it once after the conference has ended to see whether it
+had audio problems. It holds the duration, the number of calls that took part and
+the worst loss, late packets, round trip and jitter buffer of any call.
+
+`mixerCuts`, `mixerCutMs`, `jitterBufferResets` and `worstTickerDelayMs` show
+speech that was lost on this device. The SDK has no API for them, so the adapter
+counts its log messages and keeps no log text. They are null when the SDK's log
+level hides those messages.
+
+## Jitter buffer
+
+The adapters use the SDK's `basic` jitter buffer algorithm instead of its default
+`rls`. With `rls`, two swapped packets at the start of a stream raise the buffer
+to its 500 ms limit, and the conference mixer then drops about half a second of
+speech. Starting a conference restarts the stream of every call in it. This was
+measured with the Linux build of `libortp` 5.5.49.
 
 ## Limits and platform differences
 
@@ -264,7 +331,21 @@ reporting and privacy.
 - Do not disturb declines with a "busy" reason on iOS, macOS, Windows and Linux,
   and with a "do not disturb" reason on Android. Apply the setting again after
   `shutdown()`.
-- There is no setting for media encryption, codecs, STUN or TURN.
+- There is no setting for media encryption or TURN.
+
+## What the plugin does and what your app does
+
+The plugin does what needs the SIP and audio engine. Your app decides, shows and
+stores.
+
+| Plugin | Your app |
+|---|---|
+| Registration, calls, hold, transfer, conference | When to do them, the UI and the wording of errors |
+| Codec, NAT, gain and device settings | Storing the user's choices and applying them in each session |
+| SIP result, outcome and remote hold | Call history, missed calls and retry policy |
+| Measuring call and conference audio | Thresholds, reporting and privacy |
+| Writing a recording to the given path | File names, storage, consent and deletion |
+| Keeping the password in memory while registered | Storing it securely, sign-in and provisioning |
 
 ## Errors and app responsibilities
 
@@ -288,10 +369,11 @@ states, not SIP passwords, Authorization headers or private file paths.
 |---|---|
 | Audio calling and call controls | Managed facade, when advertised and the call state permits it |
 | Local conference | Managed facade, when advertised; not a remote conference server |
-| Call recording | Individual calls and the local conference mix; app chooses a fresh path and handles storage, access, retention, consent and playback |
+| Call recording | Individual calls and the local conference mix; app chooses a fresh path and handles storage, access, retention and consent |
 | Separate participant tracks | Not an advertised managed operation |
 | Blind or attended transfer | Managed facade when `SipCapability.transfer` is reported; provider and media outcomes still require verification |
-| Persistent call history and recording playback | App implements storage and playback; no managed history/player contract |
+| Playing a WAV file outside calls | Managed facade when `SipCapability.playback` is reported |
+| Persistent call history | App implements it; no managed history contract |
 | Push, OS call UI, background wake, OS-level DND | Host-app integrations; not provided by these foreground methods |
 | Multiple SIP accounts, video and chat | Outside this managed foreground audio facade |
 | Web and Windows UWP | Not target platforms |

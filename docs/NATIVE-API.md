@@ -58,8 +58,8 @@ APIs. Symbol availability is not device execution or audio support.
   main thread. It uses the exact app-embedded frameworks verified by native
   startup, not a process-wide search. Keep the default
   [merged UI/platform threads](https://docs.flutter.dev/release/breaking-changes/macos-windows-merged-threads).
-  iOS 15+ and macOS 13+ are the supported targets. No Xcode build or device
-  test has been completed.
+  iOS 15+ and macOS 13+ are the supported targets. Debug examples
+  build with Xcode; none has been run on a device or Mac.
 - **Android:** the advanced layer uses the vendor's public Java API. Direct
   Dart C FFI cannot provide the Android Core context and host integration,
   even when the AAR exports a C symbol. Use the Android SDK bridge instead.

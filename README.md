@@ -136,13 +136,14 @@ shows raw SDK states and errors for testing.
 - Audio only. The managed API has no video, chat or presence.
 - One SIP account and one local conference at a time.
 - TLS protects signalling, not media. The managed API has no setting to require
-  SRTP or ZRTP, and none for STUN, TURN or codecs.
+  SRTP or ZRTP, and none for TURN.
 - A conference recording is one mixed file, without separate participant
   tracks. It is complete only after it is stopped.
 - Calls in one conference need different remote SIP addresses.
 - A conference stays when one remote call is left. In `5.5.49-rc.3` and earlier,
   Android, iOS, macOS and Linux turn it back into a normal call.
-- Call history, credential storage and recording storage belong to your app.
+- Call history, credential storage and recording storage belong to your app. See
+  [what the plugin does and what your app does](packages/linphone_sdk_flutter/doc/MANAGED-API.md#what-the-plugin-does-and-what-your-app-does).
 
 ## Documentation
 

@@ -111,7 +111,7 @@ whichever call is first in a list.
 List the native audio devices with `getAudioDevices()` only when
 `SipCapability.audioDevices` is reported. Show recording-capable devices as
 microphone choices and playback-capable devices as speaker choices. Keep a default option in
-your UI and refresh the list when the app resumes or hardware changes.
+your UI. Refresh the list when the app resumes and on an `audioDevices` event.
 Pass the selected device's `SipAudioDeviceId` to
 `setAudioDevices(inputId: ...)` or `setAudioDevices(outputId: ...)`.
 Omit a side you don't want to change. Device IDs are not guaranteed to
