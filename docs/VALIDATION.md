@@ -13,6 +13,36 @@ checks used production SIP services or credentials.
 | macOS | 5.5.49 SwiftPM and both Mach-O architectures checked; the rc.4 debug example built with Xcode 16.4 on Apple silicon and Intel; supported floor 13 | Never run; Core, calls and audio unverified |
 | Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
 
+## Release candidate 5
+
+`5.5.49-rc.5` adds managed settings, call details and statistics, several
+accounts, and an Android foreground service.
+
+- Linux: `verify_plugin.sh` ran the compiled plugin against the real SDK over
+  loopback with virtual audio. It covers settings, playback, ringing, call
+  details, the conference microphone and audio summary, several accounts on two
+  Digest registrars, and account removal. `verify_local_conference.sh` passed
+  again. Attended transfer was not covered.
+- The Linux debug example, built without the runner workaround, lists `libgcc_s`
+  before the Flutter engine. That app was not used for calls.
+- One of these checks, the level heard after changing the microphone gain during
+  a conference, failed in three runs during development and in none of 26 repeats
+  with extra measurements. The cause is unknown.
+- iOS and macOS: the adapter code ran on Linux against the real SDK, with stubs
+  for Flutter and AVFoundation. This covered accounts on both and the settings on
+  macOS.
+- Android: fixtures with fake SDK objects cover accounts, the service's decisions
+  and the handover between Flutter engines. Three arm64 debug APKs built. The
+  service, its notifications, Doze behavior and the boot recipe have never run on
+  a device or emulator.
+- Windows: the adapter was type-checked and built, but not run. The headers it
+  shares with Linux were tested there.
+- A [native build run](https://github.com/md-riaz/linphone-sdk-flutter/actions/runs/52888630416)
+  built the debug example for Android arm64, Windows x64, iOS (unsigned), and
+  macOS on Apple silicon and Intel from the same code, before the version change.
+
+No phone, Mac, Windows PC, SIP provider, real microphone or speaker was used.
+
 ## Release candidate 4
 
 `5.5.49-rc.4` changes the native adapters and adds conference APIs.
