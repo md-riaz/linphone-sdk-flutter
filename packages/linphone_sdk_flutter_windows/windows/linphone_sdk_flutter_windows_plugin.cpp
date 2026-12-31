@@ -5,9 +5,12 @@
 #include <windows.h>
 
 #include "include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h"
+#include "call_details.h"
+#include "conference_audio_summary.h"
 #include "cpu_features.h"
 #include "incoming_call_policy.h"
 #include "local_conference.h"
+#include "managed_settings.h"
 
 #include <flutter/event_channel.h>
 #include <flutter/event_stream_handler_functions.h>
@@ -18,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -56,17 +60,27 @@ using Conference = LinphonePtr<LinphoneConference, linphone_conference_unref>;
 
 using linphone_sdk_flutter::AddConferenceCall;
 using linphone_sdk_flutter::AudioRouteName;
+using linphone_sdk_flutter::CallDetails;
+using linphone_sdk_flutter::ConferenceAudioMonitor;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
+using linphone_sdk_flutter::FilePlayback;
 using linphone_sdk_flutter::HasSameRemote;
+using linphone_sdk_flutter::HasWavExtension;
 using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::IsUserAgentToken;
 using linphone_sdk_flutter::JoinLocalMixer;
 using linphone_sdk_flutter::JoiningInterruptsRecording;
 using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
+using linphone_sdk_flutter::ReadCallDetails;
 using linphone_sdk_flutter::ReadLegStatistics;
 using linphone_sdk_flutter::ReadLocalConference;
+using linphone_sdk_flutter::ReadSipResult;
+using linphone_sdk_flutter::Ringtone;
+using linphone_sdk_flutter::SetMixerMicrophoneMuted;
+using linphone_sdk_flutter::SipResult;
 using linphone_sdk_flutter::StartConferenceRecorder;
 using linphone_sdk_flutter::StopConferenceRecorder;
 using linphone_sdk_flutter::RemoveConferenceCall;
@@ -83,6 +97,12 @@ bool TerminalCall(LinphoneCallState state) {
 std::string PathUtf8(const std::filesystem::path& path) {
   const auto bytes = path.u8string();
   return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+bool ClosedConference(LinphoneConferenceState state) {
+  return state == LinphoneConferenceStateCreationFailed ||
+         state == LinphoneConferenceStateTerminated ||
+         state == LinphoneConferenceStateDeleted;
 }
 
 bool CallIsRecording(const LinphoneCall* call) {
@@ -212,6 +232,45 @@ const char* CallState(LinphoneCallState state) {
   return nullptr;
 }
 
+// Leaves the key out when the value is missing.
+void SetOptional(EncodableMap& map, const char* key, const std::optional<int64_t>& value) {
+  if (value) map[EncodableValue(key)] = EncodableValue(*value);
+}
+
+void SetOptional(EncodableMap& map, const char* key, const std::optional<double>& value) {
+  if (value) map[EncodableValue(key)] = EncodableValue(*value);
+}
+
+void SetOptional(EncodableMap& map, const char* key, const char* value) {
+  if (value && *value) map[EncodableValue(key)] = EncodableValue(value);
+}
+
+void SetResult(EncodableMap& map, const SipResult& sip) {
+  if (sip.empty()) return;
+  EncodableMap value;
+  if (sip.sip_code > 0) value[EncodableValue("sipCode")] = EncodableValue(sip.sip_code);
+  SetOptional(value, "reason", sip.reason);
+  if (sip.retry_after_seconds > 0) {
+    value[EncodableValue("retryAfterSeconds")] = EncodableValue(sip.retry_after_seconds);
+  }
+  map[EncodableValue("result")] = EncodableValue(std::move(value));
+}
+
+void AddDetails(EncodableMap& map, const CallDetails& details) {
+  EncodableMap value;
+  if (details.remote_held) {
+    value[EncodableValue("remoteHeld")] = EncodableValue(*details.remote_held);
+  }
+  if (details.transfer_state) {
+    SetOptional(value, "transferState", CallState(*details.transfer_state));
+  }
+  SetOptional(value, "outcome", details.outcome);
+  SetResult(value, details.result);
+  SetOptional(value, "inputDeviceId", details.input_device_id.c_str());
+  SetOptional(value, "outputDeviceId", details.output_device_id.c_str());
+  map[EncodableValue("details")] = EncodableValue(std::move(value));
+}
+
 const EncodableValue* FindArgument(
     const flutter::MethodCall<EncodableValue>& call, const char* key) {
   const auto* args =
@@ -229,6 +288,64 @@ const std::string* GetString(const flutter::MethodCall<EncodableValue>& call,
     return nullptr;
   }
   return str;
+}
+
+// True when the argument is there and is not null.
+bool HasArgument(const flutter::MethodCall<EncodableValue>& call, const char* key) {
+  const auto* value = FindArgument(call, key);
+  return value && !std::holds_alternative<std::monostate>(*value);
+}
+
+// Dart sends an integer as 32 or 64 bits, depending on its size.
+std::optional<int64_t> GetInteger(const flutter::MethodCall<EncodableValue>& call,
+                                  const char* key) {
+  const auto* value = FindArgument(call, key);
+  if (!value) return std::nullopt;
+  if (const auto* narrow = std::get_if<int32_t>(value)) return *narrow;
+  if (const auto* wide = std::get_if<int64_t>(value)) return *wide;
+  return std::nullopt;
+}
+
+// The SDK opens files with the narrow C functions, which read the process's
+// code page, not UTF-8. Empty when that code page cannot hold the path.
+std::optional<std::string> SdkPath(const std::filesystem::path& path) {
+  const std::wstring& wide = path.native();
+  const UINT page = GetACP();
+  const bool utf8 = page == CP_UTF8;
+  const DWORD flags = utf8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
+  const int length = static_cast<int>(wide.size());
+  BOOL replaced = FALSE;
+  BOOL* check = utf8 ? nullptr : &replaced;
+  const int size = WideCharToMultiByte(page, flags, wide.data(), length, nullptr, 0,
+                                       nullptr, check);
+  if (size <= 0 || replaced) return std::nullopt;
+  std::string narrow(static_cast<std::size_t>(size), '\0');
+  if (WideCharToMultiByte(page, flags, wide.data(), length, narrow.data(), size,
+                          nullptr, check) != size) {
+    return std::nullopt;
+  }
+  return narrow;
+}
+
+struct WavFile {
+  std::string sdk_path;
+  int sample_rate;
+};
+
+// An existing WAV file that the SDK can play.
+std::optional<WavFile> PlayableWav(const std::string* value) {
+  if (!value || !HasWavExtension(*value)) return std::nullopt;
+  const auto path = PathFromUtf8(*value);
+  std::error_code error;
+  if (!path.is_absolute() || !std::filesystem::is_regular_file(path, error)) {
+    return std::nullopt;
+  }
+  std::ifstream file(path, std::ios::binary);
+  if (!file) return std::nullopt;
+  const auto rate = linphone_sdk_flutter::ReadWavSampleRate(file);
+  auto sdk_path = SdkPath(path);
+  if (!rate || !sdk_path) return std::nullopt;
+  return WavFile{std::move(*sdk_path), *rate};
 }
 
 Address ParseAddress(const std::string& uri, bool require_user) {
@@ -334,6 +451,11 @@ class Plugin final : public flutter::Plugin {
     plugin->iterating_ = true;
     linphone_core_iterate(plugin->core_);
     plugin->iterating_ = false;
+    plugin->playback_.Poll();
+    if (plugin->audio_route_changed_) {
+      plugin->audio_route_changed_ = false;
+      plugin->EmitCalls();
+    }
     if (plugin->delete_conference_after_iterate_) {
       plugin->conference_.reset();
       plugin->conference_id_.clear();
@@ -378,6 +500,7 @@ class Plugin final : public flutter::Plugin {
       // End/Released. BUSY leaves all existing call legs untouched.
       if (linphone_call_decline(call, LinphoneReasonBusy) != 0) {
         plugin->hidden_calls_.erase(call);
+        plugin->playback_.Stop();  // The call is visible after all.
         const auto id = plugin->CallId(call);
         plugin->Emit("call", "DndDeclineFailed", "callId", id, call);
         plugin->Emit("call", CallState(state), "callId", id, call);
@@ -397,6 +520,44 @@ class Plugin final : public flutter::Plugin {
     }
   }
 
+  // The SDK rings before it reports the call state, so stop the playback here.
+  static void OnCallCreated(LinphoneCore* core, LinphoneCall* call) {
+    auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
+    if (!plugin || (plugin->dnd_ && linphone_call_get_dir(call) == LinphoneCallIncoming)) {
+      return;
+    }
+    plugin->playback_.Stop();
+  }
+
+  static void OnTransfer(LinphoneCore* core, LinphoneCall* call, LinphoneCallState) {
+    auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
+    if (!plugin || plugin->hidden_calls_.count(call) || !plugin->call_ids_.count(call)) {
+      return;
+    }
+    plugin->Emit("call", CallState(linphone_call_get_state(call)), "callId",
+                 plugin->CallId(call), call);
+  }
+
+  // The SDK reports one switch several times, so Tick sends the events.
+  static void OnAudioDevice(LinphoneCore* core, LinphoneAudioDevice*) {
+    auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
+    if (plugin) plugin->audio_route_changed_ = true;
+  }
+
+  // Also reported while the Core starts, before the app can know any device.
+  static void OnAudioDeviceList(LinphoneCore* core) {
+    auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
+    if (plugin && linphone_core_get_global_state(core) == LinphoneGlobalOn) {
+      plugin->Emit("audioDevices", "Changed");
+    }
+  }
+
+  void EmitCalls() {
+    for (auto* call : ActiveCalls()) {
+      Emit("call", CallState(linphone_call_get_state(call)), "callId", CallId(call), call);
+    }
+  }
+
   static void OnConference(LinphoneCore* core, LinphoneConference* conference,
                            LinphoneConferenceState state) {
     auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
@@ -411,7 +572,7 @@ class Plugin final : public flutter::Plugin {
   }
 
   void Emit(const char* kind, const char* state, const char* id_key = nullptr,
-            const std::string& id = {}, const LinphoneCall* call = nullptr,
+            const std::string& id = {}, LinphoneCall* call = nullptr,
             const EncodableValue* snapshot = nullptr) {
     if (!sink_ || !state) return;
     EncodableMap value{
@@ -419,8 +580,12 @@ class Plugin final : public flutter::Plugin {
         {EncodableValue("state"), EncodableValue(state)},
     };
     if (id_key) value.emplace(EncodableValue(id_key), EncodableValue(id));
+    if (account_ && std::string_view(kind) == "registration") {
+      SetResult(value, ReadSipResult(linphone_account_get_error_info(account_.get())));
+    }
     if (call) {
       AddRemoteIdentity(value, call);
+      AddDetails(value, ReadCallDetails(call));
       if (conference_ && linphone_call_get_conference(call) == conference_.get()) {
         value.emplace(EncodableValue("conferenceId"), EncodableValue(conference_id_));
       }
@@ -437,6 +602,7 @@ class Plugin final : public flutter::Plugin {
         {EncodableValue("id"), EncodableValue(conference_id_)},
         {EncodableValue("state"), EncodableValue(state ? state : "Unknown")},
         {EncodableValue("joined"), EncodableValue(snapshot.joined)},
+        {EncodableValue("microphoneMuted"), EncodableValue(snapshot.microphone_muted)},
         {EncodableValue("callIds"), EncodableValue(calls)},
     });
   }
@@ -458,17 +624,52 @@ class Plugin final : public flutter::Plugin {
     if (!core_ || !conference_) return;
     last_conference_ = ReadLocalConference(core_, conference_.get());
     if (last_conference_.state != LinphoneConferenceStateCreated) FinishConferenceRecording();
+    MonitorAudio(last_conference_);
+    if (ClosedConference(last_conference_.state)) audio_monitor_.End();
     const auto value = ConferenceValue(last_conference_);
     Emit("conference", event ? event : ConferenceState(last_conference_.state),
          "conferenceId", conference_id_, nullptr, &value);
   }
 
-  // Reports membership and joined changes, which have no SDK state callback.
+  // Reports membership, joined and microphone changes, which have no SDK state
+  // callback.
   void SyncConference() {
-    if (core_ && conference_ && !delete_conference_after_iterate_ &&
-        !(ReadLocalConference(core_, conference_.get()) == last_conference_)) {
-      ReportConference();
+    if (!core_ || !conference_ || delete_conference_after_iterate_) return;
+    const auto snapshot = ReadLocalConference(core_, conference_.get());
+    MonitorAudio(snapshot);
+    if (!(snapshot == last_conference_)) ReportConference();
+  }
+
+  void MonitorAudio(const LocalConferenceSnapshot& snapshot, bool last = false) {
+    const bool sample = audio_monitor_.TakeSampleTurn() || last;
+    for (auto* call : snapshot.calls) {
+      audio_monitor_.AddLeg(CallId(call));
+      if (sample) audio_monitor_.Sample(ReadLegStatistics(call));
     }
+  }
+
+  void GetConferenceAudioSummary(MethodResult& result) {
+    SyncConference();
+    const auto& summary = audio_monitor_.Read();
+    if (!summary) {
+      result.Success();
+      return;
+    }
+    EncodableMap value{
+        {EncodableValue("conferenceId"), EncodableValue(summary->conference_id)},
+        {EncodableValue("durationMs"), EncodableValue(summary->duration_ms)},
+        {EncodableValue("legCount"), EncodableValue(summary->leg_count)},
+    };
+    SetOptional(value, "worstLossPercent", summary->worst_loss_percent);
+    SetOptional(value, "worstLatePercent", summary->worst_late_percent);
+    SetOptional(value, "worstRemoteLossPercent", summary->worst_remote_loss_percent);
+    SetOptional(value, "worstRoundTripMs", summary->worst_round_trip_ms);
+    SetOptional(value, "worstJitterBufferMs", summary->worst_jitter_buffer_ms);
+    SetOptional(value, "mixerCuts", summary->mixer_cuts);
+    SetOptional(value, "mixerCutMs", summary->mixer_cut_ms);
+    SetOptional(value, "jitterBufferResets", summary->jitter_buffer_resets);
+    SetOptional(value, "worstTickerDelayMs", summary->worst_ticker_delay_ms);
+    result.Success(EncodableValue(std::move(value)));
   }
 
   void GetConference(MethodResult& result) {
@@ -480,6 +681,40 @@ class Plugin final : public flutter::Plugin {
   }
 
   // Leaves out every value that the SDK has not measured.
+  EncodableMap LegValue(LinphoneCall* call) {
+    const auto leg = ReadLegStatistics(call);
+    EncodableMap entry{{EncodableValue("callId"), EncodableValue(CallId(call))}};
+    SetOptional(entry, "codec", leg.codec.c_str());
+    SetOptional(entry, "clockRateHz", leg.clock_rate_hz);
+    SetOptional(entry, "packetsSent", leg.packets_sent);
+    SetOptional(entry, "packetsReceived", leg.packets_received);
+    SetOptional(entry, "packetsLost", leg.packets_lost);
+    SetOptional(entry, "packetsLate", leg.packets_late);
+    SetOptional(entry, "lossPercent", leg.loss_percent);
+    SetOptional(entry, "latePercent", leg.late_percent);
+    SetOptional(entry, "remoteLossPercent", leg.remote_loss_percent);
+    SetOptional(entry, "roundTripMs", leg.round_trip_ms);
+    SetOptional(entry, "jitterBufferMs", leg.jitter_buffer_ms);
+    SetOptional(entry, "receiveKbps", leg.receive_kbps);
+    SetOptional(entry, "sendKbps", leg.send_kbps);
+    return entry;
+  }
+
+  void GetCallStatistics(const flutter::MethodCall<EncodableValue>& args,
+                         MethodResult& result) {
+    const auto* id = GetString(args, "callId");
+    if (!id) {
+      result.Error("INVALID_ARGUMENT", "Provide a callId.");
+      return;
+    }
+    auto* call = LookupCall(*id);
+    if (!call) {
+      result.Error("NO_CALL", "This call does not belong to the active SIP session.");
+      return;
+    }
+    result.Success(EncodableValue(LegValue(call)));
+  }
+
   void GetConferenceStatistics(const flutter::MethodCall<EncodableValue>& args,
                                MethodResult& result) {
     const auto* id = GetString(args, "conferenceId");
@@ -488,32 +723,9 @@ class Plugin final : public flutter::Plugin {
       result.Error("CONFERENCE_NOT_FOUND", "The managed conference is not active.");
       return;
     }
-    const auto set = [](EncodableMap& map, const char* key, const auto& value) {
-      if (value) map[EncodableValue(key)] = EncodableValue(*value);
-    };
-    const auto set_text = [](EncodableMap& map, const char* key, const char* value) {
-      if (value && *value) map[EncodableValue(key)] = EncodableValue(value);
-    };
     const auto snapshot = ReadLocalConference(core_, conference_.get());
     EncodableList legs;
-    for (auto* call : snapshot.calls) {
-      const auto leg = ReadLegStatistics(call);
-      EncodableMap entry{{EncodableValue("callId"), EncodableValue(CallId(call))}};
-      set_text(entry, "codec", leg.codec.c_str());
-      set(entry, "clockRateHz", leg.clock_rate_hz);
-      set(entry, "packetsSent", leg.packets_sent);
-      set(entry, "packetsReceived", leg.packets_received);
-      set(entry, "packetsLost", leg.packets_lost);
-      set(entry, "packetsLate", leg.packets_late);
-      set(entry, "lossPercent", leg.loss_percent);
-      set(entry, "latePercent", leg.late_percent);
-      set(entry, "remoteLossPercent", leg.remote_loss_percent);
-      set(entry, "roundTripMs", leg.round_trip_ms);
-      set(entry, "jitterBufferMs", leg.jitter_buffer_ms);
-      set(entry, "receiveKbps", leg.receive_kbps);
-      set(entry, "sendKbps", leg.send_kbps);
-      legs.emplace_back(std::move(entry));
-    }
+    for (auto* call : snapshot.calls) legs.emplace_back(LegValue(call));
     EncodableMap value{
         {EncodableValue("conferenceId"), EncodableValue(conference_id_)},
         {EncodableValue("joined"), EncodableValue(snapshot.joined)},
@@ -521,10 +733,10 @@ class Plugin final : public flutter::Plugin {
          EncodableValue(linphone_core_echo_cancellation_enabled(core_) != 0)},
         {EncodableValue("legs"), EncodableValue(std::move(legs))},
     };
-    set_text(value, "echoCancellerFilter", linphone_sdk_flutter::MixerEchoCanceller(core_));
-    set_text(value, "inputRoute",
+    SetOptional(value, "echoCancellerFilter", linphone_sdk_flutter::MixerEchoCanceller(core_));
+    SetOptional(value, "inputRoute",
              AudioRouteName(linphone_conference_get_input_audio_device(conference_.get())));
-    set_text(value, "outputRoute",
+    SetOptional(value, "outputRoute",
              AudioRouteName(linphone_conference_get_output_audio_device(conference_.get())));
     result.Success(EncodableValue(std::move(value)));
   }
@@ -563,11 +775,16 @@ class Plugin final : public flutter::Plugin {
         callbacks_, &Plugin::OnRegistration);
     linphone_core_cbs_set_call_state_changed(callbacks_, &Plugin::OnCall);
     linphone_core_cbs_set_conference_state_changed(callbacks_, &Plugin::OnConference);
+    linphone_core_cbs_set_call_created(callbacks_, &Plugin::OnCallCreated);
+    linphone_core_cbs_set_transfer_state_changed(callbacks_, &Plugin::OnTransfer);
+    linphone_core_cbs_set_audio_device_changed(callbacks_, &Plugin::OnAudioDevice);
+    linphone_core_cbs_set_audio_devices_list_updated(callbacks_, &Plugin::OnAudioDeviceList);
     linphone_core_add_callbacks(core_, callbacks_);
     linphone_core_enable_video_capture(core_, FALSE);
     linphone_core_enable_video_display(core_, FALSE);
     linphone_core_enable_push_notification(core_, FALSE);
     linphone_core_set_max_calls(core_, kMaxCalls);
+    linphone_sdk_flutter::UseBasicJitterBuffer(core_);
     // This adapter creates local mixers only, not a remote conference focus.
     linphone_config_set_string(linphone_core_get_config(core_), "misc",
                                "conference_type", "local");
@@ -581,12 +798,14 @@ class Plugin final : public flutter::Plugin {
     }
     linphone_sdk_flutter::UseStandaloneEchoCanceller(core_);
 
+    audio_monitor_.Attach();
     if (linphone_core_start(core_) != 0) {
       Stop();
       result.Error("SDK_ERROR", "Liblinphone could not start the core.");
       return false;
     }
-    SetRinging();
+    ringtone_.Attach(core_);
+    if (dnd_) ringtone_.Apply(core_, true);
     timer_ = SetTimer(nullptr, 0, kIterateIntervalMs, &Plugin::Tick);
     if (timer_ == 0) {
       Stop();
@@ -606,6 +825,7 @@ class Plugin final : public flutter::Plugin {
     }
     unregister_deadline_.reset();
     remove_account_after_iterate_ = false;
+    playback_.Stop();
     if (core_) {
       FinishConferenceRecording();
       linphone_core_set_user_data(core_, nullptr);
@@ -619,6 +839,7 @@ class Plugin final : public flutter::Plugin {
       linphone_core_cbs_unref(callbacks_);
       callbacks_ = nullptr;
     }
+    audio_monitor_.Detach();
     conference_.reset();
     conference_id_.clear();
     last_conference_ = {};
@@ -627,7 +848,9 @@ class Plugin final : public flutter::Plugin {
     hidden_calls_.clear();
     armed_recordings_.clear();
     dnd_ = false;
-    saved_ring_.reset();
+    ringer_selected_ = false;
+    audio_route_changed_ = false;
+    ringtone_.Clear();
     account_.reset();
     auth_.reset();
   }
@@ -687,6 +910,7 @@ class Plugin final : public flutter::Plugin {
                   ? "incoming" : "outgoing")},
       };
       AddRemoteIdentity(item, call);
+      AddDetails(item, ReadCallDetails(call));
       if (conference_ && linphone_call_get_conference(call) == conference_.get()) {
         item.emplace(EncodableValue("conferenceId"), EncodableValue(conference_id_));
       }
@@ -695,15 +919,159 @@ class Plugin final : public flutter::Plugin {
     result.Success(EncodableValue(calls));
   }
 
-  void SetRinging() {
-    if (!core_) return;
-    if (dnd_) {
-      if (const auto* ring = linphone_core_get_ring(core_)) saved_ring_ = ring;
-      linphone_core_enable_native_ringing(core_, FALSE);
-      linphone_core_set_ring(core_, nullptr);
-    } else if (saved_ring_) {
-      linphone_core_set_ring(core_, saved_ring_->c_str());
-      saved_ring_.reset();
+  void RefreshRegistration(MethodResult& result) {
+    if (!account_ || unregister_deadline_) {
+      result.Error("NOT_REGISTERED", "Register a SIP account first.");
+      return;
+    }
+    linphone_account_refresh_register(account_.get());
+    result.Success();
+  }
+
+  // Settings can come before an account, so they start the Core as well.
+  void GetAudioCodecs(MethodResult& result) {
+    if (!Start(result)) return;
+    EncodableList rows;
+    for (const auto& codec : linphone_sdk_flutter::ReadAudioCodecs(core_)) {
+      rows.emplace_back(EncodableMap{
+          {EncodableValue("id"), EncodableValue(codec.id)},
+          {EncodableValue("name"), EncodableValue(codec.name)},
+          {EncodableValue("clockRateHz"), EncodableValue(codec.clock_rate_hz)},
+          {EncodableValue("channels"), EncodableValue(codec.channels)},
+          {EncodableValue("enabled"), EncodableValue(codec.enabled)},
+      });
+    }
+    result.Success(EncodableValue(rows));
+  }
+
+  void SetAudioCodecs(const flutter::MethodCall<EncodableValue>& args,
+                      MethodResult& result) {
+    const auto* value = FindArgument(args, "codecIds");
+    const auto* ids = value ? std::get_if<EncodableList>(value) : nullptr;
+    std::vector<std::string> selected;
+    if (ids) {
+      for (const auto& entry : *ids) {
+        // An empty name never matches a codec.
+        const auto* id = std::get_if<std::string>(&entry);
+        selected.push_back(id ? *id : std::string());
+      }
+    }
+    if (!selected.empty() && !Start(result)) return;
+    if (selected.empty() || !linphone_sdk_flutter::SelectAudioCodecs(core_, selected)) {
+      result.Error("INVALID_ARGUMENT", "Choose distinct codec IDs from getAudioCodecs.");
+      return;
+    }
+    result.Success();
+  }
+
+  void SetNatPolicy(const flutter::MethodCall<EncodableValue>& args,
+                    MethodResult& result) {
+    const auto* value = FindArgument(args, "iceEnabled");
+    const auto* ice = value ? std::get_if<bool>(value) : nullptr;
+    const auto* stun = GetString(args, "stunServer");
+    if (!ice || (HasArgument(args, "stunServer") && !stun)) {
+      result.Error("INVALID_ARGUMENT", "Provide iceEnabled and an optional STUN server.");
+      return;
+    }
+    if (!Start(result)) return;
+    if (!linphone_sdk_flutter::SetNatPolicy(core_, stun ? stun->c_str() : nullptr, *ice)) {
+      result.Error("SDK_ERROR", "Could not prepare the NAT policy.");
+      return;
+    }
+    result.Success();
+  }
+
+  void SetMicrophoneGain(const flutter::MethodCall<EncodableValue>& args,
+                         MethodResult& result) {
+    const auto* value = FindArgument(args, "decibels");
+    const auto* decibels = value ? std::get_if<double>(value) : nullptr;
+    if (!decibels || !std::isfinite(static_cast<float>(*decibels))) {
+      result.Error("INVALID_ARGUMENT", "Provide a finite gain in decibels.");
+      return;
+    }
+    if (!Start(result)) return;
+    linphone_sdk_flutter::SetMicrophoneGain(core_, conference_.get(),
+                                            static_cast<float>(*decibels));
+    result.Success();
+  }
+
+  void SetRingtone(const flutter::MethodCall<EncodableValue>& args,
+                   MethodResult& result) {
+    std::optional<WavFile> file;
+    if (HasArgument(args, "filePath")) {
+      file = PlayableWav(GetString(args, "filePath"));
+      if (!file) {
+        result.Error("INVALID_RINGTONE", "Use an absolute path to a 16-bit PCM .wav file.");
+        return;
+      }
+    }
+    if (!Start(result)) return;
+    ringtone_.Select(file ? file->sdk_path : std::string());
+    ringtone_.Apply(core_, dnd_);
+    result.Success();
+  }
+
+  void SetRingerDevice(const flutter::MethodCall<EncodableValue>& args,
+                       MethodResult& result) {
+    const auto* id = GetString(args, "deviceId");
+    if (!id) {
+      result.Error("INVALID_ARGUMENT", "Provide a deviceId.");
+      return;
+    }
+    if (!Start(result)) return;
+    if (!linphone_sdk_flutter::SetRingerDevice(core_, *id)) {
+      result.Error("AUDIO_DEVICE_UNAVAILABLE", "The selected audio device is unavailable.");
+      return;
+    }
+    ringer_selected_ = true;
+    result.Success();
+  }
+
+  void SetUserAgent(const flutter::MethodCall<EncodableValue>& args,
+                    MethodResult& result) {
+    const auto* name = GetString(args, "name");
+    const auto* version = GetString(args, "version");
+    if (!name || !version || !IsUserAgentToken(*name) || !IsUserAgentToken(*version)) {
+      result.Error("INVALID_ARGUMENT", "Provide a name and a version without spaces.");
+      return;
+    }
+    if (!Start(result)) return;
+    linphone_core_set_user_agent(core_, name->c_str(), version->c_str());
+    result.Success();
+  }
+
+  void StartPlayback(const flutter::MethodCall<EncodableValue>& args,
+                     MethodResult& result) {
+    // A value that is not an integer counts as negative.
+    const int64_t start_ms =
+        HasArgument(args, "startMs") ? GetInteger(args, "startMs").value_or(-1) : 0;
+    std::optional<int64_t> end_ms;
+    if (HasArgument(args, "endMs")) end_ms = GetInteger(args, "endMs").value_or(-1);
+    if (start_ms < 0 || (end_ms && *end_ms <= start_ms)) {
+      result.Error("INVALID_ARGUMENT", "The start must not be negative or after the end.");
+      return;
+    }
+    const auto file = PlayableWav(GetString(args, "filePath"));
+    if (!file) {
+      result.Error("PLAYBACK_FILE_ERROR", "Use an absolute path to a 16-bit PCM .wav file.");
+      return;
+    }
+    if (CurrentCall()) {
+      result.Error("CALL_ACTIVE", "End the current call first.");
+      return;
+    }
+    if (!Start(result)) return;
+    switch (playback_.Start(core_, file->sdk_path.c_str(), file->sample_rate, start_ms,
+                            end_ms)) {
+      case FilePlayback::Result::kStarted:
+        result.Success();
+        return;
+      case FilePlayback::Result::kInvalidRange:
+        result.Error("INVALID_ARGUMENT", "The start is after the end of the file.");
+        return;
+      case FilePlayback::Result::kFailed:
+        result.Error("PLAYBACK_FILE_ERROR", "The SDK could not play this file.");
+        return;
     }
   }
 
@@ -912,6 +1280,9 @@ class Plugin final : public flutter::Plugin {
       return;
     }
     if (armed) armed_recordings_[call] = {*armed, false, false};
+    if (ringer_selected_ && !TerminalCall(linphone_call_get_state(call))) {
+      linphone_sdk_flutter::UseDefaultOutputDevice(core_, call);
+    }
     result.Success();
   }
 
@@ -931,7 +1302,13 @@ class Plugin final : public flutter::Plugin {
         result.Error("CALL_NOT_RINGING", "Only an incoming ringing call can be rejected.");
         return;
       }
-      status = linphone_call_decline(call, LinphoneReasonDeclined);
+      const auto* reason = GetString(args, "reason");
+      const bool busy = reason && *reason == "busy";
+      if (FindArgument(args, "reason") && !busy && (!reason || *reason != "declined")) {
+        result.Error("INVALID_ARGUMENT", "The reason must be declined or busy.");
+        return;
+      }
+      status = linphone_call_decline(call, busy ? LinphoneReasonBusy : LinphoneReasonDeclined);
     } else if (method == "hangUpCall") {
       status = linphone_call_terminate(call);
     } else if (method == "holdCall") {
@@ -1074,6 +1451,7 @@ class Plugin final : public flutter::Plugin {
       result.Error("RECORDING_ACTIVE", "Stop recording the current call before merging.");
       return;
     }
+    audio_monitor_.Prepare();
     conference_.reset(CreateLocalConference(core_));
     if (!conference_) {
       result.Error("SDK_REJECTED", "Liblinphone could not create a local conference.");
@@ -1085,11 +1463,13 @@ class Plugin final : public flutter::Plugin {
     if (!MergeCalls(conference_.get(), selected)) {
       // Keep the ID of a mixer that still has calls visible to the app.
       if (!ReadLocalConference(core_, conference_.get()).calls.empty()) {
+        audio_monitor_.Commit(conference_id_);
         ReportConference("RollbackFailed");
       }
       result.Error("SDK_REJECTED", "Liblinphone could not merge all selected calls.");
       return;
     }
+    audio_monitor_.Commit(conference_id_);
     SyncConference();
     result.Success(EncodableValue(conference_id_));
   }
@@ -1149,7 +1529,16 @@ class Plugin final : public flutter::Plugin {
     bool accepted = false;
     if (method == "endConference") {
       FinishConferenceRecording();
+      MonitorAudio(ReadLocalConference(core_, conference), true);
       accepted = linphone_conference_terminate(conference) == 0;
+    } else if (method == "setConferenceMicrophoneMuted") {
+      const auto* value = FindArgument(args, "muted");
+      const auto* muted = value ? std::get_if<bool>(value) : nullptr;
+      if (!muted) {
+        result.Error("INVALID_ARGUMENT", "Provide a boolean muted value.");
+        return;
+      }
+      accepted = SetMixerMicrophoneMuted(conference, *muted);
     } else if (method == "leaveConference") {
       accepted = LeaveLocalMixer(conference);
     } else if (method == "rejoinConference") {
@@ -1213,12 +1602,14 @@ class Plugin final : public flutter::Plugin {
           device, LinphoneAudioDeviceCapabilityPlay) != 0;
       if (input_id && *input_id == id && record) input = device;
       if (output_id && *output_id == id && play) output = device;
-      entries.emplace_back(EncodableMap{
+      EncodableMap row{
           {EncodableValue("id"), EncodableValue(id)},
           {EncodableValue("name"), EncodableValue(name ? name : id)},
           {EncodableValue("canRecord"), EncodableValue(record)},
           {EncodableValue("canPlay"), EncodableValue(play)},
-      });
+      };
+      SetOptional(row, "type", AudioRouteName(device));
+      entries.emplace_back(std::move(row));
     }
     if (method == "getAudioDevices") {
       result.Success(EncodableValue(entries));
@@ -1236,8 +1627,7 @@ class Plugin final : public flutter::Plugin {
       linphone_core_set_input_audio_device(core_, input);
     }
     if (output) {
-      linphone_core_set_default_output_audio_device(core_, output);
-      linphone_core_set_output_audio_device(core_, output);
+      linphone_sdk_flutter::SetOutputDevice(core_, conference_.get(), output, ringer_selected_);
     }
     result.Success();
   }
@@ -1257,7 +1647,13 @@ class Plugin final : public flutter::Plugin {
           EncodableValue("doNotDisturb"), EncodableValue("conference"),
           EncodableValue("audioDevices"), EncodableValue("transfer"),
           EncodableValue("conferencePresence"), EncodableValue("conferenceRecording"),
-          EncodableValue("conferenceStatistics"),
+          EncodableValue("conferenceStatistics"), EncodableValue("callDetails"),
+          EncodableValue("callStatistics"), EncodableValue("audioCodecs"),
+          EncodableValue("natPolicy"), EncodableValue("microphoneGain"),
+          EncodableValue("ringtone"), EncodableValue("ringerDevice"),
+          EncodableValue("conferenceMicrophone"),
+          EncodableValue("conferenceAudioSummary"), EncodableValue("playback"),
+          EncodableValue("userAgent"), EncodableValue("registrationRefresh"),
       }));
     } else if (method == "getCalls") {
       GetCalls(result);
@@ -1278,19 +1674,47 @@ class Plugin final : public flutter::Plugin {
         return;
       }
       dnd_ = *enabled;
-      SetRinging();
+      if (core_) ringtone_.Apply(core_, dnd_);
       result.Success();
     } else if (method == "createConference") {
       CreateConference(call, result);
     } else if (method == "addConferenceCall" || method == "removeConferenceCall" ||
                method == "leaveConference" || method == "rejoinConference" ||
                method == "startConferenceRecording" ||
-               method == "stopConferenceRecording" || method == "endConference") {
+               method == "stopConferenceRecording" ||
+               method == "setConferenceMicrophoneMuted" || method == "endConference") {
       ConferenceCommand(method, call, result);
     } else if (method == "getConference") {
       GetConference(result);
     } else if (method == "getConferenceStatistics") {
       GetConferenceStatistics(call, result);
+    } else if (method == "getConferenceAudioSummary") {
+      GetConferenceAudioSummary(result);
+    } else if (method == "getCallStatistics") {
+      GetCallStatistics(call, result);
+    } else if (method == "getAudioCodecs") {
+      GetAudioCodecs(result);
+    } else if (method == "setAudioCodecs") {
+      SetAudioCodecs(call, result);
+    } else if (method == "setNatPolicy") {
+      SetNatPolicy(call, result);
+    } else if (method == "setMicrophoneGain") {
+      SetMicrophoneGain(call, result);
+    } else if (method == "setRingtone") {
+      SetRingtone(call, result);
+    } else if (method == "setRingerDevice") {
+      SetRingerDevice(call, result);
+    } else if (method == "setUserAgent") {
+      SetUserAgent(call, result);
+    } else if (method == "refreshRegistration") {
+      RefreshRegistration(result);
+    } else if (method == "startPlayback") {
+      StartPlayback(call, result);
+    } else if (method == "stopPlayback") {
+      playback_.Stop();
+      result.Success();
+    } else if (method == "isPlaybackActive") {
+      result.Success(EncodableValue(playback_.active()));
     } else if (method == "getAudioDevices" || method == "setAudioDevices") {
       AudioDevices(method, call, result);
     } else if (method == "shutdown") {
@@ -1325,7 +1749,7 @@ class Plugin final : public flutter::Plugin {
         }
         // This is the managed Core microphone switch. Liblinphone applies it
         // to the active local mixer and call legs without one-leg ambiguity.
-        linphone_core_enable_mic(core_, *muted ? FALSE : TRUE);
+        linphone_sdk_flutter::SetCoreMicrophoneEnabled(core_, conference_.get(), !*muted);
       } else {
         auto* active = CurrentCall();
         if (!active) {
@@ -1362,7 +1786,11 @@ class Plugin final : public flutter::Plugin {
   };
   std::map<LinphoneCall*, ArmedRecording> armed_recordings_;
   bool dnd_ = false;
-  std::optional<std::string> saved_ring_;
+  bool ringer_selected_ = false;
+  bool audio_route_changed_ = false;
+  Ringtone ringtone_;
+  FilePlayback playback_;
+  ConferenceAudioMonitor audio_monitor_;
   Conference conference_{nullptr, linphone_conference_unref};
   std::string conference_id_;
   LocalConferenceSnapshot last_conference_;

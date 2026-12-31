@@ -29,10 +29,19 @@ final class LinphoneEngine {
     }
 
     func manage(_ method: String, args: [String: Any]) throws -> Any? {
-        try controls.handle(
-            method, args: args, sdk: core,
+        let sdk = ManagedCallControls.coreStarters.contains(method) ? try ensureCore() : core
+        return try controls.handle(
+            method, args: args, sdk: sdk,
             dial: { try self.startCall(uri: $0, recordPath: $1) },
-            answer: { try self.answerCall($0, recordPath: $1) })
+            answer: { try self.answerCall($0, recordPath: $1) },
+            refresh: { try self.refreshRegistration() })
+    }
+
+    private func refreshRegistration() throws {
+        guard let account else {
+            throw BridgeFailure("NOT_REGISTERED", "Register the SIP account first.")
+        }
+        account.refreshRegister()
     }
 
     func register(
@@ -164,7 +173,7 @@ final class LinphoneEngine {
     func currentStates() -> [[String: Any]] {
         var states = controls.states(core)
         if let account {
-            states.insert(["kind": "registration", "state": String(describing: account.state)], at: 0)
+            states.insert(controls.registrationEvent(account, account.state), at: 0)
         }
         return states
     }
@@ -175,8 +184,7 @@ final class LinphoneEngine {
         removalTimeout = nil
         if let sdk = core {
             if let delegate { sdk.removeDelegate(delegate: delegate) }
-            // Stopping the Core drops the mixer, so close its file first.
-            controls.finishConferenceRecording()
+            controls.coreStopping()
             sdk.stop()
         }
         core = nil
@@ -194,17 +202,23 @@ final class LinphoneEngine {
             configPath: nil, factoryConfigPath: nil, systemContext: nil
         )
         let token = generation
+        let onMain = { [weak self] (report: @escaping (ManagedCallControls) -> Void) in
+            let handle = {
+                guard let self, self.generation == token else { return }
+                report(self.controls)
+            }
+            if Thread.isMainThread {
+                handle()
+            } else {
+                DispatchQueue.main.async(execute: handle)
+            }
+        }
         let listener = CoreDelegateStub(
-            onCallStateChanged: { [weak self] sdk, call, state, _ in
-                let handle = { [weak self] in
-                    guard let self, self.generation == token else { return }
-                    self.controls.callState(sdk, call, state)
-                }
-                if Thread.isMainThread {
-                    handle()
-                } else {
-                    DispatchQueue.main.async(execute: handle)
-                }
+            onCallStateChanged: { sdk, call, state, _ in
+                onMain { $0.callState(sdk, call, state) }
+            },
+            onTransferStateChanged: { _, call, _ in
+                onMain { $0.reportCall(call) }
             },
             onConferenceStateChanged: { [weak self] sdk, conference, state in
                 // A recording must close now; the mixer may be gone after this returns.
@@ -216,12 +230,18 @@ final class LinphoneEngine {
                     self.controls.conferenceState(sdk, conference, state)
                 }
             },
+            onAudioDeviceChanged: { sdk, _ in
+                onMain { $0.audioDeviceChanged(sdk) }
+            },
+            onAudioDevicesListUpdated: { _ in
+                onMain { $0.audioDevicesUpdated() }
+            },
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == token else { return }
                     let removing = self.pendingRemoval === changed
                     guard self.account === changed || removing else { return }
-                    self.onEvent?(["kind": "registration", "state": String(describing: state)])
+                    self.onEvent?(self.controls.registrationEvent(changed, state))
                     if removing && (state == .Cleared || state == .Failed) {
                         self.finishRemoval()
                     }
@@ -247,6 +267,7 @@ final class LinphoneEngine {
             generation += 1
             sdk.removeDelegate(delegate: listener)
             sdk.stop()
+            controls.coreStopped()
             throw error
         }
         core = sdk

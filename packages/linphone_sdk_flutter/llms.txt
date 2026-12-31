@@ -20,4 +20,8 @@ With SipCapability.conferenceStatistics (not in 5.5.49-rc.3 or earlier), poll
 getConferenceStatistics every 2-5 seconds while needed; null means not
 measured, never 0.
 
+Settings such as setAudioCodecs, setNatPolicy, setRingtone and setMicrophoneGain
+(not in 5.5.49-rc.4 or earlier) last until shutdown(); store and reapply them.
+After a conference, getConferenceAudioSummary shows its worst values and faults.
+
 - [Machine-readable managed contract](doc/managed-contract.json) for capabilities and channel contracts. Apps should still use the typed Dart methods.

@@ -7,15 +7,22 @@ export 'src/generated/sdk_build_info.dart' show LinphoneSdkBuildInfo;
 
 export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_platform_interface.dart'
     show
+        SipAudioCodec,
+        SipAudioCodecId,
         SipAudioDevice,
         SipAudioDeviceId,
         SipCallId,
         SipCallStatistics,
+        SipCallDetails,
+        SipCallOutcome,
         SipConference,
+        SipConferenceAudioSummary,
         SipConferenceId,
         SipConferencePhase,
         SipConferenceStatistics,
         SipRecordingPhase,
+        SipRejectReason,
+        SipResult,
         SipRegistrationPhase,
         SipDtmfTone,
         SipRecordingPath,
@@ -108,8 +115,16 @@ final class LinphoneSdk {
     return platform.answerCall(callId, recordFilePath: recordFilePath);
   });
 
-  Future<void> rejectCall(SipCallId callId) =>
-      _withCall(callId, (platform) => platform.rejectCall(callId));
+  /// Rejects a ringing call. A PBX can treat busy and declined differently.
+  ///
+  /// Reasons other than declined need [SipCapability.callDetails].
+  Future<void> rejectCall(
+    SipCallId callId, {
+    SipRejectReason reason = SipRejectReason.declined,
+  }) => _withCall(
+    callId,
+    (platform) => platform.rejectCall(callId, reason: reason),
+  );
   Future<void> hangUpCall(SipCallId callId) =>
       _withCall(callId, (platform) => platform.hangUpCall(callId));
   Future<void> holdCall(SipCallId callId) =>
@@ -285,6 +300,157 @@ final class LinphoneSdk {
     return platform.setAudioDevices(inputId: inputId, outputId: outputId);
   });
 
+  /// Reads the audio statistics of one call once.
+  ///
+  /// Ask again for newer values, every few seconds at most. Requires
+  /// [SipCapability.callStatistics].
+  Future<SipCallStatistics> getCallStatistics(SipCallId callId) =>
+      _usingManaged((platform) {
+        _requireValue(callId.value, 'callId');
+        return platform.getCallStatistics(callId);
+      });
+
+  /// Lists the SDK's audio codecs in priority order, disabled ones included.
+  ///
+  /// Requires [SipCapability.audioCodecs].
+  Future<List<SipAudioCodec>> getAudioCodecs() =>
+      _configuring((platform) => platform.getAudioCodecs());
+
+  /// Enables exactly these codecs, in this priority, for new calls.
+  ///
+  /// Every other codec is disabled. Set it again after [shutdown]. Requires
+  /// [SipCapability.audioCodecs].
+  Future<void> setAudioCodecs(List<SipAudioCodecId> codecIds) =>
+      _configuring((platform) {
+        final ids = List<SipAudioCodecId>.unmodifiable(codecIds);
+        if (ids.isEmpty || ids.toSet().length != ids.length) {
+          throw ArgumentError('Choose at least one codec, each only once.');
+        }
+        for (final id in ids) {
+          _requireValue(id.value, 'codecIds');
+        }
+        return platform.setAudioCodecs(ids);
+      });
+
+  /// Sets how new calls find a media path through NAT.
+  ///
+  /// [stunServer] is `host` or `host:port`; null turns STUN off. The STUN
+  /// server sees the device's public address. TURN is not supported. Set it
+  /// again after [shutdown]. Requires [SipCapability.natPolicy].
+  Future<void> setNatPolicy({String? stunServer, bool iceEnabled = false}) =>
+      _configuring((platform) {
+        if (stunServer != null &&
+            !RegExp(r'^[A-Za-z0-9.\-]+(:\d{1,5})?$').hasMatch(stunServer)) {
+          throw ArgumentError('Use a STUN server as host or host:port.');
+        }
+        return platform.setNatPolicy(
+          stunServer: stunServer,
+          iceEnabled: iceEnabled,
+        );
+      });
+
+  /// Sets the software gain of the microphone; 0 leaves the level unchanged.
+  ///
+  /// Too much gain distorts speech. Set it again after [shutdown]. Requires
+  /// [SipCapability.microphoneGain].
+  Future<void> setMicrophoneGain(double decibels) => _configuring((platform) {
+    if (!decibels.isFinite) {
+      throw ArgumentError('The microphone gain must be finite.');
+    }
+    return platform.setMicrophoneGain(decibels);
+  });
+
+  /// Plays this WAV file for incoming calls; null restores the SDK default.
+  ///
+  /// Use an absolute path. Set it again after [shutdown]. Requires
+  /// [SipCapability.ringtone].
+  Future<void> setRingtone(String? filePath) => _configuring((platform) {
+    if (filePath != null) _requireWav(filePath);
+    return platform.setRingtone(filePath);
+  });
+
+  /// Rings on this device while calls use the one from [setAudioDevices].
+  ///
+  /// Requires [SipCapability.ringerDevice], which phones do not have.
+  Future<void> setRingerDevice(SipAudioDeviceId deviceId) =>
+      _configuring((platform) {
+        _requireValue(deviceId.value, 'deviceId');
+        return platform.setRingerDevice(deviceId);
+      });
+
+  /// Mutes only the local user's microphone in the conference mix.
+  ///
+  /// Remote participants keep hearing each other. Requires
+  /// [SipCapability.conferenceMicrophone].
+  Future<void> setConferenceMicrophoneMuted(
+    SipConferenceId conferenceId,
+    bool muted,
+  ) => _usingManaged((platform) {
+    _requireValue(conferenceId.value, 'conferenceId');
+    return platform.setConferenceMicrophoneMuted(conferenceId, muted);
+  });
+
+  /// Audio quality of the current conference, or of the last one when there is
+  /// none.
+  ///
+  /// Null before the first conference and after [shutdown]. Requires
+  /// [SipCapability.conferenceAudioSummary].
+  Future<SipConferenceAudioSummary?> getConferenceAudioSummary() =>
+      _usingManaged((platform) => platform.getConferenceAudioSummary());
+
+  /// Plays a local WAV file on the output device, or the part between [start]
+  /// and [end].
+  ///
+  /// Fails during a call. A new call stops it. Requires
+  /// [SipCapability.playback].
+  Future<void> startPlayback(
+    String filePath, {
+    Duration? start,
+    Duration? end,
+  }) => _configuring((platform) {
+    _requireWav(filePath);
+    if ((start?.isNegative ?? false) ||
+        (end != null && end <= (start ?? Duration.zero))) {
+      throw ArgumentError('The end of the playback must be after its start.');
+    }
+    return platform.startPlayback(filePath, start: start, end: end);
+  });
+
+  /// Stops [startPlayback]. Does nothing when no file is playing.
+  Future<void> stopPlayback() =>
+      _usingManaged((platform) => platform.stopPlayback());
+
+  /// Whether a file from [startPlayback] is still playing.
+  Future<bool> isPlaybackActive() =>
+      _usingManaged((platform) => platform.isPlaybackActive());
+
+  /// Sets the SIP User-Agent header. Call it before [register].
+  ///
+  /// Requires [SipCapability.userAgent].
+  Future<void> setUserAgent(String name, String version) =>
+      _configuring((platform) {
+        final token = RegExp(r'^[A-Za-z0-9.!%*_+`~\-]+$');
+        if (!token.hasMatch(name) || !token.hasMatch(version)) {
+          throw ArgumentError('Use a name and version without spaces.');
+        }
+        return platform.setUserAgent(name, version);
+      });
+
+  /// Sends REGISTER again, for example after a network change.
+  ///
+  /// Requires [SipCapability.registrationRefresh].
+  Future<void> refreshRegistration() =>
+      _usingManaged((platform) => platform.refreshRegistration());
+
+  static void _requireWav(String filePath) {
+    if (filePath.contains('\u0000') ||
+        !filePath.toLowerCase().endsWith('.wav') ||
+        !(filePath.startsWith('/') ||
+            RegExp(r'^[A-Za-z]:[\\/]').hasMatch(filePath))) {
+      throw ArgumentError('Use an absolute .wav path.');
+    }
+  }
+
   static void _requireValue(String value, String parameter) {
     if (value.trim().isEmpty) {
       throw ArgumentError('$parameter cannot be empty.');
@@ -318,6 +484,13 @@ final class LinphoneSdk {
   Future<T> _usingManaged<T>(
     Future<T> Function(LinphonePlatform) command,
   ) async => command(_managedPlatform());
+
+  /// Like [_usingManaged] for operations that can start the native Core.
+  Future<T> _configuring<T>(Future<T> Function(LinphonePlatform) command) =>
+      _usingManaged((platform) {
+        linphoneSdkMode.claimManaged();
+        return command(platform);
+      });
 
   /// Disposes of the native core and its in-memory SIP configuration.
   ///

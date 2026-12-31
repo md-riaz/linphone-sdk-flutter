@@ -83,9 +83,12 @@ int main() { return 0; }
 
     def test_desktop_adapters_share_local_conference_rules(self):
         # verify_local_conference.sh runs the Linux copy against the real SDK.
-        self.assertEqual(
-            (ROOT / "packages/linphone_sdk_flutter_linux/linux/local_conference.h").read_bytes(),
-            (ROOT / "packages/linphone_sdk_flutter_windows/windows/local_conference.h").read_bytes())
+        for header in ("local_conference.h", "call_details.h", "managed_settings.h",
+                       "conference_audio_summary.h"):
+            with self.subTest(header):
+                self.assertEqual(
+                    (ROOT / "packages/linphone_sdk_flutter_linux/linux" / header).read_bytes(),
+                    (ROOT / "packages/linphone_sdk_flutter_windows/windows" / header).read_bytes())
 
     def test_windows_sdk_download_extracts_everything_it_requires(self):
         script = (ROOT / "packages/linphone_sdk_flutter_windows/windows/linphone_sdk.cmake").read_text()

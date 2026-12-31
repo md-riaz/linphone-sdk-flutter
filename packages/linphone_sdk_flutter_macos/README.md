@@ -6,9 +6,9 @@ unofficial Flutter plugin for SIP audio calling with Liblinphone. Add
 `linphone_sdk_flutter` to your app, not this package; Flutter selects this
 adapter automatically.
 
-**Status:** release candidate. The Swift syntax and SDK interfaces have been
-checked, but the adapter has never been built with Xcode or run. Building,
-registration, calls and audio on macOS are unverified.
+**Status:** release candidate. The debug example built with Xcode 16.4
+on Apple silicon and Intel, but the adapter has never been run. Registration, calls
+and audio on macOS are unverified.
 
 ## Requirements
 

@@ -78,7 +78,11 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
                     result(FlutterMethodNotImplemented)
                     return
                 }
-                try AppleNativeSdk.requireLegacy(for: self)
+                if ManagedCallControls.coreStarters.contains(call.method) {
+                    try AppleNativeSdk.claimLegacy(for: self)
+                } else {
+                    try AppleNativeSdk.requireLegacy(for: self)
+                }
                 if ["dialCall", "answerCall"].contains(call.method) { try requireMicrophone() }
                 result(try engine.manage(call.method, args: arguments))
                 return
@@ -102,9 +106,7 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
         -> FlutterError?
     {
         self.events = events
-        if let state = engine.registrationState {
-            events(["kind": "registration", "state": state])
-        }
+        if let state = engine.registrationState { events(state) }
         for state in engine.callStates { events(state) }
         return nil
     }
@@ -195,7 +197,7 @@ private final class SipEngine {
     var onEvent: (([String: Any]) -> Void)?
     private let controls = ManagedCallControls()
 
-    var registrationState: String? { account.map { String(describing: $0.state) } }
+    var registrationState: [String: Any]? { account.map { controls.registrationEvent($0, $0.state) } }
     var callStates: [[String: Any]] { controls.states(core) }
 
     init() {
@@ -206,10 +208,19 @@ private final class SipEngine {
         guard shutdownDeadline == nil else {
             throw SipFailure("SHUTDOWN_PENDING", "Wait for the SIP engine to finish shutting down.")
         }
+        let sdk = ManagedCallControls.coreStarters.contains(method) ? try startCore() : core
         return try controls.handle(
-            method, args: args, sdk: core,
+            method, args: args, sdk: sdk,
             dial: { try self.startCall($0, recordPath: $1) },
-            answer: { try self.answerCall($0, recordPath: $1) })
+            answer: { try self.answerCall($0, recordPath: $1) },
+            refresh: { try self.refreshRegistration() })
+    }
+
+    private func refreshRegistration() throws {
+        guard let account, unregisterDeadline == nil else {
+            throw SipFailure("NOT_REGISTERED", "Register the SIP account first.")
+        }
+        account.refreshRegister()
     }
 
     private var activeCall: Call? {
@@ -224,12 +235,14 @@ private final class SipEngine {
         let delegate = self.delegate
         let controls = self.controls
         if Thread.isMainThread {
-            controls.finishConferenceRecording()
+            controls.coreStopping()
             Self.stopOnMain(core, delegate: delegate)
+            controls.coreStopped()
         } else {
             DispatchQueue.main.async {
-                controls.finishConferenceRecording()
+                controls.coreStopping()
                 Self.stopOnMain(core, delegate: delegate)
+                controls.coreStopped()
             }
         }
     }
@@ -390,7 +403,7 @@ private final class SipEngine {
         guard shutdownDeadline == nil else { return }
         shutdownDeadline = Self.deadline(afterSeconds: 5)
         unregisterDeadline = nil
-        controls.finishConferenceRecording()
+        controls.coreStopping()
         // Liblinphone will unregister and terminate calls on its iteration loop.
         if core.globalState == .On {
             core.stopAsync()
@@ -426,12 +439,21 @@ private final class SipEngine {
             onCallStateChanged: { [weak self] sdk, call, state, _ in
                 self?.controls.callState(sdk, call, state)
             },
+            onTransferStateChanged: { [weak self] _, call, _ in
+                self?.controls.reportCall(call)
+            },
             onConferenceStateChanged: { [weak self] sdk, conference, state in
                 self?.controls.conferenceState(sdk, conference, state)
             },
+            onAudioDeviceChanged: { [weak self] sdk, _ in
+                self?.controls.audioDeviceChanged(sdk)
+            },
+            onAudioDevicesListUpdated: { [weak self] _ in
+                self?.controls.audioDevicesUpdated()
+            },
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
                 guard let self, self.account === changed else { return }
-                self.onEvent?(["kind": "registration", "state": String(describing: state)])
+                self.onEvent?(self.controls.registrationEvent(changed, state))
             }
         )
         value.addDelegate(delegate: observer)
@@ -439,6 +461,7 @@ private final class SipEngine {
             try value.start()
         } catch {
             Self.stopOnMain(value, delegate: observer)
+            controls.coreStopped()
             throw error
         }
         core = value
@@ -488,7 +511,7 @@ private final class SipEngine {
     private func finishShutdown(error: FlutterError? = nil) {
         iteration?.invalidate()
         iteration = nil
-        controls.finishConferenceRecording()
+        controls.coreStopping()
         if let core { Self.stopOnMain(core, delegate: delegate) }
         core = nil
         if Self.owner === self { Self.owner = nil }

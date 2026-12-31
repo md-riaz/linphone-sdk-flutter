@@ -521,6 +521,8 @@ class SipController extends ChangeNotifier {
         unawaited(_refreshCalls());
       case SipEventKind.recording:
         _onRecording(event);
+      case SipEventKind.audioDevices:
+        break; // The device sheets read the list each time they open.
     }
     notifyListeners();
   }

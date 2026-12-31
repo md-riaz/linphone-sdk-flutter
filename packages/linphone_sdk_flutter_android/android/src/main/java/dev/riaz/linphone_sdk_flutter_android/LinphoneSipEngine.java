@@ -9,10 +9,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 
 import org.linphone.core.Account;
 import org.linphone.core.AccountParams;
@@ -20,14 +22,20 @@ import org.linphone.core.Address;
 import org.linphone.core.AuthInfo;
 import org.linphone.core.AudioDevice;
 import org.linphone.core.Call;
+import org.linphone.core.CallLog;
 import org.linphone.core.CallParams;
 import org.linphone.core.CallStats;
 import org.linphone.core.Conference;
 import org.linphone.core.ConferenceParams;
+import org.linphone.core.Config;
 import org.linphone.core.Core;
 import org.linphone.core.CoreListenerStub;
+import org.linphone.core.ErrorInfo;
 import org.linphone.core.Factory;
 import org.linphone.core.GlobalState;
+import org.linphone.core.LoggingService;
+import org.linphone.core.MediaDirection;
+import org.linphone.core.NatPolicy;
 import org.linphone.core.PayloadType;
 import org.linphone.core.Reason;
 import org.linphone.core.RegistrationState;
@@ -37,20 +45,25 @@ import org.linphone.core.VideoActivationPolicy;
 /** Access only on the owning Android looper, including SDK callbacks. */
 final class LinphoneSipEngine {
     interface Listener {
+        /** The details of a registration are its SIP result. */
         void stateChanged(String kind, String state, String id, String remoteUri,
-                          String remoteDisplayName, Map<String, Object> conference);
+                          String remoteDisplayName, Map<String, Object> conference,
+                          Map<String, Object> details);
         default void stateChanged(String kind, String state, String id) {
-            stateChanged(kind, state, id, null, null, null);
+            stateChanged(kind, state, id, null, null, null, null);
         }
         default void conferenceChanged(String state, String id, Map<String, Object> conference) {
-            stateChanged("conference", state, id, null, null, conference);
+            stateChanged("conference", state, id, null, null, conference, null);
         }
         // A separate internal kind keeps the ID apart from per-call recording events.
         default void conferenceRecordingChanged(String state, String conferenceId) {
             stateChanged("conferenceRecording", state, conferenceId);
         }
+        default void registrationChanged(String state, Map<String, Object> result) {
+            stateChanged("registration", state, null, null, null, null, result);
+        }
         default void stateChanged(String kind, String state) {
-            stateChanged(kind, state, null, null, null, null);
+            stateChanged(kind, state, null, null, null, null, null);
         }
     }
 
@@ -65,7 +78,9 @@ final class LinphoneSipEngine {
     }
 
     private static final long UNREGISTER_TIMEOUT_MS = 8000L;
+    private static final long AUDIO_SAMPLE_MS = 1000L;
     private static final int MAX_CALLS = 8;
+    private static final Pattern STUN_SERVER = Pattern.compile("[A-Za-z0-9.\\-]+(:\\d{1,5})?");
     private static final String STANDALONE_ECHO_CANCELLER = "MSSpeexEC";
     private static final String MIXER_ECHO_CANCELLER = "MSWebRTCAEC";
     // Never expose SDK memory addresses or reuse a public ID after shutdown.
@@ -86,12 +101,22 @@ final class LinphoneSipEngine {
     private String conferenceId;
     private Map<String, Object> reportedConference;
     private File conferenceRecording;
+    private LoggingService loggingService;
+    private final ConferenceAudioSummary.Faults audioFaults = new ConferenceAudioSummary.Faults();
+    // The first exists as long as the conference. The second is the one to report.
+    private ConferenceAudioSummary runningAudio;
+    private ConferenceAudioSummary audioSummary;
+    private final ManagedPlayback playback;
+    private boolean ringtoneReplaced;
+    private String defaultRingtone;
     private final Runnable expireRetiring = this::clearRetiring;
+    private final Runnable sampleAudio = this::sampleConferenceAudio;
 
     LinphoneSipEngine(Context context, Handler worker, Listener listener) {
         this.context = context;
         this.worker = worker;
         this.listener = listener;
+        playback = new ManagedPlayback(worker);
     }
 
     private final CoreListenerStub nativeListener = new CoreListenerStub() {
@@ -99,7 +124,7 @@ final class LinphoneSipEngine {
                 Core source, Account changed, RegistrationState state, String message) {
             if (source.getNativePointer() != pointer(core)) return;
             if (same(account, changed) || same(retiring, changed)) {
-                listener.stateChanged("registration", state.name());
+                listener.registrationChanged(state.name(), registrationResult(changed));
             }
             if (same(retiring, changed) &&
                     (state == RegistrationState.Cleared || state == RegistrationState.Failed)) {
@@ -107,6 +132,29 @@ final class LinphoneSipEngine {
                 worker.removeCallbacks(expireRetiring);
                 worker.post(expireRetiring);
             }
+        }
+
+        @Override public void onCallCreated(Core source, Call call) {
+            if (source.getNativePointer() != pointer(core)) return;
+            // Free the speaker before the SDK rings. A call that do-not-disturb
+            // rejects does not ring and must not be noticed.
+            if (!doNotDisturb || call.getDir() != Call.Dir.Incoming) playback.stop();
+        }
+
+        @Override public void onTransferStateChanged(Core source, Call call, Call.State state) {
+            if (source.getNativePointer() != pointer(core) || ownershipFenced) return;
+            long pointer = call.getNativePointer();
+            if (callIds.containsKey(pointer) && !dndCalls.contains(pointer)) emitCall(listener, call);
+        }
+
+        @Override public void onAudioDeviceChanged(Core source, AudioDevice device) {
+            if (source.getNativePointer() != pointer(core) || ownershipFenced) return;
+            for (Call call : core.getCalls()) if (isLive(call)) emitCall(listener, call);
+        }
+
+        @Override public void onAudioDevicesListUpdated(Core source) {
+            if (source.getNativePointer() != pointer(core) || ownershipFenced) return;
+            listener.stateChanged("audioDevices", "Changed");
         }
 
         @Override public void onCallStateChanged(
@@ -118,7 +166,7 @@ final class LinphoneSipEngine {
                 worker.post(() -> declineDoNotDisturb(source, call));
             }
             if (!dndCalls.contains(pointer)) {
-                emitCall(listener, call, state.name());
+                emitCall(listener, call, state.name(), state);
             }
             if (state == Call.State.Released) {
                 dndCalls.remove(pointer);
@@ -146,9 +194,9 @@ final class LinphoneSipEngine {
 
     void replayState(Listener target) {
         if (account != null) {
-            target.stateChanged("registration", account.getState().name());
+            target.registrationChanged(account.getState().name(), registrationResult(account));
         } else if (retiring != null) {
-            target.stateChanged("registration", retiring.getState().name());
+            target.registrationChanged(retiring.getState().name(), registrationResult(retiring));
         } else {
             target.stateChanged("registration", RegistrationState.None.name());
         }
@@ -156,7 +204,7 @@ final class LinphoneSipEngine {
             target.stateChanged("call", Call.State.Idle.name());
         } else {
             for (Call call : core.getCalls()) {
-                if (isLive(call)) emitCall(target, call, call.getState().name());
+                if (isLive(call)) emitCall(target, call);
             }
         }
         if (conference != null) {
@@ -227,6 +275,11 @@ final class LinphoneSipEngine {
         }
     }
 
+    void refreshRegistration() {
+        if (account == null) throw new Failure("NOT_REGISTERED", "Register a SIP account first.");
+        account.refreshRegister();
+    }
+
     void unregister() {
         if (account == null) return;
         ensureNoCall();
@@ -266,15 +319,18 @@ final class LinphoneSipEngine {
 
     List<String> getManagedCapabilities() {
         return Arrays.asList("multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                "conferencePresence", "conferenceRecording", "conferenceStatistics");
+                "conferencePresence", "conferenceRecording", "conferenceStatistics", "callDetails",
+                "callStatistics", "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
+                "conferenceMicrophone", "conferenceAudioSummary", "playback", "userAgent",
+                "registrationRefresh");
     }
 
-    List<Map<String, String>> getCalls() {
-        List<Map<String, String>> calls = new ArrayList<>();
+    List<Map<String, Object>> getCalls() {
+        List<Map<String, Object>> calls = new ArrayList<>();
         if (core == null || ownershipFenced) return calls;
         for (Call call : core.getCalls()) {
             if (!isLive(call)) continue;
-            Map<String, String> info = new HashMap<>();
+            Map<String, Object> info = new HashMap<>();
             info.put("id", idFor(call));
             info.put("state", call.getState().name());
             info.put("direction", call.getDir() == Call.Dir.Incoming ? "incoming" : "outgoing");
@@ -286,6 +342,7 @@ final class LinphoneSipEngine {
                 String displayName = remote.getDisplayName();
                 if (displayName != null) info.put("remoteDisplayName", displayName);
             }
+            info.put("details", callDetails(call, call.getState()));
             calls.add(info);
         }
         return calls;
@@ -335,10 +392,16 @@ final class LinphoneSipEngine {
         check(call.acceptWithParams(params), "The SDK could not answer the call.");
     }
 
-    void rejectCall(String callId) {
+    void rejectCall(String callId, String reasonValue) {
+        Reason reason;
+        switch (reasonValue == null ? "declined" : reasonValue) {
+            case "declined": reason = Reason.Declined; break;
+            case "busy": reason = Reason.Busy; break;
+            default: throw new Failure("INVALID_ARGUMENT", "Reject a call as declined or busy.");
+        }
         Call call = requireCall(callId);
         requireIncoming(call);
-        check(call.decline(Reason.Declined), "The SDK could not reject the call.");
+        check(call.decline(reason), "The SDK could not reject the call.");
     }
 
     void hangUp() {
@@ -418,7 +481,8 @@ final class LinphoneSipEngine {
             // Do not let a failed vendor operation terminate the owner Looper.
         } finally {
             if (!succeeded && dndCalls.remove(pointer)) {
-                emitCall(listener, call, "DndRejectFailed");
+                playback.stop();
+                emitCall(listener, call, "DndRejectFailed", call.getState());
             }
         }
     }
@@ -606,6 +670,9 @@ final class LinphoneSipEngine {
         final String id = "conference-" + NEXT_ID.getAndIncrement();
         conference = candidate;
         conferenceId = id;
+        audioFaults.reset();
+        runningAudio = new ConferenceAudioSummary(id, audioFaults,
+                ConferenceAudioSummary.Faults.readable(loggingService));
         List<Call> added = new ArrayList<>();
         try {
             for (Call call : selected) {
@@ -622,6 +689,7 @@ final class LinphoneSipEngine {
             rollbackConference(candidate, added);
             throw failure;
         }
+        reportConferenceAudio();
         syncConference();
         return id;
     }
@@ -673,7 +741,10 @@ final class LinphoneSipEngine {
         } catch (RuntimeException | LinkageError ignored) {
             // Report the remaining mixer below.
         }
-        if (ownsConference(candidate)) emitConference("RollbackFailed", candidate.getState());
+        if (ownsConference(candidate)) {
+            reportConferenceAudio();
+            emitConference("RollbackFailed", candidate.getState());
+        }
     }
 
     void addConferenceCall(String id, String callId) {
@@ -721,6 +792,43 @@ final class LinphoneSipEngine {
         syncConference();
     }
 
+    void setConferenceMicrophoneMuted(String id, boolean muted) {
+        Conference current = requireActiveConference(id);
+        current.setMicrophoneMuted(muted);
+        unmuteConferenceLegs();
+        if (current.getMicrophoneMuted() != muted) {
+            throw new Failure("SDK_REJECTED", "The SDK could not change the conference microphone.");
+        }
+        syncConference();
+    }
+
+    // The conference setter also mutes each leg, and re-enabling the Core
+    // microphone repeats that. The mix does not use the microphone of a leg, but
+    // the leg would stay muted as a standalone call.
+    private void unmuteConferenceLegs() {
+        for (Call call : conferenceCalls()) {
+            if (call.getMicrophoneMuted()) call.setMicrophoneMuted(false);
+        }
+    }
+
+    /** The current conference, or the last one that was really created. */
+    Map<String, Object> getConferenceAudioSummary() {
+        return audioSummary == null ? null : audioSummary.toMap();
+    }
+
+    private void reportConferenceAudio() {
+        audioSummary = runningAudio;
+        worker.removeCallbacks(sampleAudio);
+        worker.postDelayed(sampleAudio, AUDIO_SAMPLE_MS);
+    }
+
+    private void sampleConferenceAudio() {
+        if (runningAudio == null || core == null || ownershipFenced) return;
+        for (Call call : conferenceCalls()) runningAudio.sample(callStatistics(call));
+        if (!ConferenceAudioSummary.Faults.readable(loggingService)) runningAudio.hideFaults();
+        worker.postDelayed(sampleAudio, AUDIO_SAMPLE_MS);
+    }
+
     Map<String, Object> getConference() {
         return conference == null || core == null || ownershipFenced
                 ? null : conferenceSnapshot(conference.getState());
@@ -734,6 +842,7 @@ final class LinphoneSipEngine {
         snapshot.put("state", state.name());
         snapshot.put("joined", conference.isIn());
         snapshot.put("callIds", members);
+        snapshot.put("microphoneMuted", conference.getMicrophoneMuted());
         return snapshot;
     }
 
@@ -760,6 +869,10 @@ final class LinphoneSipEngine {
         statistics.put("outputRoute", route(current.getOutputAudioDevice()));
         statistics.put("legs", legs);
         return statistics;
+    }
+
+    Map<String, Object> getCallStatistics(String callId) {
+        return callStatistics(requireCall(callId));
     }
 
     // Only the type: device names can identify people.
@@ -812,8 +925,10 @@ final class LinphoneSipEngine {
         if (state == Conference.State.TerminationPending || state == Conference.State.Terminated
                 || state == Conference.State.Deleted || state == Conference.State.CreationFailed) {
             finalizeConferenceRecording();
+            runningAudio.end();
         }
         reportedConference = conferenceSnapshot(state);
+        runningAudio.addLegs((List<?>) reportedConference.get("callIds"));
         listener.conferenceChanged(event, conferenceId, reportedConference);
     }
 
@@ -900,6 +1015,8 @@ final class LinphoneSipEngine {
     }
 
     private void clearConference() {
+        if (runningAudio != null) runningAudio.end();
+        runningAudio = null;
         conference = null;
         conferenceId = null;
         reportedConference = null;
@@ -914,6 +1031,7 @@ final class LinphoneSipEngine {
             Map<String, Object> item = new HashMap<>();
             item.put("id", device.getId());
             item.put("name", device.getDeviceName());
+            item.put("type", device.getType().name());
             item.put("canRecord", device.hasCapability(AudioDevice.Capabilities.CapabilityRecord));
             item.put("canPlay", device.hasCapability(AudioDevice.Capabilities.CapabilityPlay));
             result.add(item);
@@ -949,6 +1067,139 @@ final class LinphoneSipEngine {
     void mute(boolean muted) {
         requireCall();
         core.setMicEnabled(!muted);
+        unmuteConferenceLegs();
+    }
+
+    List<Map<String, Object>> getAudioCodecs() {
+        List<Map<String, Object>> codecs = new ArrayList<>();
+        for (Map.Entry<String, PayloadType> entry : codecsById(startCore()).entrySet()) {
+            PayloadType codec = entry.getValue();
+            Map<String, Object> item = new HashMap<>();
+            item.put("id", entry.getKey());
+            item.put("name", codec.getMimeType());
+            item.put("clockRateHz", codec.getClockRate());
+            item.put("channels", codec.getChannels());
+            item.put("enabled", codec.enabled());
+            codecs.add(item);
+        }
+        return codecs;
+    }
+
+    void setAudioCodecs(List<String> codecIds) {
+        if (codecIds.isEmpty() || new HashSet<>(codecIds).size() != codecIds.size()) {
+            throw new Failure("INVALID_ARGUMENT", "Choose at least one codec, each only once.");
+        }
+        Core engine = startCore();
+        Map<String, PayloadType> known = codecsById(engine);
+        List<PayloadType> selected = new ArrayList<>();
+        for (String id : codecIds) {
+            PayloadType codec = known.get(id);
+            if (codec == null) throw new Failure("INVALID_ARGUMENT", "The SDK does not have this codec.");
+            selected.add(codec);
+        }
+        // The SDK keeps every codec that is not in this list behind it.
+        engine.setAudioPayloadTypes(selected.toArray(new PayloadType[0]));
+        int position = 0;
+        for (PayloadType codec : engine.getAudioPayloadTypes()) {
+            check(codec.enable(position++ < selected.size()), "The SDK could not change an audio codec.");
+        }
+    }
+
+    /** In SDK priority order. */
+    private static Map<String, PayloadType> codecsById(Core engine) {
+        Map<String, PayloadType> codecs = new LinkedHashMap<>();
+        for (PayloadType codec : engine.getAudioPayloadTypes()) {
+            String name = codec.getMimeType();
+            if (name == null || name.isEmpty()) continue;
+            codecs.putIfAbsent(name + "/" + codec.getClockRate() + "/" + codec.getChannels(), codec);
+        }
+        return codecs;
+    }
+
+    void setNatPolicy(String stunServer, boolean iceEnabled) {
+        if (stunServer != null && !STUN_SERVER.matcher(stunServer).matches()) {
+            throw new Failure("INVALID_ARGUMENT", "Use a STUN server as host or host:port.");
+        }
+        Core engine = startCore();
+        // A new policy, so that nothing of the previous one stays.
+        NatPolicy policy = engine.createNatPolicy();
+        if (policy == null) throw new Failure("SDK_REJECTED", "The SDK could not create a NAT policy.");
+        policy.setStunServer(stunServer);
+        policy.setStunEnabled(stunServer != null);
+        policy.setIceEnabled(iceEnabled);
+        policy.setTurnEnabled(false);
+        policy.setUpnpEnabled(false);
+        engine.setNatPolicy(policy);
+    }
+
+    void setMicrophoneGain(double decibels) {
+        float gain = (float) decibels;
+        if (finite(gain) == null) throw new Failure("INVALID_ARGUMENT", "The microphone gain must be finite.");
+        Core engine = startCore();
+        engine.setMicGainDb(gain);
+        // The SDK sets the gain of a muted stream too, which would open its
+        // microphone. Setting the same Core state again restores every mute.
+        engine.setMicEnabled(engine.isMicEnabled());
+        unmuteConferenceLegs();
+    }
+
+    // With native ringing, the default on Android, the SDK's AudioHelper plays the
+    // Core ring file and falls back to the system ringtone when there is none.
+    // Without it, liblinphone plays the same file. Do-not-disturb is a separate
+    // Core setting, so either order works.
+    void setRingtone(String filePath) {
+        File file = filePath == null ? null : wavFile(filePath);
+        if (filePath != null && file == null) {
+            throw new Failure("INVALID_RINGTONE", "Use an absolute path to an existing .wav file.");
+        }
+        Core engine = startCore();
+        if (!ringtoneReplaced) defaultRingtone = engine.getRing();
+        ringtoneReplaced = file != null;
+        engine.setRing(file == null ? defaultRingtone : file.getPath());
+    }
+
+    /** An absolute, existing and readable .wav file, or null. */
+    private static File wavFile(String filePath) {
+        File file = new File(filePath);
+        return file.isAbsolute() && filePath.regionMatches(true, filePath.length() - 4, ".wav", 0, 4)
+                && file.isFile() && file.canRead() ? file : null;
+    }
+
+    void setRingerDevice() {
+        throw new Failure("UNSUPPORTED", "Android selects the device that rings.");
+    }
+
+    void startPlayback(String filePath, long startMs, Long endMs) {
+        if (startMs < 0 || (endMs != null && endMs <= startMs)) {
+            throw new Failure("INVALID_ARGUMENT", "The end of the playback must be after its start.");
+        }
+        File file = wavFile(filePath);
+        if (file == null) {
+            throw new Failure("PLAYBACK_FILE_ERROR", "Use an absolute path to an existing .wav file.");
+        }
+        ensureNoCall();
+        playback.start(startCore(), file.getPath(), startMs, endMs);
+    }
+
+    void stopPlayback() {
+        playback.stop();
+    }
+
+    boolean isPlaybackActive() {
+        return playback.isActive();
+    }
+
+    void setUserAgent(String name, String version) {
+        requireProductToken(name);
+        requireProductToken(version);
+        startCore().setUserAgent(name, version);
+    }
+
+    private static void requireProductToken(String value) {
+        if (value.isEmpty() || value.chars().anyMatch(c -> Character.isWhitespace(c)
+                || Character.isSpaceChar(c) || Character.isISOControl(c))) {
+            throw new Failure("INVALID_ARGUMENT", "Use a name and version without spaces.");
+        }
     }
 
     void shutdown() {
@@ -973,7 +1224,9 @@ final class LinphoneSipEngine {
     void close() {
         // Shutdown and detach: close the mixed file while the Core still runs.
         finalizeConferenceRecording();
+        playback.stop();
         worker.removeCallbacks(expireRetiring);
+        worker.removeCallbacks(sampleAudio);
         Core closing = core;
         core = null;
         account = null;
@@ -982,6 +1235,9 @@ final class LinphoneSipEngine {
         dndCalls.clear();
         recordings.clear();
         clearConference();
+        audioSummary = null;
+        ringtoneReplaced = false;
+        defaultRingtone = null;
         if (closing == null) {
             AndroidCoreOwnership.release(this);
             return;
@@ -999,6 +1255,9 @@ final class LinphoneSipEngine {
         } finally {
             ownershipFenced = !stopped;
             if (stopped) {
+                // Only now: the SDK does not lock its list of log listeners
+                // against its media threads.
+                removeLogListener();
                 AndroidCoreOwnership.release(this);
             } else {
                 // Never hand the process-global Android SDK to the public adapter
@@ -1006,6 +1265,12 @@ final class LinphoneSipEngine {
                 core = closing;
             }
         }
+    }
+
+    private void removeLogListener() {
+        if (loggingService == null) return;
+        loggingService.removeListener(audioFaults);
+        loggingService = null;
     }
 
     private Core startCore() {
@@ -1028,9 +1293,7 @@ final class LinphoneSipEngine {
             starting.verifyServerCn(true);
             starting.setMaxCalls(MAX_CALLS);
             starting.disableCallRinging(doNotDisturb);
-            // This facade mixes existing call legs on-device, without a SIP
-            // conference-factory server or a second SDK Core.
-            starting.getConfig().setString("misc", "conference_type", "local");
+            configureMedia(starting.getConfig());
             starting.setVideoCaptureEnabled(false);
             starting.setVideoDisplayEnabled(false);
             VideoActivationPolicy video = factory.createVideoActivationPolicy();
@@ -1039,6 +1302,11 @@ final class LinphoneSipEngine {
             starting.setVideoActivationPolicy(video);
             starting.addListener(nativeListener);
             starting.setEchoCancellerFilterName(STANDALONE_ECHO_CANCELLER);
+            // Reads audio faults only and leaves the log level alone. The SDK turns its
+            // logcat output off when a listener is added; a host that wants it calls
+            // Factory.enableLogcatLogs(true) after the Core has started.
+            loggingService = factory.getLoggingService();
+            loggingService.addListener(audioFaults);
             check(starting.start(), "Liblinphone could not start.");
             return starting;
         } catch (RuntimeException | LinkageError failure) {
@@ -1049,6 +1317,16 @@ final class LinphoneSipEngine {
             }
             throw failure;
         }
+    }
+
+    private static void configureMedia(Config config) {
+        // This facade mixes existing call legs on-device, without a SIP
+        // conference-factory server or a second SDK Core.
+        config.setString("misc", "conference_type", "local");
+        // With the default "rls", two swapped first packets after a stream
+        // (re)start raise the jitter buffer to its 500 ms limit, and the mixer
+        // then drops about half a second of speech.
+        config.setString("rtp", "jitter_buffer_algorithm", "basic");
     }
 
     private CallParams audioParams(Call call) {
@@ -1073,7 +1351,12 @@ final class LinphoneSipEngine {
         return call;
     }
 
-    private void emitCall(Listener target, Call call, String state) {
+    private void emitCall(Listener target, Call call) {
+        Call.State state = call.getState();
+        emitCall(target, call, state.name(), state);
+    }
+
+    private void emitCall(Listener target, Call call, String event, Call.State state) {
         String uri = null;
         String name = null;
         try {
@@ -1085,7 +1368,70 @@ final class LinphoneSipEngine {
         } catch (RuntimeException | LinkageError ignored) {
             // Optional peer metadata can disappear during a terminal callback.
         }
-        target.stateChanged("call", state, idFor(call), uri, name, null);
+        target.stateChanged("call", event, idFor(call), uri, name, null, callDetails(call, state));
+    }
+
+    private static Map<String, Object> callDetails(Call call, Call.State state) {
+        Map<String, Object> details = new HashMap<>();
+        try {
+            Call.State transfer = call.getTransferState();
+            if (transfer != null && transfer != Call.State.Idle) details.put("transferState", transfer.name());
+            Map<String, Object> result = sipResult(call.getErrorInfo());
+            if (result != null) details.put("result", result);
+            if (state == Call.State.End || state == Call.State.Error || state == Call.State.Released) {
+                CallLog log = call.getCallLog();
+                if (log != null) details.put("outcome", log.getStatus().name());
+            } else {
+                Boolean held = remoteHeld(call, state);
+                if (held != null) details.put("remoteHeld", held);
+                AudioDevice input = call.getInputAudioDevice();
+                if (input != null) details.put("inputDeviceId", input.getId());
+                AudioDevice output = call.getOutputAudioDevice();
+                if (output != null) details.put("outputDeviceId", output.getId());
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            // The state event matters more than details the SDK cannot read now.
+        }
+        return details;
+    }
+
+    // Reads the direction in the remote's own SDP. During a local hold that is
+    // RecvOnly, unless the remote holds too. Null until media is negotiated.
+    private static Boolean remoteHeld(Call call, Call.State state) {
+        switch (state) {
+            case PausedByRemote: return true;
+            case StreamsRunning:
+            case Pausing:
+            case Paused:
+            case Resuming:
+            case Updating:
+            case UpdatedByRemote:
+            case Referred: break;
+            default: return null;
+        }
+        CallParams remote = call.getRemoteParams();
+        if (remote == null || !remote.isAudioEnabled()) return null;
+        MediaDirection direction = remote.getAudioDirection();
+        return direction == MediaDirection.SendOnly || direction == MediaDirection.Inactive;
+    }
+
+    private static Map<String, Object> registrationResult(Account source) {
+        try {
+            return sipResult(source.getErrorInfo());
+        } catch (RuntimeException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    /** Numbers and the reason name only: SIP phrases can carry personal data. */
+    private static Map<String, Object> sipResult(ErrorInfo info) {
+        if (info == null) return null;
+        Map<String, Object> result = new HashMap<>();
+        if (info.getProtocolCode() > 0) result.put("sipCode", info.getProtocolCode());
+        Reason reason = info.getReason();
+        if (reason != null && reason != Reason.None) result.put("reason", reason.name());
+        if (info.getRetryAfter() > 0) result.put("retryAfterSeconds", info.getRetryAfter());
+        return result.isEmpty() ? null : result;
     }
 
     private static String remoteUri(Address remote) {

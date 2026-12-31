@@ -1,7 +1,10 @@
 #include "include/linphone_sdk_flutter_linux/linphone_sdk_flutter_linux_plugin.h"
 
+#include "call_details.h"
+#include "conference_audio_summary.h"
 #include "incoming_call_policy.h"
 #include "local_conference.h"
+#include "managed_settings.h"
 #include "sip_contract.h"
 
 #include <bctoolbox/list.h>
@@ -11,9 +14,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,17 +41,27 @@ using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 
 using linphone_sdk_flutter::AddConferenceCall;
 using linphone_sdk_flutter::AudioRouteName;
+using linphone_sdk_flutter::CallDetails;
+using linphone_sdk_flutter::ConferenceAudioMonitor;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
+using linphone_sdk_flutter::FilePlayback;
 using linphone_sdk_flutter::HasSameRemote;
+using linphone_sdk_flutter::HasWavExtension;
 using linphone_sdk_flutter::IsRingingIncomingCall;
+using linphone_sdk_flutter::IsUserAgentToken;
 using linphone_sdk_flutter::JoinLocalMixer;
 using linphone_sdk_flutter::JoiningInterruptsRecording;
 using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
+using linphone_sdk_flutter::ReadCallDetails;
 using linphone_sdk_flutter::ReadLegStatistics;
 using linphone_sdk_flutter::ReadLocalConference;
+using linphone_sdk_flutter::ReadSipResult;
+using linphone_sdk_flutter::Ringtone;
+using linphone_sdk_flutter::SetMixerMicrophoneMuted;
+using linphone_sdk_flutter::SipResult;
 using linphone_sdk_flutter::StartConferenceRecorder;
 using linphone_sdk_flutter::StopConferenceRecorder;
 using linphone_sdk_flutter::RemoveConferenceCall;
@@ -75,6 +92,46 @@ void Fail(FlMethodCall* call, const char* code, const char* message) {
 
 void Success(FlMethodCall* call) {
   fl_method_call_respond_success(call, nullptr, nullptr);
+}
+
+// Leaves the key out when the value is missing.
+void SetOptional(FlValue* map, const char* key, const std::optional<int64_t>& value) {
+  if (value) fl_value_set_string_take(map, key, fl_value_new_int(*value));
+}
+
+void SetOptional(FlValue* map, const char* key, const std::optional<double>& value) {
+  if (value) fl_value_set_string_take(map, key, fl_value_new_float(*value));
+}
+
+void SetOptional(FlValue* map, const char* key, const char* value) {
+  if (value && *value) fl_value_set_string_take(map, key, fl_value_new_string(value));
+}
+
+void SetResult(FlValue* map, const SipResult& result) {
+  if (result.empty()) return;
+  FlValue* value = fl_value_new_map();
+  if (result.sip_code > 0) {
+    fl_value_set_string_take(value, "sipCode", fl_value_new_int(result.sip_code));
+  }
+  SetOptional(value, "reason", result.reason);
+  if (result.retry_after_seconds > 0) {
+    fl_value_set_string_take(value, "retryAfterSeconds",
+                             fl_value_new_int(result.retry_after_seconds));
+  }
+  fl_value_set_string_take(map, "result", value);
+}
+
+void AddDetails(FlValue* map, const CallDetails& details) {
+  FlValue* value = fl_value_new_map();
+  if (details.remote_held) {
+    fl_value_set_string_take(value, "remoteHeld", fl_value_new_bool(*details.remote_held));
+  }
+  if (details.transfer_state) SetOptional(value, "transferState", CallName(*details.transfer_state));
+  SetOptional(value, "outcome", details.outcome);
+  SetResult(value, details.result);
+  SetOptional(value, "inputDeviceId", details.input_device_id.c_str());
+  SetOptional(value, "outputDeviceId", details.output_device_id.c_str());
+  fl_value_set_string_take(map, "details", value);
 }
 
 bool IsLive(LinphoneCallState state) {
@@ -174,6 +231,16 @@ bool RecordingHasPayload(const char* path) {
   return result;
 }
 
+// The sample rate of an existing WAV file that the SDK can play.
+std::optional<int> PlayableWavRate(const char* path) {
+  if (path == nullptr || !g_path_is_absolute(path) || !HasWavExtension(path) ||
+      !g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+    return std::nullopt;
+  }
+  std::ifstream file(path, std::ios::binary);
+  return file ? linphone_sdk_flutter::ReadWavSampleRate(file) : std::nullopt;
+}
+
 // Reject Java/JNI even if the runtime loader substituted a same-soname SDK.
 bool HasStandaloneSdk() {
   Dl_info info{};
@@ -200,7 +267,11 @@ struct Session {
   bool listened = false;
   bool replay = false;
   bool do_not_disturb = false;
-  std::string saved_ring;
+  bool ringer_selected = false;
+  bool audio_route_changed = false;
+  Ringtone ringtone;
+  FilePlayback playback;
+  ConferenceAudioMonitor audio_monitor;
   std::string id_prefix;
   unsigned long long next_id = 1;
   std::unordered_map<LinphoneCall*, std::string> call_ids;
@@ -241,8 +312,12 @@ struct Session {
     if (id_key != nullptr && id != nullptr) {
       fl_value_set_string_take(event, id_key, fl_value_new_string(id));
     }
+    if (account && std::string_view(kind) == "registration") {
+      SetResult(event, ReadSipResult(linphone_account_get_error_info(account)));
+    }
     if (call) {
       AddRemoteIdentity(event, call);
+      AddDetails(event, ReadCallDetails(call));
       if (conference && linphone_call_get_conference(call) == conference.get()) {
         fl_value_set_string_take(event, "conferenceId", fl_value_new_string(conference_id.c_str()));
       }
@@ -320,6 +395,7 @@ struct Session {
       fl_value_set_string_take(row, "state", fl_value_new_string(state));
       fl_value_set_string_take(row, "direction", fl_value_new_string(direction));
       AddRemoteIdentity(row, call);
+      AddDetails(row, ReadCallDetails(call));
       if (conference && linphone_call_get_conference(call) == conference.get()) {
         fl_value_set_string_take(row, "conferenceId", fl_value_new_string(conference_id.c_str()));
       }
@@ -328,27 +404,14 @@ struct Session {
     fl_method_call_respond_success(message, result, nullptr);
   }
 
-  void ApplyDoNotDisturb(bool enabled) {
-    if (core == nullptr) return;
-    if (enabled) {
-      const char* original = linphone_core_get_ring(core);
-      saved_ring = original ? original : "";
-      linphone_core_set_ring(core, nullptr);
-    } else {
-      linphone_core_set_ring(core, saved_ring.empty() ? nullptr : saved_ring.c_str());
-      saved_ring.clear();
-    }
-  }
-
   void SetDoNotDisturb(FlMethodCall* message, FlValue* args) {
     FlValue* value = Argument(args, "enabled");
     if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_BOOL) {
       Fail(message, "INVALID_ARGUMENT", "Provide a boolean enabled value.");
       return;
     }
-    const bool enabled = fl_value_get_bool(value);
-    if (enabled != do_not_disturb) ApplyDoNotDisturb(enabled);
-    do_not_disturb = enabled;
+    do_not_disturb = fl_value_get_bool(value);
+    if (core) ringtone.Apply(core, do_not_disturb);
     Success(message);
   }
 
@@ -358,6 +421,8 @@ struct Session {
     fl_value_set_string_take(value, "id", fl_value_new_string(conference_id.c_str()));
     fl_value_set_string_take(value, "state", fl_value_new_string(state ? state : "Unknown"));
     fl_value_set_string_take(value, "joined", fl_value_new_bool(snapshot.joined));
+    fl_value_set_string_take(value, "microphoneMuted",
+                             fl_value_new_bool(snapshot.microphone_muted));
     FlValue* calls = fl_value_new_list();
     for (auto* call : snapshot.calls) {
       fl_value_append_take(calls, fl_value_new_string(CallId(call).c_str()));
@@ -376,19 +441,34 @@ struct Session {
     fl_method_call_respond_success(message, value, nullptr);
   }
 
-  static void SetOptional(FlValue* map, const char* key, const std::optional<int64_t>& value) {
-    if (value) fl_value_set_string_take(map, key, fl_value_new_int(*value));
-  }
-
-  static void SetOptional(FlValue* map, const char* key, const std::optional<double>& value) {
-    if (value) fl_value_set_string_take(map, key, fl_value_new_float(*value));
-  }
-
-  static void SetOptional(FlValue* map, const char* key, const char* value) {
-    if (value && *value) fl_value_set_string_take(map, key, fl_value_new_string(value));
-  }
-
   // Leaves out every value that the SDK has not measured.
+  FlValue* LegValue(LinphoneCall* call) {
+    const auto leg = ReadLegStatistics(call);
+    FlValue* entry = fl_value_new_map();
+    fl_value_set_string_take(entry, "callId", fl_value_new_string(CallId(call).c_str()));
+    SetOptional(entry, "codec", leg.codec.c_str());
+    SetOptional(entry, "clockRateHz", leg.clock_rate_hz);
+    SetOptional(entry, "packetsSent", leg.packets_sent);
+    SetOptional(entry, "packetsReceived", leg.packets_received);
+    SetOptional(entry, "packetsLost", leg.packets_lost);
+    SetOptional(entry, "packetsLate", leg.packets_late);
+    SetOptional(entry, "lossPercent", leg.loss_percent);
+    SetOptional(entry, "latePercent", leg.late_percent);
+    SetOptional(entry, "remoteLossPercent", leg.remote_loss_percent);
+    SetOptional(entry, "roundTripMs", leg.round_trip_ms);
+    SetOptional(entry, "jitterBufferMs", leg.jitter_buffer_ms);
+    SetOptional(entry, "receiveKbps", leg.receive_kbps);
+    SetOptional(entry, "sendKbps", leg.send_kbps);
+    return entry;
+  }
+
+  void GetCallStatistics(FlMethodCall* message, FlValue* args) {
+    auto* call = RequireCall(message, args);
+    if (!call) return;
+    g_autoptr(FlValue) value = LegValue(call);
+    fl_method_call_respond_success(message, value, nullptr);
+  }
+
   void GetConferenceStatistics(FlMethodCall* message, FlValue* args) {
     const char* id = StringArgument(args, "conferenceId");
     if (!id || !conference || conference_id != id) {
@@ -408,23 +488,7 @@ struct Session {
                 AudioRouteName(linphone_conference_get_output_audio_device(conference.get())));
     FlValue* legs = fl_value_new_list();
     for (auto* call : snapshot.calls) {
-      const auto leg = ReadLegStatistics(call);
-      FlValue* entry = fl_value_new_map();
-      fl_value_set_string_take(entry, "callId", fl_value_new_string(CallId(call).c_str()));
-      SetOptional(entry, "codec", leg.codec.c_str());
-      SetOptional(entry, "clockRateHz", leg.clock_rate_hz);
-      SetOptional(entry, "packetsSent", leg.packets_sent);
-      SetOptional(entry, "packetsReceived", leg.packets_received);
-      SetOptional(entry, "packetsLost", leg.packets_lost);
-      SetOptional(entry, "packetsLate", leg.packets_late);
-      SetOptional(entry, "lossPercent", leg.loss_percent);
-      SetOptional(entry, "latePercent", leg.late_percent);
-      SetOptional(entry, "remoteLossPercent", leg.remote_loss_percent);
-      SetOptional(entry, "roundTripMs", leg.round_trip_ms);
-      SetOptional(entry, "jitterBufferMs", leg.jitter_buffer_ms);
-      SetOptional(entry, "receiveKbps", leg.receive_kbps);
-      SetOptional(entry, "sendKbps", leg.send_kbps);
-      fl_value_append_take(legs, entry);
+      fl_value_append_take(legs, LegValue(call));
     }
     fl_value_set_string_take(value, "legs", legs);
     fl_method_call_respond_success(message, value, nullptr);
@@ -448,6 +512,7 @@ struct Session {
     auto snapshot = ReadLocalConference(core, conference.get());
     const auto state = snapshot.state;
     if (state != LinphoneConferenceStateCreated) FinishConferenceRecording();
+    MonitorAudio(snapshot);
     if (force || event || !(snapshot == last_conference)) {
       g_autoptr(FlValue) value = ConferenceValue(snapshot);
       last_conference = std::move(snapshot);
@@ -455,10 +520,42 @@ struct Session {
            conference_id.c_str(), nullptr, value);
     }
     if (IsClosedConference(state)) {
+      audio_monitor.End();
       conference.reset();
       conference_id.clear();
       last_conference = {};
     }
+  }
+
+  void MonitorAudio(const LocalConferenceSnapshot& snapshot, bool last = false) {
+    const bool sample = audio_monitor.TakeSampleTurn() || last;
+    for (auto* call : snapshot.calls) {
+      audio_monitor.AddLeg(CallId(call));
+      if (sample) audio_monitor.Sample(ReadLegStatistics(call));
+    }
+  }
+
+  void GetConferenceAudioSummary(FlMethodCall* message) {
+    PollConference();
+    const auto& summary = audio_monitor.Read();
+    if (!summary) {
+      Success(message);
+      return;
+    }
+    g_autoptr(FlValue) value = fl_value_new_map();
+    SetOptional(value, "conferenceId", summary->conference_id.c_str());
+    fl_value_set_string_take(value, "durationMs", fl_value_new_int(summary->duration_ms));
+    fl_value_set_string_take(value, "legCount", fl_value_new_int(summary->leg_count));
+    SetOptional(value, "worstLossPercent", summary->worst_loss_percent);
+    SetOptional(value, "worstLatePercent", summary->worst_late_percent);
+    SetOptional(value, "worstRemoteLossPercent", summary->worst_remote_loss_percent);
+    SetOptional(value, "worstRoundTripMs", summary->worst_round_trip_ms);
+    SetOptional(value, "worstJitterBufferMs", summary->worst_jitter_buffer_ms);
+    SetOptional(value, "mixerCuts", summary->mixer_cuts);
+    SetOptional(value, "mixerCutMs", summary->mixer_cut_ms);
+    SetOptional(value, "jitterBufferResets", summary->jitter_buffer_resets);
+    SetOptional(value, "worstTickerDelayMs", summary->worst_ticker_delay_ms);
+    fl_method_call_respond_success(message, value, nullptr);
   }
 
   static Session* Get(LinphoneCore* core) {
@@ -498,6 +595,7 @@ struct Session {
       self->dnd_calls.insert(call);
       if (linphone_call_decline(call, LinphoneReasonBusy) == 0) return;
       self->dnd_calls.erase(call);
+      self->playback.Stop();  // The call is visible after all.
     }
     // Use a copy because callback-driven cleanup can invalidate a map entry.
     const std::string id = self->CallId(call);
@@ -513,6 +611,42 @@ struct Session {
       }
       if (!IsLive(state)) self->recording_paths.erase(call);
       if (state == LinphoneCallStateReleased) self->call_ids.erase(call);
+    }
+  }
+
+  // The SDK rings before it reports the call state, so stop the playback here.
+  static void OnCallCreated(LinphoneCore* core, LinphoneCall* call) {
+    Session* self = Get(core);
+    if (!self || (self->do_not_disturb && linphone_call_get_dir(call) == LinphoneCallIncoming)) {
+      return;
+    }
+    self->playback.Stop();
+  }
+
+  static void OnTransfer(LinphoneCore* core, LinphoneCall* call, LinphoneCallState) {
+    Session* self = Get(core);
+    if (!self || self->dnd_calls.count(call) || !self->call_ids.count(call)) return;
+    const std::string id = self->CallId(call);
+    self->Emit("call", CallName(linphone_call_get_state(call)), "callId", id.c_str(), call);
+  }
+
+  // The SDK reports one switch several times, so Tick sends the events.
+  static void OnAudioDevice(LinphoneCore* core, LinphoneAudioDevice*) {
+    if (Session* self = Get(core)) self->audio_route_changed = true;
+  }
+
+  // Also reported while the Core starts, before the app can know any device.
+  static void OnAudioDeviceList(LinphoneCore* core) {
+    Session* self = Get(core);
+    if (self && linphone_core_get_global_state(core) == LinphoneGlobalOn) {
+      self->Emit("audioDevices", "Changed");
+    }
+  }
+
+  void EmitCalls() {
+    for (auto* call : LiveCalls()) {
+      const std::string id = CallId(call);
+      Emit("call", CallName(linphone_call_get_state(call)), "callId", id.c_str(), call);
     }
   }
 
@@ -537,6 +671,11 @@ struct Session {
       }
     }
     linphone_core_iterate(self->core);
+    self->playback.Poll();
+    if (self->audio_route_changed) {
+      self->audio_route_changed = false;
+      self->EmitCalls();
+    }
     self->PollConference();
     if (self->unregister_deadline != 0 &&
         g_get_monotonic_time() >= self->unregister_deadline) {
@@ -566,12 +705,17 @@ struct Session {
     linphone_core_cbs_set_user_data(callbacks, this);
     linphone_core_cbs_set_account_registration_state_changed(callbacks, OnRegistration);
     linphone_core_cbs_set_call_state_changed(callbacks, OnCall);
+    linphone_core_cbs_set_call_created(callbacks, OnCallCreated);
+    linphone_core_cbs_set_transfer_state_changed(callbacks, OnTransfer);
+    linphone_core_cbs_set_audio_device_changed(callbacks, OnAudioDevice);
+    linphone_core_cbs_set_audio_devices_list_updated(callbacks, OnAudioDeviceList);
     linphone_core_add_callbacks(core, callbacks);
     linphone_core_set_max_calls(core, static_cast<int>(kMaxCalls));
     linphone_core_enable_video_capture(core, FALSE);
     linphone_core_enable_video_display(core, FALSE);
     linphone_core_enable_push_notification(core, FALSE);
     linphone_core_enable_native_ringing(core, FALSE);
+    linphone_sdk_flutter::UseBasicJitterBuffer(core);
     // Use the system trust bundle when available; never disable verification.
     constexpr char kSystemCa[] = "/etc/ssl/certs/ca-certificates.crt";
     if (g_file_test(kSystemCa, G_FILE_TEST_IS_REGULAR)) {
@@ -580,15 +724,39 @@ struct Session {
     linphone_core_verify_server_certificates(core, TRUE);
     linphone_core_verify_server_cn(core, TRUE);
     linphone_sdk_flutter::UseStandaloneEchoCanceller(core);
+    audio_monitor.Attach();
     if (linphone_core_start(core) != 0) {
       Stop();
       return false;
     }
-    if (do_not_disturb) ApplyDoNotDisturb(true);
+    ringtone.Attach(core);
+    if (do_not_disturb) ringtone.Apply(core, true);
     // Flutter GTK delivers platform channel traffic on this same main context.
     // Liblinphone Core is not thread-safe; never iterate it on a worker thread.
     iterate = g_timeout_add(kIterateIntervalMs, Tick, this);
     return true;
+  }
+
+  bool CheckRuntime(FlMethodCall* call) {
+    if (!HasStandaloneSdk()) {
+      Fail(call, "SDK_RUNTIME_INVALID", "Use a standalone, non-JNI Liblinphone SDK.");
+      return false;
+    }
+    const char* runtime_version = linphone_core_get_version();
+    if (runtime_version == nullptr || std::string_view(runtime_version) != kSdkVersion) {
+      Fail(call, "SDK_VERSION_MISMATCH", "The Linux plugin requires Liblinphone 5.5.49.");
+      return false;
+    }
+    return true;
+  }
+
+  // Settings can come before an account, so they start the Core as well.
+  bool StartFor(FlMethodCall* call) {
+    if (core) return true;
+    if (!CheckRuntime(call)) return false;
+    if (Start()) return true;
+    Fail(call, "SDK_ERROR", "Could not start Liblinphone.");
+    return false;
   }
 
   void RemoveAccount() {
@@ -612,7 +780,10 @@ struct Session {
       iterate = 0;
     }
     do_not_disturb = false;
-    saved_ring.clear();
+    ringer_selected = false;
+    audio_route_changed = false;
+    ringtone.Clear();
+    playback.Stop();
     if (core == nullptr) return;
     FinishConferenceRecording();
     if (callbacks != nullptr) {
@@ -641,6 +812,7 @@ struct Session {
     active_recordings.clear();
     linphone_core_unref(core);
     core = nullptr;
+    audio_monitor.Detach();
     unregister_deadline = 0;
     replay = false;
   }
@@ -676,15 +848,7 @@ struct Session {
       return;
     }
 
-    if (!HasStandaloneSdk()) {
-      Fail(call, "SDK_RUNTIME_INVALID", "Use a standalone, non-JNI Liblinphone SDK.");
-      return;
-    }
-    const char* runtime_version = linphone_core_get_version();
-    if (runtime_version == nullptr || std::string_view(runtime_version) != kSdkVersion) {
-      Fail(call, "SDK_VERSION_MISMATCH", "The Linux plugin requires Liblinphone 5.5.49.");
-      return;
-    }
+    if (!CheckRuntime(call)) return;
 
     LinphoneFactory* factory = linphone_factory_get();
     LinphonePtr<LinphoneAddress, linphone_address_unref> identity(
@@ -701,10 +865,7 @@ struct Session {
       Fail(call, "INVALID_ARGUMENT", "Invalid SIP address or incompatible transport.");
       return;
     }
-    if (!Start()) {
-      Fail(call, "SDK_ERROR", "Could not start Liblinphone.");
-      return;
-    }
+    if (!StartFor(call)) return;
     LinphonePtr<LinphoneAccountParams, linphone_account_params_unref> params(
         linphone_core_create_account_params(core), linphone_account_params_unref);
     if (!params ||
@@ -777,6 +938,159 @@ struct Session {
       return;
     }
     Success(call);
+  }
+
+  void RefreshRegistration(FlMethodCall* message) {
+    if (account == nullptr || unregister_deadline != 0) {
+      Fail(message, "NOT_REGISTERED", "Register a SIP account first.");
+      return;
+    }
+    linphone_account_refresh_register(account);
+    Success(message);
+  }
+
+  void GetAudioCodecs(FlMethodCall* message) {
+    if (!StartFor(message)) return;
+    g_autoptr(FlValue) result = fl_value_new_list();
+    for (const auto& codec : linphone_sdk_flutter::ReadAudioCodecs(core)) {
+      FlValue* row = fl_value_new_map();
+      fl_value_set_string_take(row, "id", fl_value_new_string(codec.id.c_str()));
+      fl_value_set_string_take(row, "name", fl_value_new_string(codec.name.c_str()));
+      fl_value_set_string_take(row, "clockRateHz", fl_value_new_int(codec.clock_rate_hz));
+      fl_value_set_string_take(row, "channels", fl_value_new_int(codec.channels));
+      fl_value_set_string_take(row, "enabled", fl_value_new_bool(codec.enabled));
+      fl_value_append_take(result, row);
+    }
+    fl_method_call_respond_success(message, result, nullptr);
+  }
+
+  void SetAudioCodecs(FlMethodCall* message, FlValue* args) {
+    FlValue* ids = Argument(args, "codecIds");
+    std::vector<std::string> selected;
+    if (ids && fl_value_get_type(ids) == FL_VALUE_TYPE_LIST) {
+      for (size_t i = 0; i < fl_value_get_length(ids); ++i) {
+        auto* id = fl_value_get_list_value(ids, i);
+        // An empty name never matches a codec.
+        selected.emplace_back(fl_value_get_type(id) == FL_VALUE_TYPE_STRING
+                                  ? fl_value_get_string(id) : "");
+      }
+    }
+    if (!selected.empty() && !StartFor(message)) return;
+    if (selected.empty() || !linphone_sdk_flutter::SelectAudioCodecs(core, selected)) {
+      Fail(message, "INVALID_ARGUMENT", "Choose distinct codec IDs from getAudioCodecs.");
+      return;
+    }
+    Success(message);
+  }
+
+  void SetNatPolicy(FlMethodCall* message, FlValue* args) {
+    FlValue* ice = Argument(args, "iceEnabled");
+    FlValue* server = Argument(args, "stunServer");
+    const char* stun = StringArgument(args, "stunServer");
+    if (!ice || fl_value_get_type(ice) != FL_VALUE_TYPE_BOOL ||
+        (server && fl_value_get_type(server) != FL_VALUE_TYPE_NULL && !stun)) {
+      Fail(message, "INVALID_ARGUMENT", "Provide iceEnabled and an optional STUN server.");
+      return;
+    }
+    if (!StartFor(message)) return;
+    if (!linphone_sdk_flutter::SetNatPolicy(core, stun, fl_value_get_bool(ice))) {
+      Fail(message, "SDK_ERROR", "Could not prepare the NAT policy.");
+      return;
+    }
+    Success(message);
+  }
+
+  void SetMicrophoneGain(FlMethodCall* message, FlValue* args) {
+    FlValue* value = Argument(args, "decibels");
+    if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_FLOAT ||
+        !std::isfinite(static_cast<float>(fl_value_get_float(value)))) {
+      Fail(message, "INVALID_ARGUMENT", "Provide a finite gain in decibels.");
+      return;
+    }
+    if (!StartFor(message)) return;
+    linphone_sdk_flutter::SetMicrophoneGain(core, conference.get(),
+                                            static_cast<float>(fl_value_get_float(value)));
+    Success(message);
+  }
+
+  void SetRingtone(FlMethodCall* message, FlValue* args) {
+    FlValue* value = Argument(args, "filePath");
+    const char* path = StringArgument(args, "filePath");
+    if (value && fl_value_get_type(value) != FL_VALUE_TYPE_NULL && !PlayableWavRate(path)) {
+      Fail(message, "INVALID_RINGTONE", "Use an absolute path to a 16-bit PCM .wav file.");
+      return;
+    }
+    if (!StartFor(message)) return;
+    ringtone.Select(path ? path : "");
+    ringtone.Apply(core, do_not_disturb);
+    Success(message);
+  }
+
+  void SetRingerDevice(FlMethodCall* message, FlValue* args) {
+    const char* id = StringArgument(args, "deviceId");
+    if (!id) {
+      Fail(message, "INVALID_ARGUMENT", "Provide a deviceId.");
+      return;
+    }
+    if (!StartFor(message)) return;
+    if (!linphone_sdk_flutter::SetRingerDevice(core, id)) {
+      Fail(message, "AUDIO_DEVICE_UNAVAILABLE", "The selected audio device is unavailable.");
+      return;
+    }
+    ringer_selected = true;
+    Success(message);
+  }
+
+  void SetUserAgent(FlMethodCall* message, FlValue* args) {
+    const char* name = StringArgument(args, "name");
+    const char* version = StringArgument(args, "version");
+    if (!name || !version || !IsUserAgentToken(name) || !IsUserAgentToken(version)) {
+      Fail(message, "INVALID_ARGUMENT", "Provide a name and a version without spaces.");
+      return;
+    }
+    if (!StartFor(message)) return;
+    linphone_core_set_user_agent(core, name, version);
+    Success(message);
+  }
+
+  void StartPlayback(FlMethodCall* message, FlValue* args) {
+    FlValue* start = Argument(args, "startMs");
+    FlValue* end = Argument(args, "endMs");
+    const auto given = [](FlValue* value) {
+      return value && fl_value_get_type(value) != FL_VALUE_TYPE_NULL;
+    };
+    const auto milliseconds = [](FlValue* value) {
+      return fl_value_get_type(value) == FL_VALUE_TYPE_INT ? fl_value_get_int(value) : -1;
+    };
+    const int64_t start_ms = given(start) ? milliseconds(start) : 0;
+    std::optional<int64_t> end_ms;
+    if (given(end)) end_ms = milliseconds(end);
+    if (start_ms < 0 || (end_ms && *end_ms <= start_ms)) {
+      Fail(message, "INVALID_ARGUMENT", "The start must not be negative or after the end.");
+      return;
+    }
+    const char* path = StringArgument(args, "filePath");
+    const auto rate = PlayableWavRate(path);
+    if (!rate) {
+      Fail(message, "PLAYBACK_FILE_ERROR", "Use an absolute path to a 16-bit PCM .wav file.");
+      return;
+    }
+    if (ActiveCall()) {
+      Fail(message, "CALL_ACTIVE", "End the current call first.");
+      return;
+    }
+    if (!StartFor(message)) return;
+    switch (playback.Start(core, path, *rate, start_ms, end_ms)) {
+      case FilePlayback::Result::kStarted:
+        Success(message);
+        return;
+      case FilePlayback::Result::kInvalidRange:
+        Fail(message, "INVALID_ARGUMENT", "The start is after the end of the file.");
+        return;
+      case FilePlayback::Result::kFailed:
+        Fail(message, "PLAYBACK_FILE_ERROR", "The SDK could not play this file.");
+        return;
+    }
   }
 
   void Dial(FlMethodCall* call, FlValue* args, bool multiple = false) {
@@ -873,6 +1187,9 @@ struct Session {
       return;
     }
     if (record && IsLive(linphone_call_get_state(ringing))) recording_paths[ringing] = record;
+    if (ringer_selected && IsLive(linphone_call_get_state(ringing))) {
+      linphone_sdk_flutter::UseDefaultOutputDevice(core, ringing);
+    }
     Success(call);
   }
 
@@ -886,7 +1203,13 @@ struct Session {
         Fail(message, "CALL_NOT_RINGING", "Only a ringing call can be rejected.");
         return;
       }
-      rc = linphone_call_decline(call, LinphoneReasonDeclined);
+      const char* reason = Argument(args, "reason") ? StringArgument(args, "reason") : "declined";
+      const bool busy = reason && std::string_view(reason) == "busy";
+      if (!busy && (!reason || std::string_view(reason) != "declined")) {
+        Fail(message, "INVALID_ARGUMENT", "The reason must be declined or busy.");
+        return;
+      }
+      rc = linphone_call_decline(call, busy ? LinphoneReasonBusy : LinphoneReasonDeclined);
     } else if (method == "hangUpCall") {
       rc = linphone_call_terminate(call);
     } else if (method == "holdCall" || method == "resumeCall") {
@@ -1045,6 +1368,7 @@ struct Session {
       Fail(message, "RECORDING_ACTIVE", "Stop recording the current call before merging.");
       return;
     }
+    audio_monitor.Prepare();
     conference.reset(CreateLocalConference(core));
     if (!conference) {
       Fail(message, "SDK_ERROR", "The SDK could not create a local conference.");
@@ -1056,10 +1380,12 @@ struct Session {
     if (!MergeCalls(conference.get(), legs)) {
       // Keep the ID of a mixer that still has calls visible to the app.
       const bool live = !ReadLocalConference(core, conference.get()).calls.empty();
+      if (live) audio_monitor.Commit(conference_id);
       PollConference(true, live ? "RollbackFailed" : nullptr);
       Fail(message, "CONFERENCE_START_FAILED", "The SDK could not merge all selected calls.");
       return;
     }
+    audio_monitor.Commit(conference_id);
     g_autoptr(FlValue) result = fl_value_new_string(conference_id.c_str());
     fl_method_call_respond_success(message, result, nullptr);
     PollConference(true);
@@ -1121,7 +1447,15 @@ struct Session {
     }
     if (method == "endConference") {
       FinishConferenceRecording();
+      MonitorAudio(ReadLocalConference(core, conf), true);
       ok = linphone_conference_terminate(conf) == 0;
+    } else if (method == "setConferenceMicrophoneMuted") {
+      FlValue* muted = Argument(args, "muted");
+      if (!muted || fl_value_get_type(muted) != FL_VALUE_TYPE_BOOL) {
+        Fail(message, "INVALID_ARGUMENT", "Provide a boolean muted value.");
+        return;
+      }
+      ok = SetMixerMicrophoneMuted(conf, fl_value_get_bool(muted));
     } else if (method == "leaveConference") {
       ok = LeaveLocalMixer(conf);
     } else if (method == "rejoinConference") {
@@ -1205,6 +1539,7 @@ struct Session {
         g_autoptr(FlValue) row = fl_value_new_map();
         fl_value_set_string_take(row, "id", fl_value_new_string(id));
         fl_value_set_string_take(row, "name", fl_value_new_string(name ? name : id));
+        SetOptional(row, "type", AudioRouteName(dev));
         fl_value_set_string_take(row, "canRecord", fl_value_new_bool(can_record));
         fl_value_set_string_take(row, "canPlay", fl_value_new_bool(can_play));
         fl_value_append_take(result, g_steal_pointer(&row));
@@ -1223,8 +1558,8 @@ struct Session {
       linphone_core_set_input_audio_device(core, selected_input);
     }
     if (selected_output) {
-      linphone_core_set_default_output_audio_device(core, selected_output);
-      linphone_core_set_output_audio_device(core, selected_output);
+      linphone_sdk_flutter::SetOutputDevice(core, conference.get(), selected_output,
+                                            ringer_selected);
     }
     Success(message);
   }
@@ -1261,7 +1596,10 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     g_autoptr(FlValue) capabilities = fl_value_new_list();
     for (const char* feature : {"multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
                                 "conferencePresence", "conferenceRecording",
-                                "conferenceStatistics"}) {
+                                "conferenceStatistics", "callDetails", "callStatistics",
+                                "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
+                                "ringerDevice", "conferenceMicrophone", "conferenceAudioSummary",
+                                "playback", "userAgent", "registrationRefresh"}) {
       fl_value_append_take(capabilities, fl_value_new_string(feature));
     }
     fl_method_call_respond_success(call, capabilities, nullptr);
@@ -1280,12 +1618,30 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   else if (method == "addConferenceCall" || method == "removeConferenceCall" ||
            method == "leaveConference" || method == "rejoinConference" ||
            method == "startConferenceRecording" || method == "stopConferenceRecording" ||
+           method == "setConferenceMicrophoneMuted" ||
            method == "endConference") {
     session->OperateConference(call, args, method);
   } else if (method == "getConference") {
     session->GetConference(call);
   } else if (method == "getConferenceStatistics") {
     session->GetConferenceStatistics(call, args);
+  } else if (method == "getConferenceAudioSummary") session->GetConferenceAudioSummary(call);
+  else if (method == "getCallStatistics") session->GetCallStatistics(call, args);
+  else if (method == "getAudioCodecs") session->GetAudioCodecs(call);
+  else if (method == "setAudioCodecs") session->SetAudioCodecs(call, args);
+  else if (method == "setNatPolicy") session->SetNatPolicy(call, args);
+  else if (method == "setMicrophoneGain") session->SetMicrophoneGain(call, args);
+  else if (method == "setRingtone") session->SetRingtone(call, args);
+  else if (method == "setRingerDevice") session->SetRingerDevice(call, args);
+  else if (method == "setUserAgent") session->SetUserAgent(call, args);
+  else if (method == "refreshRegistration") session->RefreshRegistration(call);
+  else if (method == "startPlayback") session->StartPlayback(call, args);
+  else if (method == "stopPlayback") {
+    session->playback.Stop();
+    Success(call);
+  } else if (method == "isPlaybackActive") {
+    g_autoptr(FlValue) active = fl_value_new_bool(session->playback.active());
+    fl_method_call_respond_success(call, active, nullptr);
   } else if (method == "getAudioDevices" || method == "setAudioDevices") {
     session->AudioDevices(call, args, method == "setAudioDevices");
   }
