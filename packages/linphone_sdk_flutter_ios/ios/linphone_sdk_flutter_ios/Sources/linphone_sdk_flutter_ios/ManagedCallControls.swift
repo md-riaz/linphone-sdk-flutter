@@ -46,6 +46,8 @@ private final class SdkFaults {
     private let lock = NSLock()
     private var values = SdkFaults.none
     private let sdk: Sdk?
+    // Controls of the running Cores. Every engine in the process shares the handler.
+    private var listeners: Set<ObjectIdentifier> = []
     private var listening = false
 
     private static let none = ["mixerCuts": 0, "mixerCutMs": 0, "jitterBufferResets": 0, "worstTickerDelayMs": 0]
@@ -72,10 +74,15 @@ private final class SdkFaults {
     }
 
     // The SDK's handler list has no lock: change it only while no media runs.
-    func listen(_ enabled: Bool) {
-        guard let sdk, listening != enabled else { return }
-        listening = enabled
-        if enabled { sdk.add(sdk.handler) } else { sdk.remove(sdk.handler) }
+    func listen(_ enabled: Bool, for owner: AnyObject) {
+        if enabled {
+            listeners.insert(ObjectIdentifier(owner))
+        } else {
+            listeners.remove(ObjectIdentifier(owner))
+        }
+        guard let sdk, listening == listeners.isEmpty else { return }
+        listening.toggle()
+        if listening { sdk.add(sdk.handler) } else { sdk.remove(sdk.handler) }
     }
 
     func restart() {
@@ -244,7 +251,7 @@ final class ManagedCallControls {
     ]
 
     func configure(_ sdk: Core) {
-        SdkFaults.shared.listen(true)
+        SdkFaults.shared.listen(true, for: self)
         // With the default "rls", two swapped first packets after a stream (re)start
         // raise the jitter buffer to its 500 ms limit (reproduced with 5.5.49), and
         // the mixer then drops about half a second of speech.
@@ -261,7 +268,7 @@ final class ManagedCallControls {
     }
 
     func coreStopped() {
-        SdkFaults.shared.listen(false)
+        SdkFaults.shared.listen(false, for: self)
     }
 
     func reset() {
@@ -296,6 +303,8 @@ final class ManagedCallControls {
                     do {
                         try call.decline(reason: .Busy)
                     } catch {
+                        // The call is now visible, so it ends playback like any other.
+                        self.stopPlayback()
                         self.onEvent?(self.callEvent(id: id, state: "DndDeclineFailed", call: call))
                     }
                 }

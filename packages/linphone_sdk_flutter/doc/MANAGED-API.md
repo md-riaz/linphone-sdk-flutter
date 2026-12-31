@@ -313,6 +313,9 @@ speech that was lost on this device. The SDK has no API for them, so the adapter
 counts its log messages and keeps no log text. They are null when the SDK's log
 level hides those messages.
 
+On Android, counting them turns off logcat output that your native code enabled in
+the SDK. Call `Factory.enableLogcatLogs(true)` again after the Core has started.
+
 ## Jitter buffer
 
 The adapters use the SDK's `basic` jitter buffer algorithm instead of its default

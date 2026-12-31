@@ -1302,7 +1302,9 @@ final class LinphoneSipEngine {
             starting.setVideoActivationPolicy(video);
             starting.addListener(nativeListener);
             starting.setEchoCancellerFilterName(STANDALONE_ECHO_CANCELLER);
-            // Reads audio faults only; it changes neither the log level nor the output.
+            // Reads audio faults only and leaves the log level alone. The SDK turns its
+            // logcat output off when a listener is added; a host that wants it calls
+            // Factory.enableLogcatLogs(true) after the Core has started.
             loggingService = factory.getLoggingService();
             loggingService.addListener(audioFaults);
             check(starting.start(), "Liblinphone could not start.");
