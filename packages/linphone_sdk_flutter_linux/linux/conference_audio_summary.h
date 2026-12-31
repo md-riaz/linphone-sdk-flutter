@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
@@ -94,9 +93,12 @@ class AudioFaultCounter {
                      After(format, kTickerLate))) {
       return;
     }
-    char line[256];
-    if (std::vsnprintf(line, sizeof(line), format, args) < 0) return;
+    // Not vsnprintf: the SDK's headers redefine it on Windows as a function that
+    // can leave the text without its terminating zero.
+    char* line = bctbx_strdup_vprintf(format, args);
+    if (!line) return;
     static_cast<AudioFaultCounter*>(self)->Count(line);
+    bctbx_free(line);
   }
 
   bctbx_log_handler_t* handler_ = nullptr;
