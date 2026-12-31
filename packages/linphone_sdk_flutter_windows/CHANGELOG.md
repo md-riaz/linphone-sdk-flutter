@@ -1,3 +1,8 @@
+## 5.5.49-rc.5
+
+- Add multi-account support, managed settings, call details and audio summaries.
+- Adjust SDK log formatting on Windows.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

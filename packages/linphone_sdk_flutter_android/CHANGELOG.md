@@ -1,3 +1,10 @@
+## 5.5.49-rc.5
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add multi-account support, managed settings, call details and audio summaries.
+- Add an opt-in foreground call service with notification and permission helpers.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

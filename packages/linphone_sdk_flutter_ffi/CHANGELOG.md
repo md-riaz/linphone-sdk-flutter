@@ -1,3 +1,7 @@
+## 5.5.49-rc.5
+
+- Version update for the coordinated release; no FFI implementation changes.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

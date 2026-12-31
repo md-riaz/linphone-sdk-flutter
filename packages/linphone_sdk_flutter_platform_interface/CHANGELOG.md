@@ -1,3 +1,8 @@
+## 5.5.49-rc.5
+
+- Add multi-account, managed settings, call details, and audio summary contracts.
+- Add Android foreground service operations and event types.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

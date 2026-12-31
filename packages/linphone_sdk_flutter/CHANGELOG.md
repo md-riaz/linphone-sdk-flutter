@@ -1,3 +1,11 @@
+## 5.5.49-rc.5
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add multi-account management, call details and statistics, and managed settings.
+- Add conference audio controls, WAV playback and an opt-in Android foreground service.
+- Expand the example and documentation for the new managed APIs.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.
