@@ -19,9 +19,10 @@ channels that the default `MethodChannelLinphone` uses:
 | Events | `linphone_sdk_flutter/events` |
 
 - **Methods:** most return `null` once the SDK accepts the command; SIP outcomes
-  arrive as events. These return a value: `requestMicrophonePermission`,
-  `getManagedCapabilities`, `getCalls`, `dialCall`, `createConference`,
-  `getConference`, `getConferenceStatistics` and `getAudioDevices`.
+  arrive as events. Those that return a value have a type other than
+  `Future<void>` in `LinphonePlatform`.
+- **Ended calls:** keep a call for `takeEndedCalls` before sending its `End` or
+  `Error` event, and return a list, never `null`.
 - **Conference presence:** `leaveConference` and `rejoinConference` take
   `conferenceId`. `getConference` returns `null` or a snapshot map with `id`,
   `state`, `joined` (bool) and `callIds`.

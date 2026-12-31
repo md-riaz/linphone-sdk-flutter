@@ -23,5 +23,10 @@ measured, never 0.
 Settings such as setAudioCodecs, setNatPolicy, setRingtone and setMicrophoneGain
 (not in 5.5.49-rc.4 or earlier) last until shutdown(); store and reapply them.
 After a conference, getConferenceAudioSummary shows its worst values and faults.
+With SipCapability.endedCalls (not in 5.5.49-rc.5 or earlier), takeEndedCalls
+returns each ended call once, from memory; store what the app needs.
+With SipCapability.recordingDirectory (not in 5.5.49-rc.5 or earlier),
+setRecordingDirectory only arms calls; pass SipCall.recordFilePath to
+startRecording.
 
 - [Machine-readable managed contract](doc/managed-contract.json) for capabilities and channel contracts. Apps should still use the typed Dart methods.

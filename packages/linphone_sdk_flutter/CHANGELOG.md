@@ -1,3 +1,19 @@
+## 5.5.49-rc.6
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add `setRecordingDirectory`, which gives every call without a recording path of
+  its own a new one, also when it is answered from the Android notification.
+  `SipCall.recordFilePath` reports it.
+- Add `takeEndedCalls`, which returns the last 100 ended calls from memory with
+  start time, duration and outcome. `SipCall` has `startedAt` and `duration`.
+- Add `displayName` and `registrationExpiry` to `register` and `addAccount`.
+- Add `setIncomingCallTimeout` for how long an incoming call rings.
+- Add `setCallMicrophoneMuted` and `SipCall.microphoneMuted` for one call.
+- Windows: recording paths can hold characters outside the system code page when
+  the folder has a short (8.3) name or the app uses the UTF-8 code page. Not yet
+  tried on Windows.
+
 ## 5.5.49-rc.5
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

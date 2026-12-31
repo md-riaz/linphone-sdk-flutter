@@ -1,3 +1,15 @@
+## 5.5.49-rc.6
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add `setRecordingDirectory`, which arms every call without a recording path of
+  its own, also from the Answer button of the notification.
+- Add `takeEndedCalls` and the start time and duration of calls.
+- Add a display name and a registration expiry for accounts.
+- Add `setIncomingCallTimeout` and `setCallMicrophoneMuted`.
+- Calls that end while no Flutter engine is attached are kept for the next one
+  when the foreground service runs.
+
 ## 5.5.49-rc.5
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

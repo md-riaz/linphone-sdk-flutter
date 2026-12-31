@@ -8,10 +8,35 @@ checks used production SIP services or credentials.
 | Target | Build or dependency check | SDK runtime / device check |
 |---|---|---|
 | Android | Pinned Maven AAR and Java/Dart bridge contracts checked; advanced arm64 smoke APK built and passed 16 KiB ZIP alignment | APK not installed; device Core, permissions, callbacks and two-way audio unverified |
-| iOS | 5.5.49 SwiftPM and device/simulator Mach-O exports checked; the rc.4 debug example built unsigned with Xcode 16.4 | Never signed, installed or run; Core, calls and audio unverified |
+| iOS | 5.5.49 SwiftPM and device/simulator Mach-O exports checked; the rc.6 debug example built unsigned with Xcode 16.4 | Never signed, installed or run; Core, calls and audio unverified |
 | Windows x64 | Official ZIP checksum verified; MSVC Flutter example built and bundled | RDP conference statistics show active Opus RTP on two legs and MSWebRTCAEC enabled; physical-device speech and echo outcome unverified |
-| macOS | 5.5.49 SwiftPM and both Mach-O architectures checked; the rc.4 debug example built with Xcode 16.4 on Apple silicon and Intel; supported floor 13 | Never run; Core, calls and audio unverified |
+| macOS | 5.5.49 SwiftPM and both Mach-O architectures checked; the rc.6 debug example built with Xcode 16.4 on Apple silicon and Intel; supported floor 13 | Never run; Core, calls and audio unverified |
 | Linux x64 | Standalone non-JNI 5.5.49 built from pinned upstream source for a limited local profile; Flutter x64 debug example built and bundled | Published RC passed isolated SIP Digest registration, incoming/outgoing calls, hangup, unregister and virtual audio via FFI. Flutter managed path also passed with the tested runner workaround; unmodified Flutter 3.50.3 runner aborts on dial. See below. |
+
+## Release candidate 6
+
+`5.5.49-rc.6` adds the recording directory, ended calls, account options, the
+incoming call timeout and per-call mute.
+
+- Linux: `verify_plugin.sh` passed twice, with 333 checks each time, against the
+  real SDK over loopback with virtual audio. It covers all the additions,
+  including mute by audio level through hold, answer and conference merge.
+  `verify_local_conference.sh` passed too. Attended transfer was not covered.
+- The gain check that failed now and then in release candidate 5 was a test
+  error. A gain change in a conference reopens the microphone, and the virtual
+  capture is silent for about two seconds; the check measured inside that gap.
+- iOS and macOS: the adapter code ran on Linux against the real SDK, with stubs
+  for Flutter and AVFoundation. This covered the additions on both.
+- Android: fixtures with fake SDK objects cover the additions, also for a call
+  that ends while no Flutter engine is attached. The method channel code was only
+  compiled. Nothing ran on a device or emulator.
+- Windows: the adapter was type-checked and built, but not run. This includes the
+  recording path conversion with its 8.3 fallback and the UTF-8 manifest advice.
+- A [native build run](https://github.com/md-riaz/linphone-sdk-flutter/actions/runs/52945285021)
+  built the debug example for Android arm64, Windows x64, iOS (unsigned), and
+  macOS on Apple silicon and Intel from the same code, before the version change.
+
+No phone, Mac, Windows PC, SIP provider, real microphone or speaker was used.
 
 ## Release candidate 5
 
@@ -27,7 +52,7 @@ accounts, and an Android foreground service.
   before the Flutter engine. That app was not used for calls.
 - One of these checks, the level heard after changing the microphone gain during
   a conference, failed in three runs during development and in none of 26 repeats
-  with extra measurements. The cause is unknown.
+  with extra measurements. The cause was found for release candidate 6.
 - iOS and macOS: the adapter code ran on Linux against the real SDK, with stubs
   for Flutter and AVFoundation. This covered accounts on both and the settings on
   macOS.

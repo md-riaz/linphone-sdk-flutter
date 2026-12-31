@@ -1,3 +1,16 @@
+## 5.5.49-rc.6
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add `setRecordingDirectory`, which arms every call without a recording path of
+  its own.
+- Add `takeEndedCalls` and the start time and duration of calls.
+- Add a display name and a registration expiry for accounts.
+- Add `setIncomingCallTimeout` and `setCallMicrophoneMuted`.
+- Convert recording paths to the system code page, and try the short (8.3) form
+  of the folder when a recording, ringtone or playback path does not fit. Not yet
+  tried on Windows.
+
 ## 5.5.49-rc.5
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

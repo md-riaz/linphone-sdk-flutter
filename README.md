@@ -12,7 +12,7 @@ the native SDK and its event loop.
 This is an unofficial, independent project. It is not affiliated with or
 endorsed by Belledonne Communications.
 
-> **Release candidate.** `5.5.49-rc.5` is for evaluation, not production. Linux
+> **Release candidate.** `5.5.49-rc.6` is for evaluation, not production. Linux
 > has completed SIP calls over loopback with virtual audio devices; `5.5.49-rc.4`
 > has completed a conference on Windows over remote desktop. No target has been
 > tested with real audio hardware, and nothing has run on a phone or Mac. See
@@ -23,7 +23,8 @@ endorsed by Belledonne Communications.
 - SIP registration over UDP, TCP or TLS (TLS is the default), with several
   accounts at once
 - Outgoing and incoming audio calls, up to eight at a time
-- Hold, resume, reject, microphone mute and DTMF
+- Hold, resume, reject, DTMF and microphone mute, also for one call
+- Ring timeout, and a list of ended calls with start time, duration and outcome
 - Blind and attended transfer
 - Local audio conference mixed on the device, which the local user can leave
   and rejoin
@@ -61,7 +62,7 @@ lists the checks and their evidence.
 ## Install
 
 ```sh
-flutter pub add linphone_sdk_flutter:5.5.49-rc.5
+flutter pub add linphone_sdk_flutter:5.5.49-rc.6
 ```
 
 Add only this package; Flutter selects the platform adapter. The packages do
@@ -138,8 +139,8 @@ shows raw SDK states and errors for testing.
 
 ## Limitations
 
-- Foreground use only: no push notifications, CallKit or other system call UI,
-  background service or background ringing.
+- No push notifications, CallKit or other system call UI. Only the optional
+  Android service works in the background.
 - Audio only. The managed API has no video, chat or presence.
 - One local conference at a time.
 - Without push, a phone app receives calls only while it runs, or on Android with
@@ -151,7 +152,7 @@ shows raw SDK states and errors for testing.
 - Calls in one conference need different remote SIP addresses.
 - A conference stays when one remote call is left. In `5.5.49-rc.3` and earlier,
   Android, iOS, macOS and Linux turn it back into a normal call.
-- Call history, credential storage and recording storage belong to your app. See
+- Stored call history, credential storage and recording storage belong to your app. See
   [what the plugin does and what your app does](packages/linphone_sdk_flutter/doc/MANAGED-API.md#what-the-plugin-does-and-what-your-app-does).
 
 ## Documentation
@@ -159,7 +160,7 @@ shows raw SDK states and errors for testing.
 - [Getting started](docs/GETTING-STARTED.md): setup by platform and troubleshooting
 - [Softphone guide](packages/linphone_sdk_flutter/doc/SOFTPHONE.md): calls, recording, transfer and conferences
 - [Managed API reference](packages/linphone_sdk_flutter/doc/MANAGED-API.md): methods, events and errors
-- [API documentation](https://pub.dev/documentation/linphone_sdk_flutter/5.5.49-rc.5/): generated Dart reference
+- [API documentation](https://pub.dev/documentation/linphone_sdk_flutter/5.5.49-rc.6/): generated Dart reference
 - [Expert SDK access](docs/NATIVE-API.md): raw C bindings and the Android Java API
 - [Versioning](docs/VERSIONING.md): how package versions follow the SDK version
 - [SDK provenance](docs/PROVENANCE.md): native sources and checksums
