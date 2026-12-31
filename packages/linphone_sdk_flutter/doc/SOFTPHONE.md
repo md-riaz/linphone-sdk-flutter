@@ -64,6 +64,9 @@ await sip.register(
 );
 ```
 
+When `SipCapability.accountOptions` is reported (not in `5.5.49-rc.5` or
+earlier), `register` also takes `displayName` and `registrationExpiry`.
+
 Use a disposable SIP account when developing. Signalling defaults to TLS;
 that does not by itself establish encrypted RTP media. Observe the actual
 registration outcome and do not disable certificate verification to fix a test.
@@ -95,6 +98,7 @@ data and handle null values. Render separate actions for each call:
 | Hold / resume a call | `holdCall(callId)` / `resumeCall(callId)` |
 | Send an in-call keypad tone | `sendDtmf(callId, SipDtmfTone.digit1)` |
 | Mute / unmute the local microphone | `setMicrophoneMuted(true/false)` |
+| Mute / unmute it for one call | `setCallMicrophoneMuted(callId, true/false)` |
 
 Use the ID-based methods only when
 `capabilities.contains(SipCapability.multiCall)`. Base enabled UI actions
@@ -105,6 +109,15 @@ error. Treat terminated and released calls as non-actionable. Keep the
 string. IDs are opaque, not shareable across processes or Core lifetimes,
 and not suitable for a call-history primary key. Don't infer a target from
 whichever call is first in a list.
+
+The per-call mute needs `SipCapability.callMicrophone` (not in `5.5.49-rc.5` or
+earlier). How it combines with `setMicrophoneMuted` differs on Linux; see
+[muting one call](MANAGED-API.md#muting-one-call).
+
+For a call log, use `takeEndedCalls()` when `SipCapability.endedCalls` is
+reported (not in `5.5.49-rc.5` or earlier). Call it when your app opens and on
+each `ended` or `failed` call event, and store what you want to keep:
+the plugin holds [ended calls](MANAGED-API.md#ended-calls) in memory only.
 
 ## 4. Add audio routes and do-not-disturb
 
@@ -146,6 +159,13 @@ final callId = await sip.dialCall(
 Future<void> start() => sip.startRecording(callId, recordingPath);
 Future<void> stop() => sip.stopRecording(callId);
 ```
+
+When `SipCapability.recordingDirectory` is reported (not in `5.5.49-rc.5` or
+earlier), you can instead call `setRecordingDirectory` once. Each later call
+without its own path, including one answered from the Android notification, is
+then armed with a new file name there. Read `SipCall.recordFilePath` from
+`getCalls()` and pass it to `startRecording`. See
+[recording directory](MANAGED-API.md#recording-directory).
 
 This section covers single calls. To record a conference mix, see
 [Record the conference](#record-the-conference).
@@ -333,7 +353,7 @@ Do not hold call IDs or native audio device IDs across a successful shutdown.
   controls and app-managed file browsing or playback.
 
 This guide does not supply a complete production app. Push/CallKit or
-background wake, local history, settings storage, file playback and release
+background wake, stored call history, settings storage, file playback and release
 signing need their own app integration. Unavailable managed operations
 must not be silently emulated with expert bindings. If you are replacing
 another SIP library, compare both in a test environment before moving

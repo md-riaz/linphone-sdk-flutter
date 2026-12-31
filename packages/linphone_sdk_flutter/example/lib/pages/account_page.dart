@@ -18,12 +18,13 @@ class _AccountPageState extends State<AccountPage> {
   final _user = TextEditingController();
   final _password = TextEditingController();
   final _authUser = TextEditingController();
+  final _displayName = TextEditingController();
   SipTransport _transport = SipTransport.tls;
   bool _showPassword = false;
 
   @override
   void dispose() {
-    for (final field in [_server, _user, _password, _authUser]) {
+    for (final field in [_server, _user, _password, _authUser, _displayName]) {
       field.dispose();
     }
     super.dispose();
@@ -37,6 +38,7 @@ class _AccountPageState extends State<AccountPage> {
       user: _user.text,
       password: _password.text,
       authUser: _authUser.text,
+      displayName: _displayName.text,
       transport: _transport,
     );
   }
@@ -120,6 +122,19 @@ class _AccountPageState extends State<AccountPage> {
                         prefixIcon: Icon(Icons.person_outline),
                       ),
                     ),
+                    if (widget.controller.supports(
+                      SipCapability.accountOptions,
+                    ))
+                      TextFormField(
+                        key: const Key('displayName'),
+                        controller: _displayName,
+                        enabled: !waiting,
+                        textInputAction: TextInputAction.next,
+                        decoration: const InputDecoration(
+                          labelText: 'Display name (optional)',
+                          prefixIcon: Icon(Icons.badge_outlined),
+                        ),
+                      ),
                     TextFormField(
                       key: const Key('password'),
                       controller: _password,

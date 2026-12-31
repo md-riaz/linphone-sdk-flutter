@@ -74,6 +74,24 @@ The adapter implements and reports the managed capabilities except
   conference recording.
 - TLS protects signalling, not media.
 
+5.5.49-rc.5 and earlier do not have these:
+
+- `setRecordingDirectory` arms every call that is dialed or answered without a
+  path of its own, also by the Answer button of the notification. Nothing is
+  recorded until `startRecording` with `SipCall.recordFilePath`. A directory
+  that became unusable leaves the call unarmed. The path is in canonical form,
+  so it can differ in spelling from the directory that was passed.
+- `takeEndedCalls` returns the last 100 ended calls, each once. They are kept
+  in memory until taken or `shutdown()`; with the foreground service they wait
+  for the next Flutter engine.
+- `register` and `addAccount` take a display name and a registration expiry.
+- `setIncomingCallTimeout` sets how long a call rings unanswered. The SDK waits
+  45 seconds by default and then answers 486 Busy Here.
+- `setCallMicrophoneMuted` mutes one call that is not in the conference; hold
+  and resume keep it. The other side hears you only when neither this nor
+  `setMicrophoneMuted` mutes. A call that joins the conference loses its own
+  mute.
+
 There is no video, push or system call (Telecom) integration. Calls reach a
 closed app only with the foreground service below.
 
@@ -82,11 +100,13 @@ closed app only with the foreground service below.
 With `startForegroundService()`, the SIP Core, accounts and calls outlive the
 Flutter engine: the activity can be closed and the app swiped away. The next
 Flutter engine that uses the plugin takes the session over; `getAccounts`,
-`getCalls` and the events show its state. A call that ended meanwhile is not
-reported, and neither are mute and do-not-disturb: an app that shows them keeps
-them itself, as the example does. `stopForegroundService()` or `shutdown()`
-stops the service; without a Flutter engine the Core then closes. Nothing is
-stored, and Android does not restart the service after it killed the process.
+`getCalls` and the events show its state. A call that ended meanwhile sends no
+event; `takeEndedCalls` returns it. `setMicrophoneMuted` and do-not-disturb are
+not reported: an app that shows them keeps them itself, as the example does.
+`stopForegroundService()` or `shutdown()` stops the service; without a Flutter
+engine the Core then closes, and ended calls that were not taken are lost.
+Nothing is stored, and Android does not restart the service after it killed the
+process.
 
 **This has not been run on a device.** It compiles, the example APK builds, and
 the service's decisions are tested on the JVM.
@@ -145,7 +165,8 @@ A quiet notification shows that the service runs; during a call it shows the
 caller and Hang up. An incoming call gets a high-importance notification with
 Answer and Decline, unless the app is in the foreground or do-not-disturb
 rejects the call. Answer opens the app and answers there; without the microphone
-permission the call keeps ringing in the app. The channels have no
+permission the call keeps ringing in the app. With a recording directory set,
+the answered call is armed. The channels have no
 sound because the SDK rings. The incoming-call notification vibrates until the
 call is answered or ends, unless the user's settings prevent it.
 

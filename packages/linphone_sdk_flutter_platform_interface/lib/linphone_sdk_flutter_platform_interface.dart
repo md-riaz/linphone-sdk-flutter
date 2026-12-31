@@ -97,6 +97,8 @@ abstract class LinphonePlatform extends PlatformInterface {
     required String username,
     required String password,
     required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
   }) => throw UnimplementedError('register');
   Future<void> unregister() => throw UnimplementedError('unregister');
   Future<SipAccountId> addAccount({
@@ -105,6 +107,8 @@ abstract class LinphonePlatform extends PlatformInterface {
     required String username,
     required String password,
     required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
   }) => throw UnimplementedError('addAccount');
   Future<void> removeAccount(SipAccountId accountId) =>
       throw UnimplementedError('removeAccount');
@@ -238,6 +242,14 @@ abstract class LinphonePlatform extends PlatformInterface {
       throw UnimplementedError('canUseFullScreenIntent');
   Future<void> openFullScreenIntentSettings() =>
       throw UnimplementedError('openFullScreenIntentSettings');
+  Future<void> setRecordingDirectory(String? directoryPath) =>
+      throw UnimplementedError('setRecordingDirectory');
+  Future<List<SipEndedCall>> takeEndedCalls() =>
+      throw UnimplementedError('takeEndedCalls');
+  Future<void> setIncomingCallTimeout(Duration timeout) =>
+      throw UnimplementedError('setIncomingCallTimeout');
+  Future<void> setCallMicrophoneMuted(SipCallId callId, bool muted) =>
+      throw UnimplementedError('setCallMicrophoneMuted');
 }
 
 /// Method/event channel shared by all officially endorsed native adapters.
@@ -299,12 +311,15 @@ final class MethodChannelLinphone extends LinphonePlatform {
     required String username,
     required String password,
     required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
   }) => _methods.invokeMethod<void>('register', {
     'identity': identity,
     'registrar': registrar,
     'username': username,
     'password': password,
     'transport': transport.name,
+    ..._accountOptions(displayName, registrationExpiry),
   });
   @override
   Future<void> unregister() => _methods.invokeMethod<void>('unregister');
@@ -315,6 +330,8 @@ final class MethodChannelLinphone extends LinphonePlatform {
     required String username,
     required String password,
     required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
   }) async => SipAccountId(
     await _id('addAccount', {
       'identity': identity,
@@ -322,6 +339,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
       'username': username,
       'password': password,
       'transport': transport.name,
+      ..._accountOptions(displayName, registrationExpiry),
     }),
   );
   @override
@@ -354,6 +372,15 @@ final class MethodChannelLinphone extends LinphonePlatform {
       await _methods.invokeMethod<bool>('requestMicrophonePermission') ?? false;
   @override
   Future<void> shutdown() => _methods.invokeMethod<void>('shutdown');
+
+  static Map<String, Object?> _accountOptions(
+    String? displayName,
+    Duration? registrationExpiry,
+  ) => {
+    if (displayName != null) 'displayName': displayName,
+    if (registrationExpiry != null)
+      'expirySeconds': registrationExpiry.inSeconds,
+  };
 
   static String _text(Object? value, String field) {
     if (value is! String || value.isEmpty) {
@@ -445,6 +472,33 @@ final class MethodChannelLinphone extends LinphonePlatform {
     );
   }
 
+  static SipCallDirection _direction(Object? value) => switch (value) {
+    'incoming' => SipCallDirection.incoming,
+    'outgoing' => SipCallDirection.outgoing,
+    _ => SipCallDirection.unknown,
+  };
+
+  static DateTime? _optionalTime(Object? value, String field) {
+    final millis = _optionalInt(value, field);
+    return millis == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(millis, isUtc: true);
+  }
+
+  static Duration? _optionalMillis(Object? value, String field) {
+    final millis = _optionalInt(value, field);
+    return millis == null ? null : Duration(milliseconds: millis);
+  }
+
+  static SipRecordingPath? _optionalPath(Object? value, String field) {
+    if (value == null) return null;
+    try {
+      return SipRecordingPath(_text(value, field));
+    } on ArgumentError {
+      throw FormatException('Invalid native SDK field: $field.');
+    }
+  }
+
   static bool? _optionalFlag(Object? value, String field) =>
       value == null ? null : _flag(value, field);
 
@@ -534,15 +588,10 @@ final class MethodChannelLinphone extends LinphonePlatform {
   Future<List<SipCall>> getCalls() async => List.unmodifiable(
     (await _list('getCalls')).map((value) {
       final call = _object(value);
-      final direction = switch (call['direction']) {
-        'incoming' => SipCallDirection.incoming,
-        'outgoing' => SipCallDirection.outgoing,
-        _ => SipCallDirection.unknown,
-      };
       return SipCall(
         id: SipCallId(_text(call['id'], 'id')),
         state: _text(call['state'], 'state'),
-        direction: direction,
+        direction: _direction(call['direction']),
         remoteUri: _remoteUri(call['remoteUri']),
         remoteDisplayName: _optionalIdentity(
           call['remoteDisplayName'],
@@ -558,6 +607,13 @@ final class MethodChannelLinphone extends LinphonePlatform {
           call['accountId'],
           'accountId',
           SipAccountId.new,
+        ),
+        recordFilePath: _optionalPath(call['recordFilePath'], 'recordFilePath'),
+        startedAt: _optionalTime(call['startedAtMs'], 'startedAtMs'),
+        duration: _optionalMillis(call['durationMs'], 'durationMs'),
+        microphoneMuted: _optionalFlag(
+          call['microphoneMuted'],
+          'microphoneMuted',
         ),
       );
     }),
@@ -865,4 +921,48 @@ final class MethodChannelLinphone extends LinphonePlatform {
   @override
   Future<void> openFullScreenIntentSettings() =>
       _methods.invokeMethod<void>('openFullScreenIntentSettings');
+  @override
+  Future<void> setRecordingDirectory(String? directoryPath) =>
+      _methods.invokeMethod<void>('setRecordingDirectory', {
+        if (directoryPath != null) 'directoryPath': directoryPath,
+      });
+  @override
+  Future<List<SipEndedCall>> takeEndedCalls() async => List.unmodifiable(
+    (await _list('takeEndedCalls')).map((value) {
+      final call = _object(value);
+      final outcome = _optionalText(call['outcome'], 'outcome');
+      return SipEndedCall(
+        id: SipCallId(_text(call['id'], 'id')),
+        direction: _direction(call['direction']),
+        remoteUri: _remoteUri(call['remoteUri']),
+        remoteDisplayName: _optionalIdentity(
+          call['remoteDisplayName'],
+          'remoteDisplayName',
+        ),
+        accountId: _optionalId(
+          call['accountId'],
+          'accountId',
+          SipAccountId.new,
+        ),
+        startedAt: DateTime.fromMillisecondsSinceEpoch(
+          _int(call['startedAtMs'], 'startedAtMs'),
+          isUtc: true,
+        ),
+        duration: Duration(
+          milliseconds: _int(call['durationMs'], 'durationMs'),
+        ),
+        outcome: outcome == null ? null : SipCallOutcome.fromNative(outcome),
+        result: _optionalResult(call['result']),
+        recordFilePath: _optionalPath(call['recordFilePath'], 'recordFilePath'),
+      );
+    }),
+  );
+  @override
+  Future<void> setIncomingCallTimeout(Duration timeout) =>
+      _methods.invokeMethod<void>('setIncomingCallTimeout', {
+        'seconds': timeout.inSeconds,
+      });
+  @override
+  Future<void> setCallMicrophoneMuted(SipCallId callId, bool muted) =>
+      _call('setCallMicrophoneMuted', callId, {'muted': muted});
 }

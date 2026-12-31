@@ -50,6 +50,15 @@ class FakeSip {
   bool conferenceRecording = true;
   bool _recordingMix = false;
 
+  /// True imitates an adapter with `endedCalls`.
+  bool keepsEndedCalls = false;
+
+  /// What `takeEndedCalls` returns next.
+  final ended = <Map<String, Object?>>[];
+
+  /// True imitates an adapter with `accountOptions`.
+  bool accountOptions = false;
+
   /// False imitates an adapter without `conferenceStatistics`.
   bool conferenceStatistics = true;
 
@@ -82,12 +91,32 @@ class FakeSip {
   Future<void> setState(String id, String state) async {
     final call = calls[id]!..['state'] = state;
     final event = {...call, 'kind': 'call', 'callId': id};
-    final ended = const {'End', 'Error'}.contains(state);
-    if (ended) calls.remove(id);
+    final over = const {'End', 'Error'}.contains(state);
+    if (over) {
+      calls.remove(id);
+      // The adapters keep the entry before they send the event.
+      if (keepsEndedCalls) ended.add(endedCall(id, call));
+    }
     await emit(event);
     // A conference stays with one member and ends with the last one.
-    if (ended && call['conferenceId'] != null) await _conferenceChanged();
+    if (over && call['conferenceId'] != null) await _conferenceChanged();
   }
+
+  /// An entry of `takeEndedCalls` for [call].
+  Map<String, Object?> endedCall(
+    String id,
+    Map<String, Object?> call, {
+    int durationMs = 0,
+    String? outcome,
+  }) => {
+    'id': id,
+    'direction': call['direction'],
+    'remoteUri': ?call['remoteUri'],
+    'remoteDisplayName': ?call['remoteDisplayName'],
+    'startedAtMs': DateTime.utc(2026, 1, 2, 3, 4).millisecondsSinceEpoch,
+    'durationMs': durationMs,
+    'outcome': ?outcome,
+  };
 
   List<String> get _members => [
     for (final entry in calls.entries)
@@ -169,6 +198,8 @@ class FakeSip {
           if (conferenceRecording) 'conferenceRecording',
           if (conferenceStatistics) 'conferenceStatistics',
           if (foregroundService) 'foregroundService',
+          if (keepsEndedCalls) 'endedCalls',
+          if (accountOptions) 'accountOptions',
         ];
       case 'startForegroundService':
         serviceRunning = true;
@@ -178,6 +209,10 @@ class FakeSip {
         return serviceRunning;
       case 'requestNotificationPermission':
         return true;
+      case 'takeEndedCalls':
+        final taken = [...ended];
+        ended.clear();
+        return taken;
       case 'getAccounts':
         return accounts;
       case 'register':

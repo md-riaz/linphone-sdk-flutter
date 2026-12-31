@@ -143,6 +143,12 @@ inline bool HasWavExtension(std::string_view path) {
   return extension == ".wav";
 }
 
+// The SDK's WAV writer takes the first ".wav" anywhere in a path for its
+// extension, so it cannot write into a directory with that in its path.
+inline bool CanHoldRecordings(std::string_view directory) {
+  return directory.find(".wav") == std::string_view::npos;
+}
+
 // The SDK's file player reads every WAV file as 16-bit PCM, so anything else
 // would be loud noise. It accepts only a leading `fmt ` chunk and looks at no
 // more than 30 chunks. Returns the sample rate.

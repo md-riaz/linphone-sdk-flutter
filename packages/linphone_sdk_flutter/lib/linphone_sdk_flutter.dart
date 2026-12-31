@@ -27,6 +27,7 @@ export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_pla
         SipResult,
         SipRegistrationPhase,
         SipDtmfTone,
+        SipEndedCall,
         SipRecordingPath,
         SipCall,
         SipCallDirection,
@@ -61,13 +62,23 @@ final class LinphoneSdk {
   ///
   /// `username` is the Digest login, which may differ from the identity URI user.
   /// The same identity cannot also be added by [addAccount].
+  ///
+  /// [displayName] is sent as the display name of the From address; it is
+  /// trimmed, and empty means none. [identity] is a plain SIP URI without one.
+  /// [registrationExpiry] is the lifetime to ask the registrar for, in whole
+  /// seconds; the registrar may answer with another. Without it the SDK default
+  /// applies. Both need [SipCapability.accountOptions].
   Future<void> register({
     required String identity,
     required String registrar,
     required String username,
     required String password,
     SipTransport transport = SipTransport.tls,
+    String? displayName,
+    Duration? registrationExpiry,
   }) async {
+    final name = _displayName(displayName);
+    _requireExpiry(registrationExpiry);
     final platform = _managedPlatform();
     linphoneSdkMode.claimManaged();
     await platform.register(
@@ -76,6 +87,8 @@ final class LinphoneSdk {
       username: username,
       password: password,
       transport: transport,
+      displayName: name,
+      registrationExpiry: registrationExpiry,
     );
   }
 
@@ -95,7 +108,11 @@ final class LinphoneSdk {
     required String username,
     required String password,
     SipTransport transport = SipTransport.tls,
+    String? displayName,
+    Duration? registrationExpiry,
   }) async {
+    final name = _displayName(displayName);
+    _requireExpiry(registrationExpiry);
     final platform = _managedPlatform();
     linphoneSdkMode.claimManaged();
     return platform.addAccount(
@@ -104,6 +121,8 @@ final class LinphoneSdk {
       username: username,
       password: password,
       transport: transport,
+      displayName: name,
+      registrationExpiry: registrationExpiry,
     );
   }
 
@@ -552,12 +571,92 @@ final class LinphoneSdk {
   Future<void> openFullScreenIntentSettings() =>
       _usingManaged((platform) => platform.openFullScreenIntentSettings());
 
+  /// Arms every later call that has no path of its own with a new WAV file
+  /// name in [directoryPath]; null turns this off.
+  ///
+  /// The directory must be absolute, exist and be writable, and its path must
+  /// not contain `.wav`. It only arms: nothing is recorded, and no file is
+  /// created, before [startRecording] with the call's
+  /// [SipCall.recordFilePath]. A call is never failed because of the directory:
+  /// if it is unusable then, the call is not armed. Lasts until [shutdown].
+  /// Requires [SipCapability.recordingDirectory].
+  Future<void> setRecordingDirectory(String? directoryPath) =>
+      _configuring((platform) {
+        if (directoryPath != null &&
+            (directoryPath.contains('.wav') || !_isAbsolute(directoryPath))) {
+          throw ArgumentError('Use an absolute directory without ".wav".');
+        }
+        return platform.setRecordingDirectory(directoryPath);
+      });
+
+  /// Returns the calls that ended since the last take, oldest first, and
+  /// forgets them.
+  ///
+  /// The adapter holds the last 100 in memory until they are taken or
+  /// [shutdown]; nothing is written to disk. A call is there before its
+  /// [SipCallPhase.ended] or [SipCallPhase.failed] event is sent. Calls that
+  /// this API never showed, such as those declined by do not disturb, are not
+  /// included. It does not start the Core. Requires [SipCapability.endedCalls].
+  Future<List<SipEndedCall>> takeEndedCalls() =>
+      _usingManaged((platform) => platform.takeEndedCalls());
+
+  /// How long an incoming call may ring before the SDK declines it, in whole
+  /// seconds. Lasts until [shutdown]. Requires
+  /// [SipCapability.incomingCallTimeout].
+  ///
+  /// The caller gets 486 Busy Here and the call ends as
+  /// [SipCallOutcome.missed]. The SDK checks about once a second and only past
+  /// the timeout, so allow a second or so more. Its default is 30 seconds, and
+  /// 45 on Android and iOS.
+  Future<void> setIncomingCallTimeout(Duration timeout) =>
+      _configuring((platform) {
+        _requireSeconds(timeout, 'timeout');
+        return platform.setIncomingCallTimeout(timeout);
+      });
+
+  /// Mutes or unmutes the local microphone for one live call, also while it is
+  /// held. Requires [SipCapability.callMicrophone].
+  ///
+  /// [setMicrophoneMuted] is separate: the other side hears you only when
+  /// neither mutes. On Linux, though, [setMicrophoneMuted] sets this same flag
+  /// on the current call. A call in the local conference is refused; use
+  /// [setConferenceMicrophoneMuted]. Merging a muted call into the conference
+  /// clears its flag.
+  Future<void> setCallMicrophoneMuted(SipCallId callId, bool muted) =>
+      _withCall(
+        callId,
+        (platform) => platform.setCallMicrophoneMuted(callId, muted),
+      );
+
   static void _requireWav(String filePath) {
-    if (filePath.contains('\u0000') ||
-        !filePath.toLowerCase().endsWith('.wav') ||
-        !(filePath.startsWith('/') ||
-            RegExp(r'^[A-Za-z]:[\\/]').hasMatch(filePath))) {
+    if (!filePath.toLowerCase().endsWith('.wav') || !_isAbsolute(filePath)) {
       throw ArgumentError('Use an absolute .wav path.');
+    }
+  }
+
+  static bool _isAbsolute(String path) =>
+      !path.contains('\u0000') &&
+      (path.startsWith('/') || RegExp(r'^[A-Za-z]:[\\/]').hasMatch(path));
+
+  static String? _displayName(String? value) {
+    if (value == null) return null;
+    if (value.contains(RegExp(r'[\x00-\x1F\x7F-\x9F]'))) {
+      throw ArgumentError('The display name cannot hold control characters.');
+    }
+    final name = value.trim();
+    return name.isEmpty ? null : name;
+  }
+
+  static void _requireExpiry(Duration? value) {
+    if (value != null) _requireSeconds(value, 'registrationExpiry');
+  }
+
+  /// The native SDK takes a positive 32-bit number of seconds.
+  static void _requireSeconds(Duration value, String parameter) {
+    if (value < const Duration(seconds: 1) ||
+        value.inSeconds > 0x7FFFFFFF ||
+        value != Duration(seconds: value.inSeconds)) {
+      throw ArgumentError('$parameter must be whole seconds, at least 1.');
     }
   }
 

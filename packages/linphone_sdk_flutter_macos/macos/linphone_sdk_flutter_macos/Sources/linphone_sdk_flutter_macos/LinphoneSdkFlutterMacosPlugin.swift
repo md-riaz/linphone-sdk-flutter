@@ -35,6 +35,7 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
                 result(try AppleNativeSdk.prepare(for: self))
                 return
             case "register", "addAccount":
+                let options = try ManagedAccountOptions(arguments)
                 try AppleNativeSdk.claimLegacy(for: self)
                 let isRegisterAccount = call.method == "register"
                 let id = try engine.register(
@@ -43,7 +44,8 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
                     username: try requiredString("username", in: arguments),
                     password: try requiredString("password", in: arguments, trim: false),
                     transport: try requiredString("transport", in: arguments),
-                    isRegisterAccount: isRegisterAccount
+                    isRegisterAccount: isRegisterAccount,
+                    options: options
                 )
                 result(isRegisterAccount ? nil : id)
                 return
@@ -244,7 +246,7 @@ private final class SipEngine {
 
     func register(
         identity: String, registrar: String, username: String, password: String, transport: String,
-        isRegisterAccount: Bool
+        isRegisterAccount: Bool, options: ManagedAccountOptions
     ) throws -> String {
         guard shutdownDeadline == nil else {
             throw SipFailure("SHUTDOWN_PENDING", "Wait for the SIP engine to finish shutting down.")
@@ -281,6 +283,7 @@ private final class SipEngine {
 
         let core = try startCore()
         let params = try core.createAccountParams()
+        try options.apply(identity: identityAddress, params: params)
         try params.setIdentityaddress(newValue: identityAddress)
         try params.setServeraddress(newValue: registrarAddress)
         params.transport = transportType
@@ -385,11 +388,14 @@ private final class SipEngine {
         }
         let params = try audioCallParams(core: core, call: nil)
         params.account = entry.account
-        params.recordFile = recordPath
+        let path = controls.recordFile(recordPath)
+        params.recordFile = path
         core.micEnabled = true
+        controls.restoreMutes(core)
         guard let call = core.inviteAddressWithParams(addr: address, params: params) else {
             throw SipFailure("SDK_REJECTED", "Liblinphone did not create the call.")
         }
+        controls.armed(call, path)
         return call
     }
 
@@ -408,9 +414,12 @@ private final class SipEngine {
             throw SipFailure("CALL_NOT_RINGING", "There is no incoming call to answer.")
         }
         let params = try audioCallParams(core: core, call: call)
-        params.recordFile = recordPath
+        let path = controls.recordFile(recordPath)
+        params.recordFile = path
         core.micEnabled = true
+        controls.restoreMutes(core)
         try call.acceptWithParams(params: params)
+        controls.armed(call, path)
     }
 
     func hangUp() throws {
@@ -425,10 +434,13 @@ private final class SipEngine {
             throw SipFailure("NO_CALL", "There is no active call to mute.")
         }
         core.micEnabled = !muted
+        controls.restoreMutes(core)
     }
 
     func shutdown(completion: @escaping FlutterResult) {
         guard let core else {
+            // It can be set without a Core and lasts until shutdown.
+            controls.recordingDirectory = nil
             completion(nil)
             return
         }

@@ -86,6 +86,7 @@ public final class VerifyManagedSipEngine {
     private boolean mixerMuted;
     private boolean micEnabled = true;
     private float micGain;
+    private int incomingTimeout;
     private String ring;
     private String userAgent;
     private String nat;
@@ -148,6 +149,9 @@ public final class VerifyManagedSipEngine {
         verifyCallDetails(firstId);
         verifySettings();
         verifyRingtoneAndPlayback();
+        verifyCallMicrophone(firstId, secondId);
+        verifyRecordingDirectory(firstId);
+        verifyEndedCalls(firstId);
 
         engine.setDoNotDisturb(true);
         check(ringingDisabled, "DND disables ringing only on managed Core");
@@ -758,6 +762,174 @@ public final class VerifyManagedSipEngine {
         incoming.reason = null;
     }
 
+    private void verifyCallMicrophone(String firstId, String secondId) {
+        first.state = Call.State.StreamsRunning;
+        second.state = Call.State.Paused;
+        engine.setCallMicrophoneMuted(secondId, true);
+        check(second.muted && !first.muted && micEnabled, "one held call only");
+        check(Boolean.TRUE.equals(rowOf(secondId).get("microphoneMuted"))
+                && Boolean.FALSE.equals(rowOf(firstId).get("microphoneMuted")), "own flag in the rows");
+        // The SDK forgets the mute of a call without a stream when it re-applies the Core switch.
+        second.muted = false;
+        engine.mute(true);
+        check(second.muted && !micEnabled, "Core mute keeps the call mute");
+        second.muted = false;
+        engine.mute(false);
+        check(second.muted && !first.muted && micEnabled, "Core unmute does not open a muted call");
+        second.muted = false;
+        engine.setMicrophoneGain(0);
+        check(second.muted, "gain keeps the call mute");
+        engine.resumeCall(secondId);
+        second.muted = false;
+        engine.syncConference();
+        engine.setCallMicrophoneMuted(secondId, false);
+        check(!second.muted && Boolean.FALSE.equals(rowOf(secondId).get("microphoneMuted")), "unmuted");
+        second.state = Call.State.Paused;
+
+        engine.setCallMicrophoneMuted(firstId, true);
+        String id = engine.createConference(List.of(firstId, secondId));
+        check(!first.muted && Boolean.FALSE.equals(rowOf(firstId).get("microphoneMuted")),
+                "merging clears the call mute");
+        expectFailure("INVALID_CALL_STATE", () -> engine.setCallMicrophoneMuted(firstId, true));
+        engine.endConference(id);
+        members.clear();
+        try {
+            terminated((CoreListenerStub) field("nativeListener").get(engine));
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+        expectFailure("NO_CALL", () -> engine.setCallMicrophoneMuted("stale", true));
+
+        // Muted while ringing: the answer must not open the microphone.
+        String ringing = idOfState("IncomingReceived");
+        engine.setCallMicrophoneMuted(ringing, true);
+        check(((Long) rowOf(ringing).get("durationMs")) == 0L, "no connected time before the answer");
+        engine.answerCall(ringing, null);
+        check(!incoming.micOpenOnAccept && incoming.muted, "answered muted");
+        check(((Long) rowOf(ringing).get("durationMs")) == 7000L
+                && ((Long) rowOf(ringing).get("startedAtMs")) == 1700000000000L, "times of a running call");
+        engine.setCallMicrophoneMuted(ringing, false);
+        incoming.micOpenOnAccept = true;
+        incoming.state = Call.State.IncomingReceived;
+
+        engine.setIncomingCallTimeout(20);
+        check(incomingTimeout == 20, "incoming call timeout");
+        for (long invalid : new long[]{0, -1, 1L + Integer.MAX_VALUE}) {
+            expectFailure("INVALID_ARGUMENT", () -> engine.setIncomingCallTimeout(invalid));
+        }
+        check(incomingTimeout == 20, "an invalid timeout changes nothing");
+    }
+
+    private void verifyRecordingDirectory(String firstId) throws Exception {
+        Path folder = Files.createTempDirectory("linphone-armed-").toRealPath();
+        Path wavNamed = Files.createDirectory(folder.resolve("x.wav"));
+        try {
+            for (String invalid : new String[]{"relative", folder.resolve("missing").toString(),
+                    wavNamed.toString(), folder + "\0"}) {
+                expectFailure("RECORDING_PATH", () -> engine.setRecordingDirectory(invalid));
+            }
+            String ringing = idOfState("IncomingReceived");
+            engine.answerCall(ringing, null);
+            check(!rowOf(ringing).containsKey("recordFilePath"), "nothing is armed without a directory");
+            incoming.state = Call.State.IncomingReceived;
+
+            engine.setRecordingDirectory(folder.toString());
+            // What SipHost.answerCall, the notification's Answer, calls.
+            engine.answerCall(ringing, null);
+            String armed = (String) rowOf(ringing).get("recordFilePath");
+            check(armed != null && armed.equals(incoming.recordPath)
+                    && armed.startsWith(folder + "/call-") && armed.endsWith(".wav"), "armed: " + armed);
+            check(!Files.exists(Path.of(armed)), "arming creates no file");
+            incoming.state = Call.State.IncomingReceived;
+            engine.answerCall(ringing, null);
+            check(!armed.equals(rowOf(ringing).get("recordFilePath")), "a new name each time");
+            incoming.state = Call.State.IncomingReceived;
+            String explicit = folder.resolve("chosen.wav").toString();
+            engine.answerCall(ringing, explicit);
+            check(explicit.equals(rowOf(ringing).get("recordFilePath")), "an explicit path wins");
+            incoming.state = Call.State.IncomingReceived;
+
+            engine.setRecordingDirectory(null);
+            incoming.recordPath = null;
+            engine.answerCall(ringing, null);
+            check(incoming.recordPath == null, "turned off");
+            incoming.state = Call.State.IncomingReceived;
+
+            // A directory that is gone when the call is answered does not fail the call.
+            Path gone = Files.createDirectory(folder.resolve("gone"));
+            engine.setRecordingDirectory(gone.toString());
+            Files.delete(gone);
+            engine.answerCall(ringing, null);
+            check(incoming.state == Call.State.StreamsRunning && incoming.recordPath == null,
+                    "answered unarmed");
+            incoming.state = Call.State.IncomingReceived;
+            engine.setRecordingDirectory(null);
+        } finally {
+            Files.deleteIfExists(wavNamed);
+            Files.deleteIfExists(folder);
+        }
+    }
+
+    private void verifyEndedCalls(String firstId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        // The call details check reported this call as End and then as Error.
+        check(engine.takeEndedCalls().size() == 2, "kept from the earlier check");
+        check(engine.takeEndedCalls().isEmpty(), "each call once");
+
+        first.state = Call.State.StreamsRunning;
+        first.recordPath = null;
+        Path folder = Files.createTempDirectory("linphone-ended-").toRealPath();
+        Path file = folder.resolve("ended.wav");
+        try {
+            first.recordPath = file.toString();
+            engine.startRecording(firstId, file.toString());
+            engine.stopRecording(firstId);
+            first.state = Call.State.End;
+            first.error = error(486, Reason.Busy, 0);
+            listener.onCallStateChanged(core, first.call, Call.State.End, "");
+            List<Map<String, Object>> ended = engine.takeEndedCalls();
+            check(ended.equals(List.of(Map.of("id", firstId, "direction", "outgoing",
+                    "startedAtMs", 1700000000000L, "durationMs", 7000L, "outcome", "DeclinedElsewhere",
+                    "result", Map.of("sipCode", 486, "reason", "Busy"),
+                    "recordFilePath", file.toString()))), "ended call: " + ended);
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(folder);
+        }
+
+        for (int i = 0; i < 101; i++) {
+            first.duration = i;
+            listener.onCallStateChanged(core, first.call, Call.State.Error, "");
+        }
+        List<Map<String, Object>> last = engine.takeEndedCalls();
+        check(last.size() == 100 && ((Long) last.get(0).get("durationMs")) == 1000L,
+                "the last hundred, oldest first");
+        first.duration = 7;
+
+        @SuppressWarnings("unchecked")
+        Set<Long> hidden = (Set<Long>) field("dndCalls").get(engine);
+        hidden.add(first.pointer);
+        listener.onCallStateChanged(core, first.call, Call.State.End, "");
+        check(engine.takeEndedCalls().isEmpty(), "a do-not-disturb call is not kept");
+        hidden.clear();
+        first.error = null;
+        first.state = Call.State.StreamsRunning;
+    }
+
+    private String idOfState(String state) {
+        for (Map<String, Object> info : engine.getCalls()) {
+            if (state.equals(info.get("state"))) return (String) info.get("id");
+        }
+        throw new AssertionError("No call " + state);
+    }
+
+    private Map<String, Object> rowOf(String id) {
+        for (Map<String, Object> info : engine.getCalls()) {
+            if (id.equals(info.get("id"))) return info;
+        }
+        throw new AssertionError("No call " + id);
+    }
+
     private Map<?, ?> detailsOf(String id) {
         for (Map<String, Object> info : engine.getCalls()) {
             if (id.equals(info.get("id"))) return (Map<?, ?>) info.get("details");
@@ -1014,6 +1186,8 @@ public final class VerifyManagedSipEngine {
             case "isMediaFilterSupported": return webRtcAvailable && "MSWebRTCAEC".equals(a[0]);
             case "setEchoCancellerFilterName": echoFilter = (String) a[0]; return null;
             case "createConferenceParams": return conferenceParams;
+            case "createCallParams": return fakeOf((Call) a[0]).params;
+            case "setIncTimeout": incomingTimeout = (Integer) a[0]; return null;
             case "createConferenceWithParams":
                 created++;
                 members.clear();
@@ -1057,6 +1231,13 @@ public final class VerifyManagedSipEngine {
             case "disableCallRinging": ringingDisabled = (Boolean) a[0]; return null;
             default: throw new AssertionError("Unexpected Core: " + m);
         }
+    }
+
+    private FakeCall fakeOf(Call call) {
+        for (FakeCall fake : new FakeCall[]{first, second, incoming, third}) {
+            if (fake.call == call) return fake;
+        }
+        throw new AssertionError("Unknown call");
     }
 
     private List<FakeCall> legs() {
@@ -1143,6 +1324,8 @@ public final class VerifyManagedSipEngine {
         MediaDirection remoteDirection;
         Call.State transfer = Call.State.Idle;
         ErrorInfo error;
+        boolean micOpenOnAccept = true;
+        int duration = 7;
         final CallParams params = proxy(CallParams.class, (o, m, a) -> {
             if ("getRecordFile".equals(m.getName())) return recordPath;
             if ("isRecording".equals(m.getName())) return recording;
@@ -1150,6 +1333,9 @@ public final class VerifyManagedSipEngine {
             if ("isAudioEnabled".equals(m.getName())) return true;
             if ("getAudioDirection".equals(m.getName())) return remoteDirection;
             if ("getAccount".equals(m.getName())) return null;
+            if ("setRecordFile".equals(m.getName())) { recordPath = (String) a[0]; return null; }
+            if ("setAudioEnabled".equals(m.getName()) || "setVideoEnabled".equals(m.getName())) return null;
+            if ("setMicEnabled".equals(m.getName())) { micOpenOnAccept = (Boolean) a[0]; return null; }
             throw new AssertionError("Unexpected CallParams: " + m);
         });
         final Call call = proxy(Call.class, (o, m, a) -> invoke(o, m, a));
@@ -1165,6 +1351,8 @@ public final class VerifyManagedSipEngine {
                 case "getRemoteAddress": return remote;
                 case "getConference": return members.contains(call) ? mixer : null;
                 case "getAudioStats": return stats;
+                case "getDuration": return duration;
+                case "acceptWithParams": state = Call.State.StreamsRunning; return 0;
                 case "getMicrophoneMuted": return muted;
                 case "setMicrophoneMuted": muted = (Boolean) a[0]; return null;
                 case "getRemoteParams": return remoteDirection == null ? null : params;
@@ -1172,6 +1360,8 @@ public final class VerifyManagedSipEngine {
                 case "getErrorInfo": return error;
                 case "getCallLog": return proxy(CallLog.class, (p, method, args) -> {
                     if ("getStatus".equals(method.getName())) return Call.Status.DeclinedElsewhere;
+                    if ("getStartDate".equals(method.getName())) return 1700000000L;
+                    if ("getDuration".equals(method.getName())) return duration;
                     throw new AssertionError("Unexpected CallLog: " + method);
                 });
                 case "getInputAudioDevice": return device(AudioDevice.Type.Microphone);
@@ -1208,6 +1398,8 @@ public final class VerifyManagedSipEngine {
         private final List<AuthInfo> credentials = new ArrayList<>();
         private final List<Call> calls = new ArrayList<>();
         private Account defaultAccount;
+        private final List<Object> expiries = new ArrayList<>();
+        private final List<String> displayNames = new ArrayList<>();
         private boolean rejectAccount;
         private boolean reportWhileAdding;
         private boolean reportNoneOnRemove;
@@ -1276,7 +1468,8 @@ public final class VerifyManagedSipEngine {
 
             // The same username on another server, with a synchronous state callback.
             reportWhileAdding = true;
-            engine.register("sip:alice@b.example.test", "sip:b.example.test", "alice", "secret", "tls");
+            engine.register("sip:alice@b.example.test", "sip:b.example.test", "alice", "secret", "tls",
+                    null, null);
             reportWhileAdding = false;
             String second = (String) engine.getAccounts().get(1).get("id");
             check(!first.equals(second) && events.equals(List.of("registration:Progress:" + second)),
@@ -1287,7 +1480,7 @@ public final class VerifyManagedSipEngine {
             expectFailure("ACCOUNT_EXISTS", () -> add("sip:alice@A.example.test", "other"));
             expectFailure("ACCOUNT_EXISTS", () -> add("sip:alice@b.example.test", "alice"));
             expectFailure("ACCOUNT_EXISTS", () -> engine.register(
-                    "sip:dan@example.test", "sip:example.test", "dan", "secret", "tls"));
+                    "sip:dan@example.test", "sip:example.test", "dan", "secret", "tls", null, null));
 
             FakeAccount a = added.get(0);
             FakeAccount b = added.get(added.size() - 1);
@@ -1331,7 +1524,7 @@ public final class VerifyManagedSipEngine {
             check(ids().equals(List.of(first, second)) && removed.equals(List.of(b)), "unregister removes its own");
             check(credentials.size() == 2, "the credential stays for the unregister challenge");
             expectFailure("UNREGISTER_PENDING", () -> engine.register(
-                    "sip:dan@example.test", "sip:example.test", "dan", "secret", "tls"));
+                    "sip:dan@example.test", "sip:example.test", "dan", "secret", "tls", null, null));
             expectFailure("UNREGISTER_PENDING", () -> add("sip:alice@b.example.test", "alice"));
             engine.removeAccount(second);
             check(removed.equals(List.of(b)), "removing it again does nothing");
@@ -1367,6 +1560,7 @@ public final class VerifyManagedSipEngine {
 
             verifyRemoval();
             verifyUnregisterWithUnknownCall();
+            verifyAccountOptions();
 
             String fourth = add("sip:alice@a.example.test", "alice");
             String fifth = add("sip:alice@b.example.test", "alice");
@@ -1375,6 +1569,31 @@ public final class VerifyManagedSipEngine {
             check(events.equals(List.of("registration:None:" + fourth, "registration:None:" + fifth,
                     "call:Idle:null")), "shutdown: " + events);
             check(engine.getAccounts().isEmpty(), "shutdown forgets the accounts");
+        }
+
+        private void verifyAccountOptions() {
+            for (long invalid : new long[]{0, -5, 1L + Integer.MAX_VALUE}) {
+                expectFailure("INVALID_ARGUMENT", () -> engine.addAccount("sip:max@a.example.test",
+                        "sip:a.example.test", "max", "secret", "tls", null, invalid));
+            }
+            check(engine.getAccounts().isEmpty() && expiries.isEmpty() && displayNames.isEmpty(),
+                    "nothing set without options");
+            engine.register("sip:max@a.example.test", "sip:a.example.test", "max", "secret", "tls",
+                    "  M\u00e4x \"M\" ", 120L);
+            check(displayNames.equals(List.of("M\u00e4x \"M\"")) && expiries.equals(List.of(120)),
+                    "trimmed name and expiry: " + displayNames + expiries);
+            check("sip:max@a.example.test".equals(engine.getAccounts().get(0).get("identity")),
+                    "identity without the name");
+            engine.unregister();
+            worker.runPosted();
+            worker.runDelayed();
+            String plain = engine.addAccount("sip:max@a.example.test", "sip:a.example.test", "max",
+                    "secret", "tls", "   ", null);
+            check(displayNames.size() == 1 && expiries.size() == 1, "blank means none");
+            engine.removeAccount(plain);
+            worker.runPosted();
+            worker.runDelayed();
+            check(engine.getAccounts().isEmpty(), "removed");
         }
 
         private void verifyRemoval() {
@@ -1443,7 +1662,8 @@ public final class VerifyManagedSipEngine {
         }
 
         private void verifyUnregisterWithUnknownCall() {
-            engine.register("sip:ken@a.example.test", "sip:a.example.test", "ken", "secret", "tls");
+            engine.register("sip:ken@a.example.test", "sip:a.example.test", "ken", "secret", "tls",
+                    null, null);
             String own = ids().get(0);
             String other = add("sip:liz@a.example.test", "liz");
             calls.add(call(66L, null));
@@ -1463,14 +1683,15 @@ public final class VerifyManagedSipEngine {
         }
 
         private String add(String identity, String username) {
-            return engine.addAccount(identity, "sip:registrar.example.test", username, "secret", "tcp");
+            return engine.addAccount(identity, "sip:registrar.example.test", username, "secret", "tcp",
+                    null, null);
         }
 
         private String lastEvent() {
             return events.get(events.size() - 1);
         }
 
-        private static Address sipAddress(String uri) {
+        private Address sipAddress(String uri) {
             String[] parts = uri.substring(uri.indexOf(':') + 1).split("@");
             return proxy(Address.class, (o, m, a) -> {
                 switch (m.getName()) {
@@ -1481,6 +1702,7 @@ public final class VerifyManagedSipEngine {
                     case "setPassword": return 0;
                     case "asStringUriOnly": return uri;
                     case "getDisplayName": return null;
+                    case "setDisplayName": displayNames.add((String) a[0]); return 0;
                     default: throw new AssertionError("Unexpected Address: " + m);
                 }
             });
@@ -1513,6 +1735,7 @@ public final class VerifyManagedSipEngine {
                         if ("setIdentityAddress".equals(method.getName())) identity[0] = (Address) args[0];
                         if ("getIdentityAddress".equals(method.getName())) return identity[0];
                         if ("setOutboundProxyEnabled".equals(method.getName())) outboundProxy.add(args[0]);
+                        if ("setExpires".equals(method.getName())) expiries.add(args[0]);
                         return method.getReturnType() == int.class ? 0 : null;
                     });
                 }

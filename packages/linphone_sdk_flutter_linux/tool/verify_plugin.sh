@@ -52,4 +52,4 @@ done
 for sink in speaker bell; do
   for _ in $(seq 100); do [[ $(stat -c %s "$work/files/$sink.raw") -gt 32000 ]] && break; sleep 0.1; done
 done
-timeout 170 "$work/verify" "$work/files"
+timeout 400 "$work/verify" "$work/files"

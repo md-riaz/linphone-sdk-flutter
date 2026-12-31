@@ -6,6 +6,9 @@
 #include <flutter_linux/flutter_linux.h>
 #include <ortp/rtpsession.h>
 
+#include <glib/gstdio.h>
+
+#include <ctime>
 #include <map>
 #include <memory>
 #include <optional>
@@ -75,6 +78,7 @@ Reply Decode(GBytes* envelope) {
 }
 
 std::optional<Reply> response;
+std::function<void(const Value&)> on_event;  // Runs while the plugin sends the event.
 
 G_DECLARE_FINAL_TYPE(TestMessenger, test_messenger, TEST, MESSENGER, GObject)
 struct _TestMessenger {
@@ -96,6 +100,7 @@ static void messenger_interface(FlBinaryMessengerInterface* type) {
   type->send_on_channel = [](FlBinaryMessenger*, const gchar*, GBytes* bytes, GCancellable*,
                              GAsyncReadyCallback, gpointer) {
     events.push_back(Decode(bytes).value);
+    if (on_event) on_event(events.back());
   };
   type->resize_channel = [](FlBinaryMessenger*, const gchar*, int64_t) {};
   type->set_warns_on_channel_overflow = [](FlBinaryMessenger*, const gchar*, bool) {};
@@ -126,6 +131,7 @@ namespace {
 
 Value Null() { return Value(fl_value_new_null(), fl_value_unref); }
 Value Bool(bool value) { return Value(fl_value_new_bool(value), fl_value_unref); }
+Value Int(int64_t value) { return Value(fl_value_new_int(value), fl_value_unref); }
 Value Float(double value) { return Value(fl_value_new_float(value), fl_value_unref); }
 Value String(const std::string& value) {
   return Value(fl_value_new_string(value.c_str()), fl_value_unref);
@@ -332,11 +338,13 @@ void HangUp(const std::string& id) {
 
 bool accept_calls = true;
 LinphoneReason peer_reason = LinphoneReasonNone;
+int peer_sip_code = 0;
 
 void OnCall(LinphoneCore*, LinphoneCall* call, LinphoneCallState state, const char*) {
   if (state == LinphoneCallStateIncomingReceived && accept_calls) linphone_call_accept(call);
   if (state == LinphoneCallStateError || state == LinphoneCallStateEnd) {
     peer_reason = linphone_call_get_reason(call);
+    peer_sip_code = linphone_error_info_get_protocol_code(linphone_call_get_error_info(call));
   }
 }
 
@@ -388,6 +396,17 @@ void TestBeforeStart() {
   CheckError("setUserAgent", Map({{"name", String("a b")}, {"version", String("1")}}), "INVALID_ARGUMENT",
              "user agent without spaces");
   CheckError("getCallStatistics", Map({{"callId", String("nothing")}}), "NO_CALL", "statistics of an unknown call");
+  Check(fl_value_get_length(Call("takeEndedCalls").get()) == 0, "no ended calls yet");
+  Call("setRecordingDirectory", Map({{"directoryPath", String(work)}}));
+  Call("setRecordingDirectory", Map({}));
+  for (const auto& path : {std::string("files"), std::string(), work + "/missing", work + "/speaker.raw"}) {
+    CheckError("setRecordingDirectory", Map({{"directoryPath", String(path)}}), "INVALID_RECORDING_PATH",
+               "refuse the recording directory '" + path + "'");
+  }
+  CheckError("setIncomingCallTimeout", Map({{"seconds", Int(0)}}), "INVALID_ARGUMENT", "a zero timeout");
+  CheckError("setIncomingCallTimeout", Map({{"seconds", Float(2)}}), "INVALID_ARGUMENT", "a fractional timeout");
+  CheckError("setCallMicrophoneMuted", Map({{"callId", String("nothing")}, {"muted", Bool(true)}}), "NO_CALL",
+             "mute an unknown call");
   Check(last_started == nullptr, "none of these starts the Core");
 }
 
@@ -785,7 +804,7 @@ void TestConference() {
   CheckPeer(anna, kHostTone, true, "anna hears the host");
   const double mixed = PeerLevel(anna, kHostTone), other = PeerLevel(anna, ben.tone);
   Call("setMicrophoneGain", Map({{"decibels", Float(-6)}}));
-  Pump(500);
+  Pump(2500);  // The mixer reopens the microphone, and a new capture is silent for about two seconds.
   const double gained = PeerLevel(anna, kHostTone), unchanged = PeerLevel(anna, ben.tone);
   std::printf("    host %.0f, with -6 dB %.0f; ben %.0f, then %.0f\n", mixed, gained, other, unchanged);
   Check(gained > mixed * 0.15 && gained < mixed * 0.4, "the gain changes what a running conference hears");
@@ -1322,6 +1341,478 @@ void TestAccounts() {
   TestRemoving();
 }
 
+// --- Recording directory, ended calls, account options, timeout, mute ---------
+
+std::vector<Value> Take() {
+  const auto list = Call("takeEndedCalls");
+  std::vector<Value> result;
+  for (size_t i = 0; i < fl_value_get_length(list.get()); ++i) {
+    result.emplace_back(fl_value_ref(fl_value_get_list_value(list.get(), i)), fl_value_unref);
+  }
+  return result;
+}
+
+Value HostAccount(const std::string& identity, const std::vector<std::pair<const char*, Value>>& extra) {
+  auto account = Map({{"identity", String(identity)},
+                      {"registrar", String("sip:127.0.0.2:" + std::to_string(kRegistrarPort))},
+                      {"username", String("host")},
+                      {"password", String("unused")},
+                      {"transport", String("udp")}});
+  for (const auto& [key, value] : extra) fl_value_set_string(account.get(), key, value.get());
+  return account;
+}
+
+// Registers and returns the REGISTER that the registrar received.
+std::string Register(const Value& account) {
+  events.clear();
+  const int count = register_count;
+  Call("register", account);
+  WaitEvent("registration", "Ok");
+  Check(register_count > count, "the registrar received a REGISTER");
+  return last_register;
+}
+
+void Unregister() {
+  Call("unregister");
+  if (!Eventually([] { return fl_value_get_length(Call("getAccounts").get()) == 0; })) Fail("unregister");
+}
+
+std::string Line(const std::string& message, const std::string& name) {
+  const auto at = message.find("\r\n" + name + ":");
+  return at == std::string::npos ? "" : message.substr(at + 2, message.find("\r\n", at + 2) - at - 2);
+}
+
+// The display name of the caller as the peer reads it.
+std::string NameSeenBy(const Peer& peer) {
+  const char* name = linphone_address_get_display_name(linphone_call_get_remote_address(PeerCall(peer)));
+  return name ? name : "";
+}
+
+void TestAccountOptions() {
+  auto& anna = peers[0];
+  const std::string identity = "sip:host@127.0.0.2", name = "Jos\xc3\xa9 \"Q\" M\xc3\xbcller <x>";
+  CheckError("register", HostAccount(identity, {{"expirySeconds", Int(0)}}), "INVALID_ARGUMENT", "a zero expiry");
+  CheckError("addAccount", HostAccount(identity, {{"expirySeconds", Int(-5)}}), "INVALID_ARGUMENT",
+             "a negative expiry");
+  CheckError("addAccount", HostAccount(identity, {{"expirySeconds", Int(int64_t{1} << 31)}}), "INVALID_ARGUMENT",
+             "an expiry above 32 bits");
+  Check(fl_value_get_length(Call("getAccounts").get()) == 0, "which add nothing");
+
+  auto sent = Register(HostAccount(identity, {}));
+  std::printf("    %s\n    %s\n", Line(sent, "From").c_str(), Line(sent, "Contact").c_str());
+  Check(sent.find("Expires: 3600") != std::string::npos || sent.find("expires=3600") != std::string::npos,
+        "without an expiry, the SDK's default of 3600 s");
+  Unregister();
+
+  sent = Register(HostAccount(identity, {{"displayName", String(name)}, {"expirySeconds", Int(137)}}));
+  std::printf("    %s\n    %s\n    %s\n", Line(sent, "From").c_str(), Line(sent, "Contact").c_str(),
+              Line(sent, "Expires").c_str());
+  Check(Line(sent, "Expires") == "Expires: 137" || Line(sent, "Contact").find("expires=137") != std::string::npos,
+        "the registrar receives the expiry");
+  auto* from = linphone_address_new(Line(sent, "From").substr(6, Line(sent, "From").find(";tag=") - 6).c_str());
+  Check(from && linphone_address_get_display_name(from) &&
+            std::string(linphone_address_get_display_name(from)) == name,
+        "and the display name with quotes and non-ASCII text");
+  linphone_address_unref(from);
+  const auto rows = Call("getAccounts");
+  Check(GetText(Value(fl_value_ref(fl_value_get_list_value(rows.get(), 0)), fl_value_unref), {"identity"}) ==
+            identity,
+        "getAccounts keeps the identity without the name");
+  DialAndWait(anna);
+  Check(NameSeenBy(anna) == name, "a call shows the display name");
+  HangUp(anna.id);
+  Unregister();
+
+  // A name inside the identity is refused.
+  CheckError("register", HostAccount("\"Name\" <" + identity + ">", {{"displayName", String("Explicit")}}),
+             "INVALID_ARGUMENT", "identity stays a plain SIP URI");
+  Register(HostAccount(identity, {{"displayName", String("Explicit")}}));
+}
+
+bool IsGenerated(const std::string& path, const std::string& directory) {
+  const std::string start = directory + "/call-";
+  return path.size() > start.size() + 4 && path.rfind(start, 0) == 0 &&
+         path.compare(path.size() - 4, 4, ".wav") == 0 && path.find('/', start.size()) == std::string::npos;
+}
+
+bool Exists(const std::string& path) { return g_file_test(path.c_str(), G_FILE_TEST_EXISTS); }
+
+void TestRecordingDirectory() {
+  auto &anna = peers[0], &ben = peers[1];
+  const std::string directory = work + "/calls";
+  if (g_mkdir(directory.c_str(), 0700) != 0) Fail("make the recording directory");
+  const std::string dotted = work + "/x.wav.d";
+  if (g_mkdir(dotted.c_str(), 0700) != 0) Fail("make a directory");
+  CheckError("setRecordingDirectory", Map({{"directoryPath", String(dotted)}}), "INVALID_RECORDING_PATH",
+             "a directory with .wav in its path");
+  Call("setRecordingDirectory", Map({{"directoryPath", String(directory)}}));
+  Take();
+
+  DialAndWait(anna);
+  const auto path = GetText(Row(anna.id), {"recordFilePath"});
+  std::printf("    armed: %s\n", path.c_str());
+  Check(IsGenerated(path, directory), "a dialed call is armed with a new name");
+  Check(!Exists(path), "without creating the file");
+  Call("startRecording", Map({{"callId", String(anna.id)}, {"filePath", String(path)}}));
+  Pump(1500);
+  Call("stopRecording", Map({{"callId", String(anna.id)}}));
+  Check(Exists(path), "startRecording records into it");
+  HangUp(anna.id);
+  auto ended = Take();
+  Check(ended.size() == 1 && GetText(ended[0], {"recordFilePath"}) == path, "the ended call names the recording");
+
+  DialAndWait(anna);
+  const auto unused = GetText(Row(anna.id), {"recordFilePath"});
+  Check(IsGenerated(unused, directory) && unused != path, "each call has its own name");
+  HangUp(anna.id);
+  ended = Take();
+  Check(ended.size() == 1 && !Get(ended[0], {"recordFilePath"}) && !Exists(unused),
+        "an armed call that was not recorded has no file");
+
+  const std::string explicit_path = work + "/explicit.wav";
+  Call("dialCall", Map({{"uri", String("sip:anna@127.0.0.1:" + std::to_string(anna.port))},
+                        {"recordFilePath", String(explicit_path)}}));
+  const auto dialed = Call("getCalls");
+  Check(GetText(Value(fl_value_ref(fl_value_get_list_value(dialed.get(), 0)), fl_value_unref),
+                {"recordFilePath"}) == explicit_path,
+        "an explicit path wins and is reported");
+  Check(Eventually([] { return OneRunningCall(); }), "which connects");
+  EndAllCalls();
+
+  // Both ways to answer.
+  accept_calls = true;
+  for (const char* method : {"answerCall", "answer"}) {
+    events.clear();
+    auto* call = CallHost(ben);
+    const auto id = GetText(WaitEvent("call", "IncomingReceived"), {"callId"});
+    Check(!Get(Row(id), {"recordFilePath"}), "a ringing call is not armed yet");
+    Call(method, std::string(method) == "answer" ? Null() : Map({{"callId", String(id)}}));
+    WaitEvent("call", "StreamsRunning", id);
+    const auto armed = GetText(Row(id), {"recordFilePath"});
+    Check(IsGenerated(armed, directory) && !Exists(armed), std::string(method) + " arms the call");
+    HangUp(id);
+    linphone_call_unref(call);
+    Pump(300);
+  }
+
+  if (g_rename(directory.c_str(), (directory + ".gone").c_str()) != 0) Fail("move the recording directory");
+  DialAndWait(anna);
+  Check(!Get(Row(anna.id), {"recordFilePath"}), "without the directory the call proceeds unarmed");
+  HangUp(anna.id);
+  if (g_mkdir(directory.c_str(), 0700) != 0) Fail("make the recording directory again");
+  Call("setRecordingDirectory", Map({{"directoryPath", Null()}}));
+  DialAndWait(anna);
+  Check(!Get(Row(anna.id), {"recordFilePath"}), "null turns it off");
+  HangUp(anna.id);
+  Take();
+}
+
+void TestEndedCalls() {
+  auto& anna = peers[0];
+  accept_calls = false;
+  events.clear();
+  const auto before = static_cast<int64_t>(std::time(nullptr)) * 1000;
+  Dial(anna);
+  WaitEvent("call", "OutgoingRinging", anna.id);
+  Pump(2500);
+  Check(GetInt(Row(anna.id), {"durationMs"}) == 0, "no duration before the answer");
+  const auto started = GetInt(Row(anna.id), {"startedAtMs"});
+  Check(started >= before && started <= before + 1000, "startedAt is when the call was made");
+  linphone_call_accept(PeerCall(anna));
+  accept_calls = true;
+  WaitEvent("call", "StreamsRunning", anna.id);
+  Pump(4000);
+  const auto live = GetInt(Row(anna.id), {"durationMs"});
+  std::printf("    live duration after 4 s: %lld ms\n", static_cast<long long>(live));
+  Check(live >= 3000 && live <= 5000, "the duration counts the connected time only");
+  Check(Take().empty(), "a live call is not ended");
+
+  // Take from inside the End event itself.
+  std::vector<Value> taken;
+  int seen_at_end = -1;
+  on_event = [&](const Value& event) {
+    if (GetText(event, {"kind"}) != "call" || GetText(event, {"state"}) != "End" || seen_at_end >= 0) return;
+    const auto outer = response;
+    taken = Take();
+    seen_at_end = static_cast<int>(taken.size());
+    response = outer;
+  };
+  HangUp(anna.id);
+  on_event = nullptr;
+  Check(seen_at_end == 1, "the entry is there when the End event is sent");
+  std::printf("    %s\n", Show(taken[0]).c_str());
+  Check(GetText(taken[0], {"id"}) == anna.id && GetText(taken[0], {"direction"}) == "outgoing" &&
+            GetText(taken[0], {"remoteUri"}).rfind("sip:anna@", 0) == 0 && !GetText(taken[0], {"accountId"}).empty(),
+        "who it was");
+  const auto duration = GetInt(taken[0], {"durationMs"});
+  Check(duration >= 3000 && duration <= 5000 && duration >= live && GetInt(taken[0], {"startedAtMs"}) == started,
+        "when it started and how long it was connected");
+  Check(GetText(taken[0], {"outcome"}) == "Success" && !Get(taken[0], {"recordFilePath"}), "how it went");
+  Check(Take().empty(), "each call is returned once, and Released adds nothing");
+
+  // A failed call, and an incoming one that the caller cancels.
+  accept_calls = false;
+  events.clear();
+  Dial(anna);
+  WaitEvent("call", "OutgoingRinging", anna.id);
+  linphone_call_decline(PeerCall(anna), LinphoneReasonBusy);
+  WaitEvent("call", "Released", anna.id);
+  events.clear();
+  auto* call = CallHost(anna);
+  const auto missed = GetText(WaitEvent("call", "IncomingReceived"), {"callId"});
+  linphone_call_terminate(call);
+  WaitEvent("call", "Released", missed);
+  linphone_call_unref(call);
+  accept_calls = true;
+  auto ended = Take();
+  Check(ended.size() == 2 && GetText(ended[0], {"id"}) == anna.id && GetText(ended[1], {"id"}) == missed,
+        "oldest first");
+  Check(GetInt(ended[0], {"durationMs"}) == 0 && GetInt(ended[0], {"result", "sipCode"}) == 486 &&
+            GetText(ended[0], {"result", "reason"}) == "Busy",
+        "a failed call has no duration and tells why");
+  Check(GetText(ended[1], {"direction"}) == "incoming" && GetText(ended[1], {"outcome"}) == "Missed" &&
+            GetInt(ended[1], {"durationMs"}) == 0,
+        "a missed call");
+
+  // Hidden by do not disturb.
+  Call("setDoNotDisturb", Map({{"enabled", Bool(true)}}));
+  peer_reason = LinphoneReasonNone;
+  call = CallHost(anna);
+  Check(Eventually([] { return peer_reason == LinphoneReasonBusy; }), "do not disturb declines");
+  Pump(500);
+  linphone_call_unref(call);
+  Call("setDoNotDisturb", Map({{"enabled", Bool(false)}}));
+  Check(Take().empty(), "a hidden call is not listed");
+
+  // At most the last 100.
+  accept_calls = false;
+  std::vector<std::string> ids;
+  for (int i = 0; i < 103; ++i) {
+    events.clear();
+    Dial(anna);
+    ids.push_back(anna.id);
+    // Only then can the caller cancel at once.
+    WaitEvent("call", "OutgoingRinging", anna.id);
+    Call("hangUpCall", Map({{"callId", String(anna.id)}}));
+    WaitEvent("call", "Released", anna.id);
+  }
+  if (!Eventually([&] { return !linphone_core_get_calls(anna.core); })) Fail("the peer's calls end");
+  accept_calls = true;
+  ended = Take();
+  Check(ended.size() == 100 && GetText(ended.front(), {"id"}) == ids[3] && GetText(ended.back(), {"id"}) == ids.back(),
+        "only the last 100 are kept");
+}
+
+void TestIncomingTimeout() {
+  auto& anna = peers[0];
+  Check(linphone_core_get_inc_timeout(host) == 30, "the default is 30 s");
+  Call("setIncomingCallTimeout", Map({{"seconds", Int(3)}}));
+  Check(linphone_core_get_inc_timeout(host) == 3, "the timeout reaches the SDK");
+  events.clear();
+  Take();
+  peer_sip_code = 0;
+  peer_reason = LinphoneReasonNone;
+  auto* call = CallHost(anna);
+  const auto id = GetText(WaitEvent("call", "IncomingReceived"), {"callId"});
+  const auto from = std::chrono::steady_clock::now();
+  if (!Eventually([] { return peer_reason != LinphoneReasonNone; })) Fail("the unanswered call ends");
+  const auto rang = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);
+  std::printf("    rang %lld ms, answer %d\n", static_cast<long long>(rang.count()), peer_sip_code);
+  Check(rang.count() >= 2500 && rang.count() <= 5500, "after the timeout");
+  Check(peer_sip_code == 486 && peer_reason == LinphoneReasonBusy, "the caller receives 486 Busy Here");
+  WaitEvent("call", "Released", id);
+  linphone_call_unref(call);
+  const auto ended = Take();
+  Check(ended.size() == 1 && GetText(ended[0], {"outcome"}) == "Missed", "and the call counts as missed");
+}
+
+void TestCallMicrophone() {
+  auto &anna = peers[0], &ben = peers[1];
+  const auto mute = [](const std::string& id, bool muted) {
+    Call("setCallMicrophoneMuted", Map({{"callId", String(id)}, {"muted", Bool(muted)}}));
+  };
+  const auto muted = [](const std::string& id) { return GetBool(Row(id), {"microphoneMuted"}); };
+  // Changing the gain sets the Core's microphone switch again.
+  const auto gain = [](double decibels) { Call("setMicrophoneGain", Map({{"decibels", Float(decibels)}})); };
+
+  DialAndWait(anna);
+  Check(muted(anna.id) == 0, "a call starts with the microphone on");
+  CheckPeer(anna, kHostTone, true, "anna hears the host");
+  CheckError("setCallMicrophoneMuted", Map({{"callId", String(anna.id)}}), "INVALID_ARGUMENT", "muted is required");
+  mute(anna.id, true);
+  Check(muted(anna.id) == 1, "the snapshot says muted");
+  CheckPeer(anna, kHostTone, false, "anna does not hear the muted host");
+  gain(-1);
+  CheckPeer(anna, kHostTone, false, "a Core microphone update keeps the mute");
+  Call("holdCall", Map({{"callId", String(anna.id)}}));
+  WaitEvent("call", "Paused", anna.id);
+  Check(muted(anna.id) == 1, "still muted while held");
+  gain(0);
+  events.clear();
+  Call("resumeCall", Map({{"callId", String(anna.id)}}));
+  WaitEvent("call", "StreamsRunning", anna.id);
+  Check(muted(anna.id) == 1, "still muted after resume");
+  CheckPeer(anna, kHostTone, false, "and anna still hears nothing");
+
+  // Only this call. The second call holds the first one.
+  DialAndWait(ben);
+  Check(muted(ben.id) == 0 && muted(anna.id) == 1, "the other call is not muted");
+  CheckPeer(ben, kHostTone, true, "ben hears the host");
+  // A held call can be muted and unmuted.
+  mute(anna.id, false);
+  Check(muted(anna.id) == 0, "unmute while held");
+  mute(anna.id, true);
+  HangUp(ben.id);
+  Call("resumeCall", Map({{"callId", String(anna.id)}}));
+  Check(Eventually([&] { return InState(anna.id, "StreamsRunning"); }), "resume anna");
+  CheckPeer(anna, kHostTone, false, "muted while held stays muted");
+  mute(anna.id, false);
+  CheckPeer(anna, kHostTone, true, "unmuted again");
+
+  // On Linux, mute writes the same flag of the current call: the last request wins.
+  Call("mute", Map({{"muted", Bool(true)}}));
+  Check(muted(anna.id) == 1, "mute sets the current call's flag");
+  CheckPeer(anna, kHostTone, false, "and silences it");
+  mute(anna.id, false);
+  CheckPeer(anna, kHostTone, true, "the later unmute wins");
+  mute(anna.id, true);
+  Call("mute", Map({{"muted", Bool(false)}}));
+  Check(muted(anna.id) == 0, "and so does a later mute(false)");
+  CheckPeer(anna, kHostTone, true, "anna hears the host");
+  HangUp(anna.id);
+
+  // The Core's microphone switch, which mute uses on Windows, and the call's
+  // own: the peer hears the host only when neither is muted.
+  const auto core_microphone = [](bool on) {
+    linphone_sdk_flutter::SetCoreMicrophoneEnabled(host, nullptr, on);
+  };
+  DialAndWait(anna);
+  core_microphone(false);
+  Check(muted(anna.id) == 0, "the Core switch does not set the call's flag");
+  CheckPeer(anna, kHostTone, false, "but silences the call");
+  mute(anna.id, true);
+  core_microphone(true);
+  Check(muted(anna.id) == 1, "nor does it clear it");
+  CheckPeer(anna, kHostTone, false, "so the call stays muted");
+  core_microphone(false);
+  mute(anna.id, false);
+  CheckPeer(anna, kHostTone, false, "unmuting the call does not override the Core switch");
+  core_microphone(true);
+  CheckPeer(anna, kHostTone, true, "anna hears the host when neither is muted");
+  HangUp(anna.id);
+
+  // Muted before there is any answer, incoming and outgoing.
+  for (const bool early : {false, true}) {
+    events.clear();
+    auto* call = CallHost(anna);
+    const auto id = GetText(WaitEvent("call", "IncomingReceived"), {"callId"});
+    mute(id, true);
+    Check(muted(id) == 1, "a ringing call can be muted");
+    if (early) gain(-1);
+    else gain(0);
+    Check(muted(id) == 1, "and stays muted while it rings");
+    Call("answerCall", Map({{"callId", String(id)}}));
+    WaitEvent("call", "StreamsRunning", id);
+    Pump(2000);
+    Check(muted(id) == 1, "and after the answer");
+    CheckPeer(anna, kHostTone, false, "anna never hears the host");
+    mute(id, false);
+    CheckPeer(anna, kHostTone, true, "until it is unmuted");
+    HangUp(id);
+    linphone_call_unref(call);
+    Pump(300);
+  }
+  // An INVITE without SDP: the call has no audio stream until it is answered.
+  linphone_core_enable_sdp_200_ack(anna.core, TRUE);
+  events.clear();
+  auto* offerless = CallHost(anna);
+  const auto late = GetText(WaitEvent("call", "IncomingReceived"), {"callId"});
+  mute(late, true);
+  Check(muted(late) == 1, "a ringing call without media can be muted");
+  gain(-1);
+  Check(muted(late) == 1, "and stays muted through a Core microphone update");
+  Call("answerCall", Map({{"callId", String(late)}}));
+  WaitEvent("call", "StreamsRunning", late);
+  Pump(2000);
+  Check(muted(late) == 1, "and after the answer");
+  CheckPeer(anna, kHostTone, false, "anna never hears the host");
+  mute(late, false);
+  CheckPeer(anna, kHostTone, true, "until it is unmuted");
+  HangUp(late);
+  linphone_call_unref(offerless);
+  linphone_core_enable_sdp_200_ack(anna.core, FALSE);
+  Pump(300);
+
+  accept_calls = false;
+  events.clear();
+  Dial(anna);
+  WaitEvent("call", "OutgoingRinging", anna.id);
+  mute(anna.id, true);
+  gain(-1);
+  Check(muted(anna.id) == 1, "a call that is not answered yet can be muted");
+  linphone_call_accept(PeerCall(anna));
+  accept_calls = true;
+  WaitEvent("call", "StreamsRunning", anna.id);
+  Pump(2000);
+  CheckPeer(anna, kHostTone, false, "and is muted when it connects");
+  Check(muted(anna.id) == 1, "as the snapshot says");
+  gain(0);
+
+  // The conference's microphone rules for its calls.
+  DialAndWait(ben);
+  const auto id = Merge();
+  Check(muted(anna.id) == 0 && muted(ben.id) == 0, "merging clears the call's mute");
+  CheckPeer(anna, kHostTone, true, "anna hears the host in the conference");
+  CheckError("setCallMicrophoneMuted", Map({{"callId", String(anna.id)}, {"muted", Bool(true)}}),
+             "INVALID_CALL_STATE", "a conference call has no own mute");
+  const auto member = Map({{"conferenceId", String(id)}, {"callId", String(ben.id)}});
+  Call("removeConferenceCall", member);
+  Check(Eventually([&] { return InState(ben.id, "Paused"); }), "remove ben");
+  mute(ben.id, true);
+  Call("addConferenceCall", member);
+  Check(Eventually([&] { return GetBool(Call("getConference"), {"joined"}) == 1; }), "ben is back");
+  Check(muted(ben.id) == 0, "adding a muted call clears its mute");
+  Pump(2000);
+  CheckPeer(ben, kHostTone, true, "ben hears the host");
+  Call("endConference", Map({{"conferenceId", String(id)}}));
+  if (!Eventually([] { return fl_value_get_length(Call("getCalls").get()) == 0; })) Fail("end the conference");
+}
+
+void TestSoftphone() {
+  Call("setUserAgent", Map({{"name", String("LabPhone")}, {"version", String("1")}}));
+  host = last_started;
+  linphone_core_enable_ipv6(host, FALSE);
+  linphone_core_enable_echo_cancellation(host, FALSE);
+  registrar_reply = "SIP/2.0 200 OK\r\n";
+  const auto capabilities = Show(Call("getManagedCapabilities"));
+  for (const char* name : {"recordingDirectory", "endedCalls", "accountOptions", "incomingCallTimeout",
+                           "callMicrophone"}) {
+    Check(capabilities.find(name) != std::string::npos, std::string("capability ") + name);
+  }
+  TestAccountOptions();  // Leaves the account registered.
+  TestRecordingDirectory();
+  TestEndedCalls();
+  TestIncomingTimeout();
+  TestCallMicrophone();
+
+  // Shutdown drops the settings and the ended calls.
+  const std::string directory = work + "/calls";
+  Call("setRecordingDirectory", Map({{"directoryPath", String(directory)}}));
+  DialAndWait(peers[0]);
+  Call("shutdown");
+  Check(Take().empty(), "no ended calls after shutdown");
+  EndAllCalls();
+  Call("setUserAgent", Map({{"name", String("LabPhone")}, {"version", String("1")}}));
+  host = last_started;
+  Check(linphone_core_get_inc_timeout(host) == 30, "shutdown ends the timeout");
+  linphone_core_enable_ipv6(host, FALSE);
+  linphone_core_enable_echo_cancellation(host, FALSE);
+  Register(HostAccount("sip:host@127.0.0.2", {}));
+  DialAndWait(peers[0]);
+  Check(!Get(Row(peers[0].id), {"recordFilePath"}), "and the recording directory");
+  HangUp(peers[0].id);
+}
+
 int default_log_lines = 0;
 void OnDefaultLog(const char*, BctbxLogLevel, const char*, va_list) { ++default_log_lines; }
 
@@ -1381,11 +1872,15 @@ int main(int argc, char** argv) {
   Check(fl_value_get_type(Call("getConferenceAudioSummary").get()) == FL_VALUE_TYPE_NULL, "no summary after shutdown");
   TestAccounts();
   Call("shutdown");
+  TestSoftphone();
+  Call("shutdown");
   for (auto& peer : peers) {
     linphone_core_stop(peer.core);
     linphone_core_unref(peer.core);
   }
   linphone_core_cbs_unref(callbacks);
-  std::puts("PASS: settings, playback, ringtone, call details, conference microphone, audio summary and several accounts of the compiled plugin.");
+  std::puts("PASS: settings, playback, ringtone, call details, conference microphone, audio summary, several "
+            "accounts, recording directory, ended calls, account options, incoming timeout and call microphone "
+            "of the compiled plugin.");
   return 0;
 }

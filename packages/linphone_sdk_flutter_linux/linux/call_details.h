@@ -3,6 +3,8 @@
 
 #include <linphone/core.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -105,6 +107,31 @@ inline std::optional<bool> IsHeldByRemote(LinphoneCallState state,
   if (*remote == LinphoneMediaDirectionSendOnly) return true;
   if (*remote != LinphoneMediaDirectionInactive) return false;
   return local_hold ? std::nullopt : std::optional<bool>(true);
+}
+
+// The ended calls that an adapter keeps until the app takes them.
+constexpr size_t kMaxEndedCalls = 100;
+
+// When the SDK created the call, in milliseconds since 1970, to the second.
+inline int64_t CallStartedAtMs(LinphoneCall* call) {
+  const auto* log = linphone_call_get_call_log(call);
+  return log ? static_cast<int64_t>(linphone_call_log_get_start_date(log)) * 1000 : 0;
+}
+
+// Connected time, to the second, and zero for a call that never connected. The
+// SDK stores it in the log before it reports End or Error. While the call is
+// live, linphone_call_get_duration() counts from the start until it connects,
+// and only a connected call has the status Success.
+inline int64_t CallDurationMs(LinphoneCall* call) {
+  const auto* log = linphone_call_get_call_log(call);
+  if (!log) return 0;
+  int seconds = 0;
+  if (IsEndedCallState(linphone_call_get_state(call))) {
+    seconds = linphone_call_log_get_duration(log);
+  } else if (linphone_call_log_get_status(log) == LinphoneCallSuccess) {
+    seconds = linphone_call_get_duration(call);
+  }
+  return seconds > 0 ? static_cast<int64_t>(seconds) * 1000 : 0;
 }
 
 struct CallDetails {

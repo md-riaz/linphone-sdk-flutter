@@ -17,6 +17,8 @@ final class FakeEngine extends LinphonePlatform {
     required String username,
     required String password,
     required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
   }) async {
     commands.add('register');
     this.transport = transport;

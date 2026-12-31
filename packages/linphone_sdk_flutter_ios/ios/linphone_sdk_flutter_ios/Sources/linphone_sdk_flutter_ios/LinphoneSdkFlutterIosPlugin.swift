@@ -57,8 +57,9 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
                 result(try AppleNativeSdk.prepare(for: self))
                 return
             case "register", "addAccount":
-                try AppleNativeSdk.claimLegacy(for: self)
                 let args = try arguments(call)
+                let options = try ManagedAccountOptions(args)
+                try AppleNativeSdk.claimLegacy(for: self)
                 let isRegisterAccount = call.method == "register"
                 let id = try engine.register(
                     identity: string(args, "identity"),
@@ -66,7 +67,8 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
                     username: string(args, "username"),
                     password: string(args, "password", trim: false),
                     transport: string(args, "transport"),
-                    isRegisterAccount: isRegisterAccount
+                    isRegisterAccount: isRegisterAccount,
+                    options: options
                 )
                 result(isRegisterAccount ? nil : id)
                 return

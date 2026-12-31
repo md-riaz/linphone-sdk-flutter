@@ -62,6 +62,21 @@ enum SipCapability {
   /// A foreground service that keeps the SIP Core, its accounts and calls
   /// while no Flutter engine is running. Android only.
   foregroundService,
+
+  /// A directory in which every call gets its own armed recording path.
+  recordingDirectory,
+
+  /// Calls that have ended, kept in memory until the app takes them.
+  endedCalls,
+
+  /// Display name and registration expiry of an account.
+  accountOptions,
+
+  /// How long an incoming call rings before the SDK gives up.
+  incomingCallTimeout,
+
+  /// Muting the local microphone for one call.
+  callMicrophone,
 }
 
 /// Call direction relative to the local SIP account.
@@ -182,6 +197,10 @@ final class SipCall {
     this.conferenceId,
     this.details,
     this.accountId,
+    this.recordFilePath,
+    this.startedAt,
+    this.duration,
+    this.microphoneMuted,
   });
 
   /// Session-local opaque ID; never persist it or use a remote number as an ID.
@@ -198,7 +217,59 @@ final class SipCall {
   /// Account that the call belongs to. Null when the adapter or the SDK does
   /// not know it.
   final SipAccountId? accountId;
+
+  /// The path that this call is armed to record to. Pass it to
+  /// `startRecording`; by itself it does not mean that anything is recorded.
+  ///
+  /// Null when the call is not armed or the adapter does not report it.
+  final SipRecordingPath? recordFilePath;
+
+  /// When the SDK created the call, in UTC. Null for adapters without
+  /// [SipCapability.endedCalls].
+  final DateTime? startedAt;
+
+  /// Connected time when this snapshot was taken, zero before the answer. Null
+  /// for adapters without [SipCapability.endedCalls].
+  final Duration? duration;
+
+  /// Whether the local microphone is muted for this call alone. Null for
+  /// adapters without [SipCapability.callMicrophone].
+  final bool? microphoneMuted;
   SipCallPhase get phase => SipCallPhase.fromNative(state);
+}
+
+/// A call that has ended, as `takeEndedCalls` returns it.
+final class SipEndedCall {
+  const SipEndedCall({
+    required this.id,
+    required this.direction,
+    required this.startedAt,
+    required this.duration,
+    this.remoteUri,
+    this.remoteDisplayName,
+    this.accountId,
+    this.outcome,
+    this.result,
+    this.recordFilePath,
+  });
+
+  /// The ID that the call had while it was live.
+  final SipCallId id;
+  final SipCallDirection direction;
+  final Uri? remoteUri;
+  final String? remoteDisplayName;
+  final SipAccountId? accountId;
+
+  /// When the SDK created the call, in UTC and to the second.
+  final DateTime startedAt;
+
+  /// Connected time, to the second. Zero when the call never connected.
+  final Duration duration;
+  final SipCallOutcome? outcome;
+  final SipResult? result;
+
+  /// Set only when a recording was started for this call.
+  final SipRecordingPath? recordFilePath;
 }
 
 /// One SIP account of the managed SDK. It holds no username or password.

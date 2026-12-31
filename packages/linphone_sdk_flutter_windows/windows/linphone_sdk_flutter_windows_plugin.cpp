@@ -24,11 +24,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <string_view>
@@ -60,6 +62,9 @@ using Conference = LinphonePtr<LinphoneConference, linphone_conference_unref>;
 using linphone_sdk_flutter::AddConferenceCall;
 using linphone_sdk_flutter::AudioRouteName;
 using linphone_sdk_flutter::CallDetails;
+using linphone_sdk_flutter::CallDurationMs;
+using linphone_sdk_flutter::CallStartedAtMs;
+using linphone_sdk_flutter::CanHoldRecordings;
 using linphone_sdk_flutter::ConferenceAudioMonitor;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
@@ -70,6 +75,7 @@ using linphone_sdk_flutter::IsRingingIncomingCall;
 using linphone_sdk_flutter::IsUserAgentToken;
 using linphone_sdk_flutter::JoinLocalMixer;
 using linphone_sdk_flutter::JoiningInterruptsRecording;
+using linphone_sdk_flutter::kMaxEndedCalls;
 using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
@@ -314,10 +320,7 @@ std::optional<int64_t> GetInteger(const flutter::MethodCall<EncodableValue>& cal
   return std::nullopt;
 }
 
-// The SDK opens files with the narrow C functions, which read the process's
-// code page, not UTF-8. Empty when that code page cannot hold the path.
-std::optional<std::string> SdkPath(const std::filesystem::path& path) {
-  const std::wstring& wide = path.native();
+std::optional<std::string> CodePagePath(const std::wstring& wide) {
   const UINT page = GetACP();
   const bool utf8 = page == CP_UTF8;
   const DWORD flags = utf8 ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
@@ -333,6 +336,41 @@ std::optional<std::string> SdkPath(const std::filesystem::path& path) {
     return std::nullopt;
   }
   return narrow;
+}
+
+// The SDK opens files with the narrow C functions, which read the process's
+// code page, not UTF-8. When that code page cannot hold the path, the short
+// (8.3) form of its existing folder is tried. Empty when neither fits.
+std::optional<std::string> SdkPath(const std::filesystem::path& path) {
+  if (auto narrow = CodePagePath(path.native())) return narrow;
+  std::wstring buffer(32768, L'\0');
+  const auto size = static_cast<DWORD>(buffer.size());
+  const DWORD count = GetShortPathNameW(path.parent_path().c_str(), buffer.data(), size);
+  if (count == 0 || count >= size) return std::nullopt;
+  buffer.resize(count);
+  return CodePagePath((std::filesystem::path(buffer) / path.filename()).native());
+}
+
+constexpr char kUnsupportedPath[] =
+    "The system code page cannot hold this path. Use another folder, or set "
+    "activeCodePage to UTF-8 in the app manifest.";
+
+// Whether armed recordings can go into this folder. Opening it for FILE_ADD_FILE
+// checks the right to create files there without creating one.
+bool IsRecordingDirectory(const std::filesystem::path& directory) {
+  const auto root = directory.root_name().wstring();
+  if (!directory.is_absolute() || root.size() != 2 || root[1] != L':' ||
+      !CanHoldRecordings(PathUtf8(directory))) {
+    return false;
+  }
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory, error) || error) return false;
+  const HANDLE handle = CreateFileW(
+      directory.c_str(), FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(handle);
+  return SdkPath(directory / L"call.wav").has_value();
 }
 
 struct WavFile {
@@ -525,6 +563,16 @@ class Plugin final : public flutter::Plugin {
       return;
     }
     const auto id = plugin->CallId(call);
+    // The new audio stream of a call that was muted without one starts open.
+    if (!TerminalCall(state) && plugin->muted_calls_.count(call) &&
+        !linphone_call_get_conference(call) && !linphone_call_get_microphone_muted(call)) {
+      linphone_call_set_microphone_muted(call, TRUE);
+    }
+    // Before the event, so that the app can take it while it handles the event.
+    // Released follows End or Error and adds nothing.
+    if (state == LinphoneCallStateEnd || state == LinphoneCallStateError) {
+      plugin->KeepEndedCall(call);
+    }
     plugin->Emit("call", CallState(state), "callId", id, call);
     if (state == LinphoneCallStateReleased) {
       const auto entry = plugin->armed_recordings_.find(call);
@@ -534,6 +582,7 @@ class Plugin final : public flutter::Plugin {
       }
       plugin->call_ids_.erase(call);
       plugin->call_accounts_.erase(call);
+      plugin->muted_calls_.erase(call);
       plugin->armed_recordings_.erase(call);
     }
   }
@@ -890,12 +939,15 @@ class Plugin final : public flutter::Plugin {
     call_ids_.clear();
     call_accounts_.clear();
     hidden_calls_.clear();
+    muted_calls_.clear();
     armed_recordings_.clear();
     dnd_ = false;
     ringer_selected_ = false;
     audio_route_changed_ = false;
     ringtone_.Clear();
     accounts_.Clear();
+    recording_directory_.clear();
+    ended_calls_.clear();
   }
 
   std::vector<LinphoneCall*> ActiveCalls() const {
@@ -941,19 +993,53 @@ class Plugin final : public flutter::Plugin {
     return call;
   }
 
+  EncodableMap CallValue(LinphoneCall* call) {
+    EncodableMap value{
+        {EncodableValue("id"), EncodableValue(CallId(call))},
+        {EncodableValue("direction"), EncodableValue(
+            linphone_call_get_dir(call) == LinphoneCallIncoming ? "incoming" : "outgoing")},
+        {EncodableValue("startedAtMs"), EncodableValue(CallStartedAtMs(call))},
+        {EncodableValue("durationMs"), EncodableValue(CallDurationMs(call))},
+    };
+    AddRemoteIdentity(value, call);
+    AddAccountId(value, call);
+    return value;
+  }
+
+  // Call once per call, when it reaches End or Error.
+  void KeepEndedCall(LinphoneCall* call) {
+    EncodableMap value = CallValue(call);
+    const auto details = ReadCallDetails(call);
+    SetOptional(value, "outcome", details.outcome);
+    SetResult(value, details.result);
+    const auto armed = armed_recordings_.find(call);
+    if (armed != armed_recordings_.end() && armed->second.started) {
+      value[EncodableValue("recordFilePath")] = EncodableValue(armed->second.path);
+    }
+    ended_calls_.emplace_back(std::move(value));
+    if (ended_calls_.size() > kMaxEndedCalls) ended_calls_.pop_front();
+  }
+
+  void TakeEndedCalls(MethodResult& result) {
+    EncodableList calls(ended_calls_.begin(), ended_calls_.end());
+    ended_calls_.clear();
+    result.Success(EncodableValue(std::move(calls)));
+  }
+
   void GetCalls(MethodResult& result) {
     EncodableList calls;
     for (auto* call : ActiveCalls()) {
       const char* state = CallState(linphone_call_get_state(call));
-      EncodableMap item{
-          {EncodableValue("id"), EncodableValue(CallId(call))},
-          {EncodableValue("state"), EncodableValue(state ? state : "Unknown")},
-          {EncodableValue("direction"), EncodableValue(
-              linphone_call_get_dir(call) == LinphoneCallIncoming
-                  ? "incoming" : "outgoing")},
-      };
-      AddRemoteIdentity(item, call);
-      AddAccountId(item, call);
+      EncodableMap item = CallValue(call);
+      item.emplace(EncodableValue("state"), EncodableValue(state ? state : "Unknown"));
+      // The SDK also mutes a call itself, such as one that replaces a muted call.
+      item.emplace(EncodableValue("microphoneMuted"),
+                   EncodableValue(muted_calls_.count(call) != 0 ||
+                                  linphone_call_get_microphone_muted(call) != 0));
+      const auto armed = armed_recordings_.find(call);
+      if (armed != armed_recordings_.end()) {
+        item.emplace(EncodableValue("recordFilePath"), EncodableValue(armed->second.path));
+      }
       AddDetails(item, ReadCallDetails(call));
       if (conference_ && linphone_call_get_conference(call) == conference_.get()) {
         item.emplace(EncodableValue("conferenceId"), EncodableValue(conference_id_));
@@ -1085,7 +1171,9 @@ class Plugin final : public flutter::Plugin {
     if (HasArgument(args, "filePath")) {
       file = PlayableWav(GetString(args, "filePath"));
       if (!file) {
-        result.Error("INVALID_RINGTONE", "Use an absolute path to a 16-bit PCM .wav file.");
+        result.Error("INVALID_RINGTONE",
+                     "Use an absolute path to a 16-bit PCM .wav file that the system code "
+                     "page can hold.");
         return;
       }
     }
@@ -1137,7 +1225,9 @@ class Plugin final : public flutter::Plugin {
     }
     const auto file = PlayableWav(GetString(args, "filePath"));
     if (!file) {
-      result.Error("PLAYBACK_FILE_ERROR", "Use an absolute path to a 16-bit PCM .wav file.");
+      result.Error("PLAYBACK_FILE_ERROR",
+                   "Use an absolute path to a 16-bit PCM .wav file that the system code "
+                   "page can hold.");
       return;
     }
     if (CurrentCall()) {
@@ -1181,6 +1271,16 @@ class Plugin final : public flutter::Plugin {
       result.Error("INVALID_ARGUMENT", "Choose UDP, TCP, or TLS.");
       return;
     }
+    const auto* display_value = FindArgument(call, "displayName");
+    if (HasArgument(call, "displayName") && !std::get_if<std::string>(display_value)) {
+      result.Error("INVALID_ARGUMENT", "The display name must be a string.");
+      return;
+    }
+    const auto expiry = GetInteger(call, "expirySeconds");
+    if (HasArgument(call, "expirySeconds") && (!expiry || *expiry < 1 || *expiry > INT32_MAX)) {
+      result.Error("INVALID_ARGUMENT", "The registration expiry must be at least one second.");
+      return;
+    }
     if (!Start(result)) return;
     auto identity = ParseAddress(*identity_uri, true);
     auto registrar = ParseAddress(*registrar_uri, false);
@@ -1200,6 +1300,10 @@ class Plugin final : public flutter::Plugin {
       }
       return;
     }
+    // The SDK quotes and escapes it.
+    if (const auto* name = GetString(call, "displayName")) {
+      linphone_address_set_display_name(identity.get(), name->c_str());
+    }
     AccountParams params(linphone_core_create_account_params(core_),
                          linphone_account_params_unref);
     if (!params ||
@@ -1209,6 +1313,9 @@ class Plugin final : public flutter::Plugin {
                                                   registrar.get()) != 0) {
       result.Error("SDK_REJECTED", "Could not prepare the SIP account.");
       return;
+    }
+    if (expiry) {
+      linphone_account_params_set_expires(params.get(), static_cast<int>(*expiry));
     }
     linphone_account_params_set_push_notification_allowed(params.get(), FALSE);
     linphone_account_params_set_remote_push_notification_allowed(params.get(),
@@ -1291,12 +1398,79 @@ class Plugin final : public flutter::Plugin {
     return params;
   }
 
+  // Arms the call with a new file in the recording directory. Does nothing when
+  // there is none or it is not usable now: a call never fails because of
+  // recording.
+  void ArmFromDirectory(LinphoneCallParams* params, std::optional<std::string>& armed) const {
+    if (recording_directory_.empty() || !IsRecordingDirectory(recording_directory_)) return;
+    std::random_device random;
+    std::wstring name = L"call";
+    for (int part = 0; part < 4; ++part) name += L"-" + std::to_wstring(random());
+    const auto file = recording_directory_ / (name + L".wav");
+    const std::string path = PathUtf8(file);
+    const auto sdk_path = SdkPath(file);
+    if (!sdk_path || !FreshRecordingPath(path)) return;
+    armed = path;
+    linphone_call_params_set_record_file(params, sdk_path->c_str());
+  }
+
+  void SetRecordingDirectory(const flutter::MethodCall<EncodableValue>& args,
+                             MethodResult& result) {
+    std::filesystem::path directory;
+    if (HasArgument(args, "directoryPath")) {
+      const auto* path = GetString(args, "directoryPath");
+      if (path) directory = PathFromUtf8(*path).lexically_normal();
+      if (!path || !IsRecordingDirectory(directory)) {
+        result.Error("RECORDING_PATH_INVALID",
+                     "Use an absolute path to a writable local folder that the system "
+                     "code page can hold.");
+        return;
+      }
+    }
+    recording_directory_ = std::move(directory);
+    result.Success();
+  }
+
+  void SetIncomingCallTimeout(const flutter::MethodCall<EncodableValue>& args,
+                              MethodResult& result) {
+    const auto seconds = GetInteger(args, "seconds");
+    if (!seconds || *seconds < 1 || *seconds > INT32_MAX) {
+      result.Error("INVALID_ARGUMENT", "Provide a timeout of at least one second.");
+      return;
+    }
+    if (!Start(result)) return;
+    linphone_core_set_inc_timeout(core_, static_cast<int>(*seconds));
+    result.Success();
+  }
+
+  void SetCallMicrophoneMuted(LinphoneCall* call,
+                              const flutter::MethodCall<EncodableValue>& args,
+                              MethodResult& result) {
+    const auto* value = FindArgument(args, "muted");
+    const auto* muted = value ? std::get_if<bool>(value) : nullptr;
+    if (!muted) {
+      result.Error("INVALID_ARGUMENT", "Provide a boolean muted value.");
+      return;
+    }
+    if (linphone_call_get_conference(call)) {
+      result.Error("CALL_WRONG_STATE", "Mute a conference with setConferenceMicrophoneMuted.");
+      return;
+    }
+    if (*muted) muted_calls_.insert(call);
+    else muted_calls_.erase(call);
+    linphone_call_set_microphone_muted(call, *muted);
+    result.Success();
+  }
+
   bool PrepareRecording(const flutter::MethodCall<EncodableValue>& args,
                         LinphoneCallParams* params,
                         std::optional<std::string>& armed,
                         MethodResult& result) {
     const auto* value = FindArgument(args, "recordFilePath");
-    if (!value || std::holds_alternative<std::monostate>(*value)) return true;
+    if (!value || std::holds_alternative<std::monostate>(*value)) {
+      ArmFromDirectory(params, armed);
+      return true;
+    }
     const auto* path = GetString(args, "recordFilePath");
     if (!path || !FreshRecordingPath(*path) ||
         std::any_of(armed_recordings_.begin(), armed_recordings_.end(),
@@ -1305,8 +1479,13 @@ class Plugin final : public flutter::Plugin {
                    "Choose a new absolute WAV file in an existing local directory.");
       return false;
     }
+    const auto sdk_path = SdkPath(PathFromUtf8(*path));
+    if (!sdk_path) {
+      result.Error("RECORDING_PATH_INVALID", kUnsupportedPath);
+      return false;
+    }
     armed = *path;
-    linphone_call_params_set_record_file(params, path->c_str());
+    linphone_call_params_set_record_file(params, sdk_path->c_str());
     return true;
   }
 
@@ -1377,6 +1556,8 @@ class Plugin final : public flutter::Plugin {
       return;
     }
     if (!PrepareRecording(args, params.get(), armed, result)) return;
+    // Muted while it rang: answering must not open the microphone.
+    if (muted_calls_.count(call)) linphone_call_params_enable_mic(params.get(), FALSE);
     if (linphone_call_accept_with_params(call, params.get()) != 0) {
       result.Error("SDK_REJECTED", "Liblinphone could not answer the call.");
       return;
@@ -1394,6 +1575,7 @@ class Plugin final : public flutter::Plugin {
     auto* call = RequireCall(args, result);
     if (!call) return;
     if (method == "answerCall") return Answer(call, args, result);
+    if (method == "setCallMicrophoneMuted") return SetCallMicrophoneMuted(call, args, result);
     if (method == "startRecording" || method == "stopRecording") {
       return RecordingCommand(method, call, args, result);
     }
@@ -1571,6 +1753,7 @@ class Plugin final : public flutter::Plugin {
       result.Error("SDK_REJECTED", "Liblinphone could not merge all selected calls.");
       return;
     }
+    for (auto* leg : selected) muted_calls_.erase(leg);  // The conference rules now.
     audio_monitor_.Commit(conference_id_);
     SyncConference();
     result.Success(EncodableValue(conference_id_));
@@ -1589,7 +1772,12 @@ class Plugin final : public flutter::Plugin {
       result.Error("RECORDING_PATH_INVALID", "Use a fresh absolute WAV path in an existing folder.");
       return;
     }
-    if (!StartConferenceRecorder(conference_.get(), path->c_str())) {
+    const auto sdk_path = SdkPath(PathFromUtf8(*path));
+    if (!sdk_path) {
+      result.Error("RECORDING_PATH_INVALID", kUnsupportedPath);
+      return;
+    }
+    if (!StartConferenceRecorder(conference_.get(), sdk_path->c_str())) {
       Emit("recording", "Failed", "conferenceId", conference_id_);
       result.Error("SDK_REJECTED", "Liblinphone did not enter recording state.");
       return;
@@ -1665,7 +1853,12 @@ class Plugin final : public flutter::Plugin {
         accepted = AddConferenceCall(conference, leg.get());
         // The SDK joins the local user for a running leg but not for a held
         // one. The snapshot shows it when another call blocks the audio.
-        if (accepted) JoinLocalMixer(conference);
+        if (accepted) {
+          JoinLocalMixer(conference);
+          // As in MergeCalls: the conference's microphone rules from here on.
+          muted_calls_.erase(call);
+          linphone_call_set_microphone_muted(call, FALSE);
+        }
       } else {
         if (linphone_call_get_conference(call) != conference) {
           result.Error("CALL_NOT_IN_CONFERENCE", "The call is not part of this conference.");
@@ -1762,7 +1955,9 @@ class Plugin final : public flutter::Plugin {
           EncodableValue("conferenceMicrophone"),
           EncodableValue("conferenceAudioSummary"), EncodableValue("playback"),
           EncodableValue("userAgent"), EncodableValue("registrationRefresh"),
-          EncodableValue("multipleAccounts"),
+          EncodableValue("multipleAccounts"), EncodableValue("recordingDirectory"),
+          EncodableValue("endedCalls"), EncodableValue("accountOptions"),
+          EncodableValue("incomingCallTimeout"), EncodableValue("callMicrophone"),
       }));
     } else if (method == "getCalls") {
       GetCalls(result);
@@ -1771,7 +1966,7 @@ class Plugin final : public flutter::Plugin {
     } else if (method == "answerCall" || method == "rejectCall" ||
                method == "hangUpCall" || method == "holdCall" ||
                method == "resumeCall" || method == "sendDtmf" ||
-               method == "startRecording" ||
+               method == "startRecording" || method == "setCallMicrophoneMuted" ||
                method == "stopRecording" || method == "transferCall" ||
                method == "transferCallToCall") {
       CallCommand(method, call, result);
@@ -1817,6 +2012,12 @@ class Plugin final : public flutter::Plugin {
       SetUserAgent(call, result);
     } else if (method == "refreshRegistration") {
       RefreshRegistration(call, result);
+    } else if (method == "setRecordingDirectory") {
+      SetRecordingDirectory(call, result);
+    } else if (method == "takeEndedCalls") {
+      TakeEndedCalls(result);
+    } else if (method == "setIncomingCallTimeout") {
+      SetIncomingCallTimeout(call, result);
     } else if (method == "startPlayback") {
       StartPlayback(call, result);
     } else if (method == "stopPlayback") {
@@ -1893,12 +2094,17 @@ class Plugin final : public flutter::Plugin {
   std::map<LinphoneCall*, std::string> call_ids_;
   std::map<LinphoneCall*, std::string> call_accounts_;
   std::set<LinphoneCall*> hidden_calls_;
+  // Muted one by one. Without an audio stream, as after an INVITE without SDP,
+  // the SDK neither keeps nor reports a call's mute.
+  std::set<LinphoneCall*> muted_calls_;
   struct ArmedRecording {
     std::string path;
     bool started;
     bool active;
   };
   std::map<LinphoneCall*, ArmedRecording> armed_recordings_;
+  std::filesystem::path recording_directory_;  // Empty: only explicit paths are armed.
+  std::deque<EncodableValue> ended_calls_;      // Oldest first.
   bool dnd_ = false;
   bool ringer_selected_ = false;
   bool audio_route_changed_ = false;

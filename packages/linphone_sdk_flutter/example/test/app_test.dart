@@ -13,6 +13,7 @@ void main() {
     bool conferenceRecording = true,
     bool conferenceStatistics = true,
     bool foregroundService = false,
+    bool accountOptions = false,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -20,7 +21,8 @@ void main() {
     native = FakeSip()
       ..conferenceRecording = conferenceRecording
       ..conferenceStatistics = conferenceStatistics
-      ..foregroundService = foregroundService;
+      ..foregroundService = foregroundService
+      ..accountOptions = accountOptions;
     await tester.pumpWidget(const SoftphoneApp());
     await tester.pumpAndSettle();
   }
@@ -49,6 +51,20 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Required'), findsNWidgets(3));
     expect(native.methods, isNot(contains('register')));
+    await closeApp(tester);
+  });
+
+  testWidgets('the account page offers a display name if supported', (
+    tester,
+  ) async {
+    await openApp(tester, phone);
+    expect(find.byKey(const Key('displayName')), findsNothing);
+    await closeApp(tester);
+
+    await openApp(tester, phone, accountOptions: true);
+    await tester.enterText(find.byKey(const Key('displayName')), 'Rahim');
+    await signIn(tester);
+    expect((native.argumentsOf('register')! as Map)['displayName'], 'Rahim');
     await closeApp(tester);
   });
 
