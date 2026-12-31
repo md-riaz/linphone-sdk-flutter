@@ -1,3 +1,12 @@
+## 5.5.49-rc.5
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add the methods, types and capabilities for call details, call statistics,
+  settings, playback, several accounts and the Android foreground service.
+- **Migration:** `rejectCall` has an optional `reason` parameter, which platform
+  implementations must accept. `SipEventKind` has the new value `audioDevices`.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

@@ -22,8 +22,8 @@ All five adapters report every capability in the table, except that iOS and
 Android do not report `ringerDevice` and only Android reports
 `foregroundService`. `5.5.49-rc.3` and earlier releases do not
 have `conferencePresence`, `conferenceRecording` or `conferenceStatistics`, and
-`5.5.49-rc.4` and earlier do not have those from `callDetails` on. An adapter that supports only basic calling may report an
-empty set. A missing capability must not be silently treated as a successful
+`5.5.49-rc.4` and earlier do not have those from `callDetails` on. An adapter
+that supports only basic calling may report an empty set. A missing capability must not be silently treated as a successful
 unused operation.
 
 | Capability | Advertised operation group |

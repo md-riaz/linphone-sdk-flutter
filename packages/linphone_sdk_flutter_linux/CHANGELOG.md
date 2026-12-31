@@ -1,3 +1,20 @@
+## 5.5.49-rc.5
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add call details, call statistics, codec order, STUN and ICE, microphone gain,
+  ringtone, ringing device, conference microphone mute, conference audio summary,
+  WAV playback, User-Agent and registration refresh.
+- Add several accounts at once.
+- Fix the crash when dialing with Flutter 3.50.x. The runner workaround is no
+  longer needed.
+- Fix conferences that could lose about half a second of speech when the first
+  packets of a stream arrived out of order.
+- Remove the password from memory after `unregister()`. The SDK kept a copy until
+  `shutdown()`.
+- Fix accounts that could stay registered at the server when they were removed
+  before it had answered.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

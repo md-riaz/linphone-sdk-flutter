@@ -1,3 +1,27 @@
+## 5.5.49-rc.5
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add several accounts at once: `addAccount`, `removeAccount`, `getAccounts`, and
+  `accountId` on calls and events. `register` and `unregister` work as before.
+- Add an optional Android foreground service that keeps accounts and calls while
+  the app is closed, with incoming and active call notifications. It has not been
+  run on a device.
+- Add call details (SIP result, outcome, remote hold, transfer state), rejecting
+  as busy, statistics of one call and an audio summary of a conference.
+- Add codec order, STUN and ICE, microphone gain, ringtone, ringing device on
+  desktop, conference microphone mute, WAV playback, User-Agent and registration
+  refresh.
+- **Migration:** `SipEventKind` has the new value `audioDevices`, so an exhaustive
+  `switch` needs a case for it. If your app imports its own class named
+  `SipAccount`, add `hide SipAccount` to one of the imports.
+- Fix conferences that could lose about half a second of speech when the first
+  packets of a stream arrived out of order.
+- Fix the crash when dialing on Linux with Flutter 3.50.x. The runner workaround
+  is no longer needed.
+- iOS, macOS, Linux and Windows: remove the password from memory after
+  `unregister()`. The SDK kept a copy until `shutdown()`.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.

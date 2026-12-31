@@ -1,3 +1,16 @@
+## 5.5.49-rc.5
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add call details, call statistics, codec order, STUN and ICE, microphone gain,
+  ringtone, conference microphone mute, conference audio summary, WAV
+  playback, User-Agent and registration refresh.
+- Add several accounts at once.
+- Add an optional foreground service, `LinphoneCallService`, with incoming and
+  active call notifications. The app declares it. It has not been run on a device.
+- Fix conferences that could lose about half a second of speech when the first
+  packets of a stream arrived out of order.
+
 ## 5.5.49-rc.4
 
 Pre-release candidate pinned to Liblinphone 5.5.49.
