@@ -3,7 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
+// The example keeps its own SipAccount for the sign-in form.
+import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart' hide SipAccount;
 
 import 'sip_address.dart';
 
