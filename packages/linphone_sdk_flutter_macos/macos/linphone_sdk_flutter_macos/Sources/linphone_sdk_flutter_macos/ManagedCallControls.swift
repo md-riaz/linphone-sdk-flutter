@@ -12,6 +12,119 @@ struct ManagedCallFailure: Error {
     }
 }
 
+// Counts audio faults that the SDK reports only as log text. Keeps numbers, never text.
+//
+// It adds a bctoolbox handler of its own: setting a LoggingService callback in 5.5.49
+// also turns off the SDK's console output. Linphone's Swift module does not promise
+// these C functions, so look them up; without them the fault values stay unknown.
+private final class SdkFaults {
+    static let shared = SdkFaults()
+
+    // Every Apple ABI passes a va_list as one pointer. Swift does not accept its own
+    // CVaListPointer in a C function type, so vsnprintf is looked up as well.
+    private typealias Arguments = UnsafeMutableRawPointer
+    private typealias Callback = @convention(c) (
+        UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UInt32, UnsafePointer<CChar>?, Arguments?
+    ) -> Void
+    private typealias Format = @convention(c) (
+        UnsafeMutablePointer<CChar>, Int, UnsafePointer<CChar>, Arguments?
+    ) -> CInt
+    private typealias Destroy = @convention(c) (OpaquePointer?) -> Void
+    private typealias Create = @convention(c) (Callback, Destroy, UnsafeMutableRawPointer?) -> OpaquePointer?
+    private typealias Register = @convention(c) (OpaquePointer) -> Void
+    private typealias LevelEnabled = @convention(c) (UnsafePointer<CChar>, UInt32) -> CInt
+
+    private struct Sdk {
+        let handler: OpaquePointer
+        let add: Register
+        let remove: Register
+        let levelEnabled: LevelEnabled
+        let print: Format
+    }
+
+    // Lines come from any thread. The lock is held only to add up numbers.
+    private let lock = NSLock()
+    private var values = SdkFaults.none
+    private let sdk: Sdk?
+    private var listening = false
+
+    private static let none = ["mixerCuts": 0, "mixerCutMs": 0, "jitterBufferResets": 0, "worstTickerDelayMs": 0]
+    private static let warning: UInt32 = 1 << 3
+    private static let error: UInt32 = 1 << 4
+
+    private init() {
+        func symbol<T>(_ name: String, as type: T.Type) -> T? {
+            dlsym(dlopen(nil, RTLD_NOW), name).map { unsafeBitCast($0, to: type) }
+        }
+        guard let create = symbol("bctbx_create_log_handler", as: Create.self),
+              let add = symbol("bctbx_add_log_handler", as: Register.self),
+              let remove = symbol("bctbx_remove_log_handler", as: Register.self),
+              let levelEnabled = symbol("bctbx_log_level_enabled", as: LevelEnabled.self),
+              let print = symbol("vsnprintf", as: Format.self),
+              // One handler for the process, so there is nothing to free.
+              let handler = create({ _, _, _, format, arguments in
+                  if let format { SdkFaults.shared.read(format, arguments) }
+              }, { _ in }, nil) else {
+            sdk = nil
+            return
+        }
+        sdk = Sdk(handler: handler, add: add, remove: remove, levelEnabled: levelEnabled, print: print)
+    }
+
+    // The SDK's handler list has no lock: change it only while no media runs.
+    func listen(_ enabled: Bool) {
+        guard let sdk, listening != enabled else { return }
+        listening = enabled
+        if enabled { sdk.add(sdk.handler) } else { sdk.remove(sdk.handler) }
+    }
+
+    func restart() {
+        lock.lock()
+        defer { lock.unlock() }
+        values = Self.none
+    }
+
+    // Nil when the process's log level hides the messages.
+    var counts: [String: Int]? {
+        guard let sdk, listening, sdk.levelEnabled("mediastreamer", Self.warning) != 0,
+              sdk.levelEnabled("ortp", Self.error) != 0 else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
+
+    // Texts from audiomixer.c, jitterctl.c and msticker.c.
+    private func read(_ format: UnsafePointer<CChar>, _ arguments: Arguments?) {
+        if strstr(format, "Too much data in channel ") != nil {
+            let cut = number(after: ", ", format, arguments)
+            add(["mixerCuts": 1, "mixerCutMs": cut])
+        } else if strstr(format, "Jitter buffer stays unconverged") != nil {
+            add(["jitterBufferResets": 1])
+        } else if strstr(format, "We are late of ") != nil {
+            let delay = number(after: "We are late of ", format, arguments)
+            lock.lock()
+            defer { lock.unlock() }
+            values["worstTickerDelayMs"] = max(values["worstTickerDelayMs"] ?? 0, delay)
+        }
+    }
+
+    private func add(_ faults: [String: Int]) {
+        lock.lock()
+        defer { lock.unlock() }
+        values.merge(faults, uniquingKeysWith: +)
+    }
+
+    private func number(
+        after marker: String, _ format: UnsafePointer<CChar>, _ arguments: Arguments?
+    ) -> Int {
+        var text = [CChar](repeating: 0, count: 200)
+        _ = sdk?.print(&text, text.count, format, arguments)
+        let line = String(cString: text)
+        guard let start = line.range(of: marker)?.upperBound else { return 0 }
+        return Int(line[start...].prefix { $0.isNumber }) ?? 0
+    }
+}
+
 // The adapter owns this object and calls it only on the Liblinphone main loop.
 final class ManagedCallControls {
     static let methods: Set<String> = [
@@ -22,16 +135,82 @@ final class ManagedCallControls {
         "endConference", "getAudioDevices", "setAudioDevices",
         "transferCall", "transferCallToCall",
         "startConferenceRecording", "stopConferenceRecording", "getConferenceStatistics",
+        "getCallStatistics", "getAudioCodecs", "setAudioCodecs", "setNatPolicy", "setMicrophoneGain",
+        "setRingtone", "setRingerDevice", "setConferenceMicrophoneMuted", "getConferenceAudioSummary",
+        "startPlayback", "stopPlayback", "isPlaybackActive", "setUserAgent", "refreshRegistration",
     ]
+
+    // These work without an account, so the adapter starts the Core for them.
+    static let coreStarters: Set<String> = {
+        var names: Set<String> = [
+            "getAudioCodecs", "setAudioCodecs", "setNatPolicy", "setMicrophoneGain", "setRingtone",
+            "startPlayback", "setUserAgent",
+        ]
+        #if os(macOS)
+        names.insert("setRingerDevice")
+        #endif
+        return names
+    }()
 
     private struct ConferenceSnapshot: Equatable {
         let id: String
         let state: String
         let joined: Bool
         let callIds: [String]
+        let microphoneMuted: Bool
 
         var wire: [String: Any] {
-            ["id": id, "state": state, "joined": joined, "callIds": callIds]
+            ["id": id, "state": state, "joined": joined, "callIds": callIds,
+             "microphoneMuted": microphoneMuted]
+        }
+    }
+
+    private struct ConferenceAudio {
+        let id: String
+        var callIds: Set<String> = []
+        private let started = ProcessInfo.processInfo.systemUptime
+        private var worst: [String: Double] = [:]
+        private var faults: [String: Int]?
+        private var endedAfterMs: Int?
+
+        private static let worstKeys = [
+            "lossPercent": "worstLossPercent", "latePercent": "worstLatePercent",
+            "remoteLossPercent": "worstRemoteLossPercent", "roundTripMs": "worstRoundTripMs",
+            "jitterBufferMs": "worstJitterBufferMs",
+        ]
+
+        init(id: String) {
+            self.id = id
+            SdkFaults.shared.restart()
+            faults = SdkFaults.shared.counts
+        }
+
+        mutating func sample(_ legs: [[String: Any]]) {
+            guard endedAfterMs == nil else { return }
+            for leg in legs {
+                for (key, name) in Self.worstKeys {
+                    if let value = leg[key] as? Double { worst[name] = max(worst[name] ?? value, value) }
+                }
+            }
+            // Messages hidden for a while are missing in the sums, so stay unknown.
+            if faults != nil { faults = SdkFaults.shared.counts }
+        }
+
+        mutating func end() {
+            guard endedAfterMs == nil else { return }
+            sample([])
+            endedAfterMs = elapsedMs
+        }
+
+        private var elapsedMs: Int { Int((ProcessInfo.processInfo.systemUptime - started) * 1000) }
+
+        var wire: [String: Any] {
+            var values: [String: Any] = worst
+            faults?.forEach { values[$0.key] = $0.value }
+            values["conferenceId"] = id
+            values["durationMs"] = endedAfterMs ?? elapsedMs
+            values["legCount"] = callIds.count
+            return values
         }
     }
 
@@ -44,21 +223,56 @@ final class ManagedCallControls {
     private var reportedConference: ConferenceSnapshot?
     // Set only while the mixer of the current conference records.
     private var conferenceRecordingPath: String?
+    // The running conference, or the last one.
+    private var conferenceAudio: ConferenceAudio?
+    private var conferenceSampler: Timer?
+    private var player: Player?
+    private var playbackEndTimer: Timer?
+    private var customRingtone = false
+    private var sdkRingtone: String?
     private var doNotDisturb = false
+    private var deviceEventPending = false
     private var eventGeneration = 0
 
     private static let endingStates: [Call.State] = [.End, .Error, .Released]
     private static let incomingStates: [Call.State] = [.IncomingReceived, .IncomingEarlyMedia]
     private static let mergeableStates: [Call.State] = [.StreamsRunning, .Paused, .PausedByRemote]
+    private static let localHoldStates: [Call.State] = [.Pausing, .Paused, .Resuming]
+    private static let negotiatedStates: [Call.State] = localHoldStates + [
+        .OutgoingEarlyMedia, .IncomingEarlyMedia, .Connected, .StreamsRunning, .PausedByRemote,
+        .Updating, .UpdatedByRemote,
+    ]
 
     func configure(_ sdk: Core) {
+        SdkFaults.shared.listen(true)
+        // With the default "rls", two swapped first packets after a stream (re)start
+        // raise the jitter buffer to its 500 ms limit (reproduced with 5.5.49), and
+        // the mixer then drops about half a second of speech.
+        sdk.config?.setString(section: "rtp", key: "jitter_buffer_algorithm", value: "basic")
         sdk.maxCalls = 8
         sdk.echoCancellerFilterName = Self.standaloneEchoCanceller
         applyDnd(sdk)
     }
 
+    // Call before stopping the Core: its mixer and player must close first.
+    func coreStopping() {
+        finishConferenceRecording()
+        stopPlayback()
+    }
+
+    func coreStopped() {
+        SdkFaults.shared.listen(false)
+    }
+
     func reset() {
         eventGeneration += 1
+        coreStopped()
+        conferenceSampler?.invalidate()
+        conferenceSampler = nil
+        conferenceAudio = nil
+        customRingtone = false
+        sdkRingtone = nil
+        deviceEventPending = false
         ids.removeAll()
         deferredDeclines.removeAll()
         recordingPaths.removeAll()
@@ -88,6 +302,12 @@ final class ManagedCallControls {
             }
             return
         }
+        // The SDK reports the state before it rings or starts the media.
+        if !Self.endingStates.contains(state) {
+            stopPlayback()
+            // Muting a conference also mutes its calls, and that outlasts the conference.
+            if call.conference == nil, call.microphoneMuted { call.microphoneMuted = false }
+        }
         if Self.endingStates.contains(state) {
             if recordingCalls.remove(id) != nil {
                 let path = recordingPaths[id]
@@ -96,7 +316,7 @@ final class ManagedCallControls {
                 // file after returning from the SDK notification.
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.eventGeneration == token else { return }
-                    let saved = path.map(self.isWrittenRecording) ?? false
+                    let saved = path.map(self.isWaveFile) ?? false
                     self.onEvent?(["kind": "recording", "state": saved ? "Stopped" : "Failed", "callId": id])
                 }
             }
@@ -118,6 +338,35 @@ final class ManagedCallControls {
         }
     }
 
+    func reportCall(_ call: Call) {
+        // Skip calls that are hidden or already released.
+        guard let pointer = call.getCobject, let id = ids[pointer],
+              !deferredDeclines.contains(pointer) else { return }
+        onEvent?(callEvent(id: id, state: String(describing: call.state), call: call))
+    }
+
+    // One route change is reported per call and once more for the Core.
+    func audioDeviceChanged(_ sdk: Core) {
+        guard !deviceEventPending else { return }
+        deviceEventPending = true
+        let token = eventGeneration
+        DispatchQueue.main.async { [weak self, weak sdk] in
+            guard let self, let sdk, self.eventGeneration == token else { return }
+            self.deviceEventPending = false
+            for call in self.liveCalls(sdk) { self.reportCall(call) }
+        }
+    }
+
+    func audioDevicesUpdated() {
+        onEvent?(["kind": "audioDevices", "state": "Changed"])
+    }
+
+    func registrationEvent(_ account: Account, _ state: RegistrationState) -> [String: Any] {
+        var event: [String: Any] = ["kind": "registration", "state": String(describing: state)]
+        event["result"] = sipResult(account.errorInfo)
+        return event
+    }
+
     func conferenceState(_ sdk: Core, _ changed: Conference, _ state: Conference.State) {
         guard let conference, conference.value.getCobject == changed.getCobject else { return }
         // The recording result goes out before the conference's ended event.
@@ -134,6 +383,10 @@ final class ManagedCallControls {
         guard let conference, conference.value.getCobject == changed.getCobject,
               [.TerminationPending, .Terminated, .Deleted, .CreationFailed].contains(state) else { return }
         finishConferenceRecording()
+        guard conferenceAudio?.id == conference.id else { return }
+        conferenceSampler?.invalidate()
+        conferenceSampler = nil
+        conferenceAudio?.end()
     }
 
     // Closes the mixer file, which is when the SDK writes the WAV header. Returns
@@ -144,7 +397,7 @@ final class ManagedCallControls {
         conferenceRecordingPath = nil
         // A torn down mixer has closed the file itself, so only the file counts.
         _ = conference.value.stopRecording()
-        let saved = !conference.value.isRecording && isWrittenRecording(path)
+        let saved = !conference.value.isRecording && isWaveFile(path)
         onEvent?(conferenceRecordingEvent(saved ? "Stopped" : "Failed", id: conference.id))
         return saved
     }
@@ -166,13 +419,22 @@ final class ManagedCallControls {
     func handle(
         _ method: String, args: [String: Any], sdk: Core?,
         dial: (String, String?) throws -> Call,
-        answer: (Call, String?) throws -> Void
+        answer: (Call, String?) throws -> Void,
+        refresh: () throws -> Void
     ) throws -> Any? {
         switch method {
         case "getManagedCapabilities":
-            return ["multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
-                    "conferencePresence", "conferenceRecording",
-                    "conferenceStatistics"]
+            var capabilities = [
+                "multiCall", "recording", "doNotDisturb", "conference", "audioDevices", "transfer",
+                "conferencePresence", "conferenceRecording", "conferenceStatistics", "callDetails",
+                "callStatistics", "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
+                "conferenceMicrophone", "conferenceAudioSummary", "playback", "userAgent",
+                "registrationRefresh",
+            ]
+            #if os(macOS)
+            capabilities.append("ringerDevice")
+            #endif
+            return capabilities
         case "getCalls":
             return try liveCalls(sdk).map { call in
                 var snapshot = addressing(call)
@@ -180,6 +442,7 @@ final class ManagedCallControls {
                 snapshot["state"] = String(describing: call.state)
                 snapshot["direction"] = call.dir == .Incoming ? "incoming" : "outgoing"
                 snapshot["conferenceId"] = conferenceId(for: call)
+                snapshot["details"] = details(call, state: call.state)
                 return snapshot
             }
         case "setDoNotDisturb":
@@ -206,7 +469,11 @@ final class ManagedCallControls {
             guard Self.incomingStates.contains(call.state) else {
                 throw ManagedCallFailure("CALL_NOT_RINGING", "There is no ringing call with that id.")
             }
-            try call.decline(reason: .Declined)
+            switch args["reason"] {
+            case nil, is NSNull, "declined" as String: try call.decline(reason: .Declined)
+            case "busy" as String: try call.decline(reason: .Busy)
+            default: throw invalid("reason")
+            }
         case "hangUpCall":
             try requireCall(string(args, "callId"), sdk).terminate()
         case "holdCall":
@@ -257,7 +524,7 @@ final class ManagedCallControls {
             }
             call.stopRecording()
             if !call.isRecording { recordingCalls.remove(id) }
-            let saved = !call.isRecording && isWrittenRecording(path)
+            let saved = !call.isRecording && isWaveFile(path)
             onEvent?(["kind": "recording", "state": saved ? "Stopped" : "Failed", "callId": id])
             guard saved else {
                 throw ManagedCallFailure("RECORDING_FAILED", "No finalized WAV with audio was produced.")
@@ -315,14 +582,17 @@ final class ManagedCallControls {
             let value = try sdk.createConferenceWithParams(params: params)
             let id = UUID().uuidString
             conference = (id, value)
+            let audio = ConferenceAudio(id: id)
             guard merge(calls, into: value) else {
                 // Keep the ID of a mixer that still has calls visible to the app.
                 if let snapshot = conferenceSnapshot(sdk), !snapshot.callIds.isEmpty {
+                    trackConferenceAudio(audio, sdk)
                     reportedConference = snapshot
                     onEvent?(conferenceEvent(snapshot, state: "RollbackFailed"))
                 }
                 throw ManagedCallFailure("CONFERENCE_FAILED", "Liblinphone could not merge all selected calls.")
             }
+            trackConferenceAudio(audio, sdk)
             syncConference(sdk)
             return id
         case "addConferenceCall":
@@ -362,10 +632,21 @@ final class ManagedCallControls {
             syncConference(sdk)
         case "getConference":
             return conferenceSnapshot(sdk)?.wire
+        case "setConferenceMicrophoneMuted":
+            let target = try requireActiveConference(args)
+            guard let muted = args["muted"] as? Bool else { throw invalid("muted") }
+            target.microphoneMuted = muted
+            guard target.microphoneMuted == muted else {
+                throw ManagedCallFailure("CONFERENCE_FAILED", "Liblinphone could not change the microphone.")
+            }
+            syncConference(sdk)
         case "getConferenceStatistics":
             let target = try requireConference(args)
-            guard let sdk else { throw ManagedCallFailure("NOT_READY", "Start the managed Core first.") }
-            return try conferenceStatistics(target, id: string(args, "conferenceId"), sdk: sdk)
+            return try conferenceStatistics(target, id: string(args, "conferenceId"), sdk: requireCore(sdk))
+        case "getConferenceAudioSummary":
+            return conferenceAudio?.wire
+        case "getCallStatistics":
+            return try legStatistics(requireCall(string(args, "callId"), sdk))
         case "endConference":
             let target = try requireConference(args)
             finishConferenceRecording()
@@ -390,10 +671,11 @@ final class ManagedCallControls {
             return (sdk?.extendedAudioDevices ?? []).map { device in
                 ["id": device.id, "name": device.deviceName,
                  "canRecord": device.hasCapability(capability: .CapabilityRecord),
-                 "canPlay": device.hasCapability(capability: .CapabilityPlay)] as [String: Any]
+                 "canPlay": device.hasCapability(capability: .CapabilityPlay),
+                 "type": String(describing: device.type)] as [String: Any]
             }
         case "setAudioDevices":
-            guard let sdk else { throw ManagedCallFailure("NOT_READY", "Start the managed Core first.") }
+            let sdk = try requireCore(sdk)
             let input = try resolveDevice(args, key: "inputId", core: sdk, capability: .CapabilityRecord)
             let output = try resolveDevice(args, key: "outputId", core: sdk, capability: .CapabilityPlay)
             if let input {
@@ -404,10 +686,51 @@ final class ManagedCallControls {
                 sdk.defaultOutputAudioDevice = output
                 sdk.outputAudioDevice = output
             }
+        case "setRingerDevice":
+            #if os(macOS)
+            try setRinger(string(args, "deviceId"), requireCore(sdk))
+            #else
+            throw ManagedCallFailure("UNSUPPORTED", "The system selects the ringer device.")
+            #endif
+        case "getAudioCodecs":
+            return try selectableCodecs(requireCore(sdk)).map { codec in
+                ["id": codecId(codec), "name": codec.mimeType, "clockRateHz": codec.clockRate,
+                 "channels": codec.channels, "enabled": codec.enabled()] as [String: Any]
+            }
+        case "setAudioCodecs":
+            try setCodecs(args["codecIds"] as? [String] ?? [], requireCore(sdk))
+        case "setNatPolicy":
+            try setNatPolicy(args, requireCore(sdk))
+        case "setMicrophoneGain":
+            let sdk = try requireCore(sdk)
+            guard let decibels = args["decibels"] as? Double, Float(decibels).isFinite else {
+                throw invalid("decibels")
+            }
+            sdk.micGainDb = Float(decibels)
+            // A new gain unmutes the current call's stream, so mute it again.
+            if !sdk.micEnabled { sdk.micEnabled = false }
+        case "setRingtone":
+            try setRingtone(args, requireCore(sdk))
+        case "setUserAgent":
+            let sdk = try requireCore(sdk)
+            try sdk.setUserAgent(name: token(args, "name"), version: token(args, "version"))
+        case "startPlayback":
+            try startPlayback(args, requireCore(sdk))
+        case "stopPlayback":
+            stopPlayback()
+        case "isPlaybackActive":
+            return player?.state == .Playing
+        case "refreshRegistration":
+            try refresh()
         default:
             throw ManagedCallFailure("UNSUPPORTED", "Unsupported managed SDK operation.")
         }
         return nil
+    }
+
+    private func requireCore(_ sdk: Core?) throws -> Core {
+        guard let sdk else { throw ManagedCallFailure("NOT_READY", "Start the managed Core first.") }
+        return sdk
     }
 
     private func liveCalls(_ sdk: Core?) -> [Call] {
@@ -436,7 +759,46 @@ final class ManagedCallControls {
         event["state"] = state
         event["direction"] = call.dir == .Incoming ? "incoming" : "outgoing"
         event["conferenceId"] = conferenceId(for: call)
+        event["details"] = details(call, state: call.state)
         return event
+    }
+
+    // Absent keys mean that the SDK does not know the value.
+    private func details(_ call: Call, state: Call.State) -> [String: Any] {
+        var values: [String: Any] = [:]
+        values["remoteHeld"] = remoteHeld(call, state: state)
+        let transfer = call.transferState
+        if transfer != .Idle { values["transferState"] = String(describing: transfer) }
+        if Self.endingStates.contains(state) {
+            values["outcome"] = call.callLog.map { String(describing: $0.status) }
+        }
+        values["result"] = sipResult(call.errorInfo)
+        values["inputDeviceId"] = call.inputAudioDevice?.id
+        values["outputDeviceId"] = call.outputAudioDevice?.id
+        return values
+    }
+
+    private func remoteHeld(_ call: Call, state: Call.State) -> Bool? {
+        guard state != .PausedByRemote else { return true }
+        guard Self.negotiatedStates.contains(state), let remote = call.remoteParams else { return nil }
+        switch remote.audioDirection {
+        case .SendOnly: return true
+        // A remote end may also answer a local hold with inactive.
+        case .Inactive: return Self.localHoldStates.contains(state) ? nil : true
+        default: return false
+        }
+    }
+
+    // Only codes and names: phrases and warnings are text from the server.
+    private func sipResult(_ info: ErrorInfo?) -> [String: Any]? {
+        guard let info else { return nil }
+        var result: [String: Any] = [:]
+        // A BYE can carry a Q.850 cause instead of a SIP status.
+        let isSip = info.proto.map { $0.isEmpty || $0.uppercased() == "SIP" } ?? true
+        if isSip, info.protocolCode > 0 { result["sipCode"] = info.protocolCode }
+        if info.reason != .None { result["reason"] = String(describing: info.reason) }
+        if info.retryAfter > 0 { result["retryAfterSeconds"] = info.retryAfter }
+        return result.isEmpty ? nil : result
     }
 
     private func conferenceId(for call: Call) -> String? {
@@ -561,7 +923,21 @@ final class ManagedCallControls {
             id: conference.id,
             state: String(describing: state ?? conference.value.state),
             joined: conference.value.isIn,
-            callIds: conferenceCalls(sdk).compactMap { try? identify($0) })
+            callIds: conferenceCalls(sdk).compactMap { try? identify($0) },
+            microphoneMuted: conference.value.microphoneMuted)
+    }
+
+    // Only a conference that came up replaces the last summary.
+    private func trackConferenceAudio(_ audio: ConferenceAudio, _ sdk: Core) {
+        conferenceAudio = audio
+        conferenceAudio?.callIds = Set(conferenceCalls(sdk).compactMap { try? identify($0) })
+        conferenceSampler?.invalidate()
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self, weak sdk] _ in
+            guard let self, let sdk else { return }
+            self.conferenceAudio?.sample(self.conferenceCalls(sdk).compactMap(self.legStatistics))
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        conferenceSampler = timer
     }
 
     private func conferenceEvent(_ snapshot: ConferenceSnapshot, state: String) -> [String: Any] {
@@ -575,10 +951,11 @@ final class ManagedCallControls {
     private func reportConference(_ sdk: Core?, state: Conference.State? = nil) {
         guard let snapshot = conferenceSnapshot(sdk, state: state) else { return }
         reportedConference = snapshot
+        if conferenceAudio?.id == snapshot.id { conferenceAudio?.callIds.formUnion(snapshot.callIds) }
         onEvent?(conferenceEvent(snapshot, state: snapshot.state))
     }
 
-    // Reports membership and joined changes, which have no SDK state callback.
+    // Reports membership, joined and microphone changes, which have no SDK state callback.
     private func syncConference(_ sdk: Core?) {
         guard let snapshot = conferenceSnapshot(sdk), snapshot != reportedConference else { return }
         reportConference(sdk)
@@ -662,6 +1039,139 @@ final class ManagedCallControls {
         return device
     }
 
+    #if os(macOS)
+    // setAudioDevices does not touch this choice.
+    private func setRinger(_ id: String, _ sdk: Core) throws {
+        let devices = sdk.extendedAudioDevices
+        guard devices.contains(where: { $0.id == id && $0.hasCapability(capability: .CapabilityPlay) }) else {
+            throw ManagedCallFailure("AUDIO_DEVICE_UNAVAILABLE", "The requested ringer device is unavailable.")
+        }
+        for device in devices {
+            device.useForRinging = device.id == id && device.hasCapability(capability: .CapabilityPlay)
+        }
+    }
+    #endif
+
+    private func codecId(_ codec: PayloadType) -> String {
+        "\(codec.mimeType)/\(codec.clockRate)/\(codec.channels)"
+    }
+
+    // DTMF events and comfort noise are not codecs that a user can choose.
+    private func selectableCodecs(_ sdk: Core) -> [PayloadType] {
+        sdk.audioPayloadTypes.filter { !["telephone-event", "cn"].contains($0.mimeType.lowercased()) }
+    }
+
+    private func setCodecs(_ ids: [String], _ sdk: Core) throws {
+        let codecs = selectableCodecs(sdk)
+        let selected = ids.map { id in codecs.filter { codecId($0) == id } }
+        guard !ids.isEmpty, Set(ids).count == ids.count, !selected.contains(where: { $0.isEmpty }) else {
+            throw invalid("codecIds")
+        }
+        for codec in codecs { _ = codec.enable(enabled: ids.contains(codecId(codec))) }
+        // The SDK appends the codecs that are not in this list.
+        sdk.audioPayloadTypes = selected.flatMap { $0 }
+    }
+
+    private func setNatPolicy(_ args: [String: Any], _ sdk: Core) throws {
+        guard let ice = args["iceEnabled"] as? Bool else { throw invalid("iceEnabled") }
+        let hasServer = args["stunServer"] != nil && !(args["stunServer"] is NSNull)
+        let server = hasServer ? try token(args, "stunServer") : nil
+        let policy = try sdk.createNatPolicy()
+        policy.clear()
+        policy.stunServer = server
+        policy.stunEnabled = server != nil
+        policy.iceEnabled = ice
+        policy.turnEnabled = false
+        policy.upnpEnabled = false
+        sdk.natPolicy = policy
+    }
+
+    private func setRingtone(_ args: [String: Any], _ sdk: Core) throws {
+        var ringtone = sdkRingtone
+        let custom = args["filePath"] != nil && !(args["filePath"] is NSNull)
+        if custom {
+            guard let path = existingWaveFile(args) else {
+                throw ManagedCallFailure("INVALID_RINGTONE", "Choose an existing, readable WAV file.")
+            }
+            #if os(iOS)
+            // The iOS ringtone player parses this as a URL, so escape the path.
+            ringtone = URL(fileURLWithPath: path).absoluteString
+            #else
+            ringtone = path
+            #endif
+        }
+        guard custom || customRingtone else { return }
+        if !customRingtone { sdkRingtone = sdk.ring }
+        customRingtone = custom
+        sdk.ring = ringtone
+    }
+
+    private func startPlayback(_ args: [String: Any], _ sdk: Core) throws {
+        guard liveCalls(sdk).isEmpty else {
+            throw ManagedCallFailure("CALL_ACTIVE", "End the current call before playing a file.")
+        }
+        let start = try milliseconds(args, "startMs") ?? 0
+        let end = try milliseconds(args, "endMs")
+        guard start < end ?? Int.max else { throw invalid("endMs") }
+        let unplayable = ManagedCallFailure("PLAYBACK_FILE_ERROR", "Choose an existing, readable PCM WAV file.")
+        guard let path = existingWaveFile(args) else { throw unplayable }
+        guard let device = sdk.outputAudioDevice ?? sdk.defaultOutputAudioDevice,
+              let next = try? sdk.createLocalPlayer(
+                  soundCardName: device.id, videoDisplayName: nil, windowId: nil) else {
+            throw ManagedCallFailure("AUDIO_DEVICE_UNAVAILABLE", "No output device is available.")
+        }
+        guard (try? next.open(filename: path)) != nil else { throw unplayable }
+        let duration = next.duration
+        guard start < duration else {
+            next.close()
+            throw invalid("startMs")
+        }
+        stopPlayback()
+        guard start == 0 || (try? next.seek(timeMs: start)) != nil, (try? next.start()) != nil else {
+            next.close()
+            throw unplayable
+        }
+        player = next
+        next.addDelegate(delegate: PlayerDelegateStub(onEofReached: { [weak self] ended in
+            // The player must not be released inside its own callback.
+            DispatchQueue.main.async {
+                if self?.player === ended { self?.stopPlayback() }
+            }
+        }))
+        if let end, end < duration { stopPlayback(next, at: end) }
+    }
+
+    private func stopPlayback(_ player: Player, at end: Int) {
+        let timer = Timer(timeInterval: 0.02, repeats: true) { [weak self, weak player] _ in
+            guard let self, let player, self.player === player,
+                  player.currentPosition >= end else { return }
+            self.stopPlayback()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        playbackEndTimer = timer
+    }
+
+    private func stopPlayback() {
+        playbackEndTimer?.invalidate()
+        playbackEndTimer = nil
+        player?.close()
+        player = nil
+    }
+
+    private func milliseconds(_ args: [String: Any], _ key: String) throws -> Int? {
+        if args[key] == nil || args[key] is NSNull { return nil }
+        guard let value = args[key] as? Int, value >= 0, value <= Int(Int32.max) else { throw invalid(key) }
+        return value
+    }
+
+    private func existingWaveFile(_ args: [String: Any]) -> String? {
+        guard let raw = args["filePath"] as? String, raw.hasPrefix("/"), !raw.utf8.contains(0) else { return nil }
+        let file = URL(fileURLWithPath: raw)
+        let path = file.resolvingSymlinksInPath().path
+        guard file.pathExtension.lowercased() == "wav", isWaveFile(path) else { return nil }
+        return path
+    }
+
     private func optionalRecordingPath(_ args: [String: Any]) throws -> String? {
         if args["recordFilePath"] == nil || args["recordFilePath"] is NSNull { return nil }
         return try recordingPath(string(args, "recordFilePath"))
@@ -700,7 +1210,7 @@ final class ManagedCallControls {
         try? manager.removeItem(atPath: path)
     }
 
-    private func isWrittenRecording(_ path: String) -> Bool {
+    private func isWaveFile(_ path: String) -> Bool {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
               attributes[.type] as? FileAttributeType == .typeRegular,
               let size = attributes[.size] as? NSNumber, size.uint64Value > 44,
@@ -715,6 +1225,14 @@ final class ManagedCallControls {
         guard let value = args[key] as? String, !value.isEmpty, !value.utf8.contains(0) else {
             throw invalid(key)
         }
+        return value
+    }
+
+    // A value that goes into a SIP header or a server address.
+    private func token(_ args: [String: Any], _ key: String) throws -> String {
+        let value = try string(args, key)
+        let forbidden = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+        guard value.rangeOfCharacter(from: forbidden) == nil else { throw invalid(key) }
         return value
     }
 

@@ -96,7 +96,11 @@ public final class LinphoneSdkFlutterIosPlugin: NSObject, FlutterPlugin, Flutter
                     result(FlutterMethodNotImplemented)
                     return
                 }
-                try AppleNativeSdk.requireLegacy(for: self)
+                if ManagedCallControls.coreStarters.contains(call.method) {
+                    try AppleNativeSdk.claimLegacy(for: self)
+                } else {
+                    try AppleNativeSdk.requireLegacy(for: self)
+                }
                 if ["dialCall", "answerCall"].contains(call.method) { try requireMicrophone() }
                 result(try engine.manage(call.method, args: call.arguments as? [String: Any] ?? [:]))
                 return
