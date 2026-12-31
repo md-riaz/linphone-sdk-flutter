@@ -2,34 +2,12 @@
 // Cores in this process call each other over loopback. Each peer plays its own
 // tone and records what it hears. Run through verify_local_conference.sh, which
 // provides virtual audio devices for the host.
-#include <arpa/inet.h>
-#include <linphone/core.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
-#include <chrono>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <functional>
-#include <iterator>
-#include <sstream>
-#include <string>
-#include <thread>
-#include <vector>
-
 #include "../linux/local_conference.h"
+#include "loopback.h"
 
 namespace sdk = linphone_sdk_flutter;
 
 namespace {
-
-constexpr int kHostPort = 25060;
-constexpr int kRegistrarPort = 25079;
-constexpr double kHostTone = 1500;  // Played into the virtual host microphone.
 
 struct Peer {
   const char* name;
@@ -43,108 +21,6 @@ struct Peer {
 std::string work;
 LinphoneCore* host = nullptr;
 std::vector<Peer> peers{{"anna", 25071, 500}, {"ben", 25072, 700}, {"cleo", 25073, 900}};
-
-[[noreturn]] void Fail(const std::string& what) {
-  std::fflush(stdout);
-  std::fprintf(stderr, "FAIL: %s\n", what.c_str());
-  std::_Exit(1);
-}
-
-void Check(bool ok, const std::string& what) {
-  if (!ok) Fail(what);
-  std::printf("ok: %s\n", what.c_str());
-  std::fflush(stdout);
-}
-
-// Accepts every REGISTER, so that the host account gets a contact address. It
-// has its own loopback address: the SDK routes calls to the account domain through it.
-void ServeRegistrar() {
-  static const int fd = [] {
-    const int value = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(kRegistrarPort);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
-    if (value < 0 || bind(value, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
-      Fail("open the registrar port");
-    }
-    return value;
-  }();
-  char buffer[8192];
-  sockaddr_in from{};
-  socklen_t length = sizeof from;
-  const auto count = recvfrom(fd, buffer, sizeof buffer, 0, reinterpret_cast<sockaddr*>(&from), &length);
-  if (count <= 0) return;
-  std::istringstream request(std::string(buffer, static_cast<size_t>(count)));
-  std::string line, reply = "SIP/2.0 200 OK\r\n";
-  if (!std::getline(request, line) || line.rfind("REGISTER ", 0) != 0) return;
-  while (std::getline(request, line) && line != "\r") {
-    for (const char* name : {"Via:", "From:", "To:", "Call-ID:", "CSeq:", "Contact:"}) {
-      if (line.rfind(name, 0) != 0) continue;
-      if (line.back() == '\r') line.pop_back();
-      reply += line + (std::strcmp(name, "To:") == 0 ? ";tag=registrar\r\n" : "\r\n");
-      break;
-    }
-  }
-  reply += "Expires: 3600\r\nContent-Length: 0\r\n\r\n";
-  sendto(fd, reply.data(), reply.size(), 0, reinterpret_cast<sockaddr*>(&from), length);
-}
-
-void Pump(int milliseconds) {
-  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
-  while (std::chrono::steady_clock::now() < end) {
-    ServeRegistrar();
-    linphone_core_iterate(host);
-    for (auto& peer : peers) linphone_core_iterate(peer.core);
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-}
-
-bool Eventually(const std::function<bool()>& condition) {
-  for (int i = 0; i < 600; ++i) {
-    if (condition()) return true;
-    Pump(20);
-  }
-  return false;
-}
-
-void WriteTone(const std::string& path, double frequency) {
-  constexpr uint32_t kRate = 16000, kSamples = kRate * 120;
-  std::ofstream out(path, std::ios::binary);
-  const auto put32 = [&](uint32_t v) { out.write(reinterpret_cast<char*>(&v), 4); };
-  const auto put16 = [&](uint16_t v) { out.write(reinterpret_cast<char*>(&v), 2); };
-  out.write("RIFF", 4); put32(36 + kSamples * 2); out.write("WAVEfmt ", 8);
-  put32(16); put16(1); put16(1); put32(kRate); put32(kRate * 2); put16(2); put16(16);
-  out.write("data", 4); put32(kSamples * 2);
-  for (uint32_t i = 0; i < kSamples; ++i) {
-    put16(static_cast<uint16_t>(static_cast<int16_t>(
-        6000 * std::sin(2 * M_PI * frequency * i / kRate))));
-  }
-}
-
-// Amplitude of one frequency in the last second of a mono 16-bit WAV that is
-// still being written. The SDK fills in its header only when it is closed.
-double Level(const std::string& path, double frequency, uint32_t rate) {
-  std::ifstream in(path, std::ios::binary);
-  std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
-  if (rate == 0 || bytes.size() < 44 + rate) return 0;
-  const size_t count = std::min<size_t>(rate, (bytes.size() - 44) / 2);
-  std::vector<int16_t> samples(count);
-  std::memcpy(samples.data(), bytes.data() + (bytes.size() & ~size_t{1}) - count * 2, count * 2);
-  // Average short blocks: one dropped sample shifts the phase of a tone, which
-  // would cancel it over a long block. Test tones are multiples of 20 Hz.
-  const size_t block = rate / 20;
-  double sum = 0;
-  for (size_t start = 0; start + block <= count; start += block) {
-    double re = 0, im = 0;
-    for (size_t i = 0; i < block; ++i) {
-      re += samples[start + i] * std::cos(2 * M_PI * frequency * i / rate);
-      im += samples[start + i] * std::sin(2 * M_PI * frequency * i / rate);
-    }
-    sum += 2 * std::sqrt(re * re + im * im) / block;
-  }
-  return sum / (count / block);
-}
 
 uint32_t Rate(const Peer& peer) {
   auto* codec = linphone_call_params_get_used_audio_payload_type(linphone_call_get_current_params(peer.host_leg));
@@ -174,35 +50,6 @@ void CheckSilent(const Peer& peer, double frequency, const std::string& who) {
   char detail[64];
   std::snprintf(detail, sizeof detail, " (level %.0f)", level);
   Check(level < 100, std::string(peer.name) + " does not hear " + who + detail);
-}
-
-void OnPeerCall(LinphoneCore*, LinphoneCall* call, LinphoneCallState state, const char*) {
-  if (state == LinphoneCallStateIncomingReceived) linphone_call_accept(call);
-}
-
-LinphoneCore* StartCore(int port, const std::string& identity) {
-  auto* config = linphone_config_new_from_buffer(
-      "[storage]\nuri=null\n[misc]\nconference_type=local\n[sip]\nverify_server_certs=0\n");
-  auto* core = linphone_factory_create_core_with_config_3(linphone_factory_get(), config, nullptr);
-  linphone_config_unref(config);
-  auto* transports = linphone_factory_create_transports(linphone_factory_get());
-  linphone_transports_set_udp_port(transports, port);
-  linphone_transports_set_tcp_port(transports, 0);
-  linphone_transports_set_tls_port(transports, 0);
-  linphone_core_set_transports(core, transports);
-  linphone_transports_unref(transports);
-  linphone_core_enable_ipv6(core, FALSE);
-  linphone_core_set_primary_contact(core, identity.c_str());
-  // Cores must not share audio ports, or they receive each other's packets.
-  const int audio = 20000 + (port - kHostPort) * 200;
-  linphone_core_set_audio_port_range(core, audio, audio + 198);
-  linphone_core_enable_video_capture(core, FALSE);
-  linphone_core_enable_video_display(core, FALSE);
-  linphone_core_set_ring(core, nullptr);
-  // Tones are judged by level, so keep the echo canceller from changing them.
-  linphone_core_enable_echo_cancellation(core, FALSE);
-  if (linphone_core_start(core) != 0) Fail("start Core");
-  return core;
 }
 
 void RegisterHost() {
@@ -612,6 +459,10 @@ int main(int argc, char** argv) {
     linphone_core_set_record_file(peer.core, peer.heard.c_str());
     linphone_core_add_callbacks(peer.core, callbacks);
   }
+  iterate_cores = [] {
+    linphone_core_iterate(host);
+    for (auto& peer : peers) linphone_core_iterate(peer.core);
+  };
   Check(sdk::CreateLocalConference(host) == nullptr, "no conference without an account");
   RegisterHost();
   TestLeaveAndRejoin();
