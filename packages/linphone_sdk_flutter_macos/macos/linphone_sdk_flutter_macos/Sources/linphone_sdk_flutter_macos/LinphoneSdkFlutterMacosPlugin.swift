@@ -34,15 +34,22 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
             case "prepareNativeSdk":
                 result(try AppleNativeSdk.prepare(for: self))
                 return
-            case "register":
+            case "register", "addAccount":
                 try AppleNativeSdk.claimLegacy(for: self)
-                try engine.register(
+                let isRegisterAccount = call.method == "register"
+                let id = try engine.register(
                     identity: try requiredString("identity", in: arguments),
                     registrar: try requiredString("registrar", in: arguments),
                     username: try requiredString("username", in: arguments),
                     password: try requiredString("password", in: arguments, trim: false),
-                    transport: try requiredString("transport", in: arguments)
+                    transport: try requiredString("transport", in: arguments),
+                    isRegisterAccount: isRegisterAccount
                 )
+                result(isRegisterAccount ? nil : id)
+                return
+            case "removeAccount":
+                try AppleNativeSdk.requireLegacy(for: self)
+                try engine.removeAccount(try requiredString("accountId", in: arguments))
             case "unregister":
                 try AppleNativeSdk.requireLegacy(for: self)
                 try engine.unregister()
@@ -106,8 +113,7 @@ public final class LinphoneSdkFlutterMacosPlugin: NSObject, FlutterPlugin, Flutt
         -> FlutterError?
     {
         self.events = events
-        if let state = engine.registrationState { events(state) }
-        for state in engine.callStates { events(state) }
+        for state in engine.currentStates { events(state) }
         return nil
     }
 
@@ -181,24 +187,21 @@ private struct SipFailure: Error {
     }
 }
 
-/// One account and its managed calls. The SDK runs only while a Core is in use.
+/// The accounts and their managed calls. The SDK runs only while a Core is in use.
 private final class SipEngine {
     // Liblinphone process-wide resources should have only one Flutter engine owner.
     private static weak var owner: SipEngine?
     private var core: Core?
-    private var account: Account?
-    private var auth: AuthInfo?
     private var delegate: CoreDelegateStub?
     private var iteration: Timer?
-    private var unregisterDeadline: UInt64?
     private var shutdownDeadline: UInt64?
     private var shutdownCompletions: [FlutterResult] = []
 
     var onEvent: (([String: Any]) -> Void)?
     private let controls = ManagedCallControls()
+    private var accounts: ManagedAccounts { controls.accounts }
 
-    var registrationState: [String: Any]? { account.map { controls.registrationEvent($0, $0.state) } }
-    var callStates: [[String: Any]] { controls.states(core) }
+    var currentStates: [[String: Any]] { controls.states(core) }
 
     init() {
         controls.onEvent = { [weak self] event in self?.onEvent?(event) }
@@ -211,16 +214,8 @@ private final class SipEngine {
         let sdk = ManagedCallControls.coreStarters.contains(method) ? try startCore() : core
         return try controls.handle(
             method, args: args, sdk: sdk,
-            dial: { try self.startCall($0, recordPath: $1) },
-            answer: { try self.answerCall($0, recordPath: $1) },
-            refresh: { try self.refreshRegistration() })
-    }
-
-    private func refreshRegistration() throws {
-        guard let account, unregisterDeadline == nil else {
-            throw SipFailure("NOT_REGISTERED", "Register the SIP account first.")
-        }
-        account.refreshRegister()
+            dial: { try self.startCall($0, recordPath: $1, accountId: $2) },
+            answer: { try self.answerCall($0, recordPath: $1) })
     }
 
     private var activeCall: Call? {
@@ -248,19 +243,21 @@ private final class SipEngine {
     }
 
     func register(
-        identity: String, registrar: String, username: String, password: String, transport: String
-    ) throws {
+        identity: String, registrar: String, username: String, password: String, transport: String,
+        isRegisterAccount: Bool
+    ) throws -> String {
         guard shutdownDeadline == nil else {
             throw SipFailure("SHUTDOWN_PENDING", "Wait for the SIP engine to finish shutting down.")
         }
-        guard unregisterDeadline == nil else {
-            throw SipFailure("UNREGISTER_PENDING", "The previous account is still unregistering.")
-        }
-        guard account == nil else {
-            throw SipFailure("ACCOUNT_EXISTS", "Unregister the current account first.")
-        }
-        guard activeCall == nil else {
-            throw SipFailure("CALL_ACTIVE", "End the active call first.")
+        if isRegisterAccount {
+            if let current = accounts.registerAccount {
+                throw current.removing
+                    ? SipFailure("UNREGISTER_PENDING", "The previous account is still unregistering.")
+                    : SipFailure("ACCOUNT_EXISTS", "Unregister the current account first.")
+            }
+            guard activeCall == nil else {
+                throw SipFailure("CALL_ACTIVE", "End the active call first.")
+            }
         }
         let transportType: TransportType
         switch transport {
@@ -297,53 +294,78 @@ private final class SipEngine {
             username: identityUser, userid: username == identityUser ? nil : username,
             passwd: password, ha1: nil, realm: nil, domain: domain
         )
+        // Added accounts send calls through their registrar even to other domains.
+        // The register account keeps the SDK's routing, as before.
+        if !isRegisterAccount { try params.setRoutesaddresses(newValue: [registrarAddress]) }
         let newAccount = try core.createAccount(params: params)
-        account = newAccount
-        auth = newAuth
-        core.addAuthInfo(info: newAuth)
-        do {
-            try core.addAccount(account: newAccount)
-        } catch {
-            core.removeAuthInfo(info: newAuth)
-            account = nil
-            auth = nil
-            throw error
-        }
-        core.defaultAccount = newAccount
+        return try accounts.add(newAccount, newAuth, isRegisterAccount: isRegisterAccount, to: core).id
     }
 
     func unregister() throws {
-        guard let core, let account else { return }
-        guard shutdownDeadline == nil, unregisterDeadline == nil else { return }
-        guard activeCall == nil else {
+        guard let entry = accounts.registerAccount, shutdownDeadline == nil, !entry.removing else {
+            return
+        }
+        // A call without a known account may be this account's.
+        guard !(core?.calls ?? []).contains(where: { call in
+            ![Call.State.End, .Released, .Error].contains(call.state)
+                && [nil, entry.id].contains(controls.accountId(for: call))
+        }) else {
             throw SipFailure("CALL_ACTIVE", "End the active call before unregistering.")
         }
+        try startRemoval(entry)
+    }
 
-        switch account.state {
+    func removeAccount(_ id: String) throws {
+        guard shutdownDeadline == nil else {
+            throw SipFailure("SHUTDOWN_PENDING", "Wait for the SIP engine to finish shutting down.")
+        }
+        let entry = try accounts.require(id)
+        guard !entry.removing else { return }
+        guard !controls.hasLiveCall(entry, core) else {
+            throw SipFailure("ACCOUNT_IN_USE", "End the calls of this account first.")
+        }
+        try startRemoval(entry)
+    }
+
+    private func startRemoval(_ entry: ManagedAccount) throws {
+        guard let core else { return }
+        switch entry.account.state {
         case .None, .Cleared, .Failed:
-            removeAccount(from: core)
-            onEvent?(["kind": "registration", "state": "None"])
+            var event = controls.registrationEvent(entry.account, .None)
+            event["result"] = nil
+            forget(entry, from: core)
+            onEvent?(event)
         default:
             // Keep AuthInfo available for a registrar's challenge to the unregister request.
-            guard let params = account.params?.clone() else {
+            guard let params = entry.account.params?.clone() else {
                 throw SipFailure("SDK_ERROR", "Unable to prepare SIP unregistration.")
             }
-            unregisterDeadline = Self.deadline(afterSeconds: 5)
+            entry.removing = true
+            entry.removalDeadline = Self.deadline(afterSeconds: 5)
+            accounts.keepDefault(core)
             params.registerEnabled = false
-            account.params = params
+            entry.account.params = params
         }
+    }
+
+    private func forget(_ entry: ManagedAccount, from core: Core) {
+        core.removeAccount(account: entry.account)
+        accounts.forget(entry, from: core)
     }
 
     func dial(_ uri: String) throws {
         guard activeCall == nil else {
             throw SipFailure("CALL_ACTIVE", "Use dialCall to place a separate call.")
         }
-        _ = try startCall(uri, recordPath: nil)
+        _ = try startCall(uri, recordPath: nil, accountId: nil)
     }
 
-    private func startCall(_ uri: String, recordPath: String?) throws -> Call {
-        guard shutdownDeadline == nil, unregisterDeadline == nil,
-              let core, let account, [.Ok, .Refreshing].contains(account.state) else {
+    private func startCall(_ uri: String, recordPath: String?, accountId: String?) throws -> Call {
+        guard shutdownDeadline == nil else {
+            throw SipFailure("NOT_REGISTERED", "Wait for SIP registration before placing a call.")
+        }
+        let entry = try accounts.select(accountId)
+        guard let core else {
             throw SipFailure("NOT_REGISTERED", "Wait for SIP registration before placing a call.")
         }
         let address = try sipAddress(uri)
@@ -351,6 +373,7 @@ private final class SipEngine {
             throw SipFailure("INVALID_ARGUMENT", "The call target needs a SIP username.")
         }
         let params = try audioCallParams(core: core, call: nil)
+        params.account = entry.account
         params.recordFile = recordPath
         core.micEnabled = true
         guard let call = core.inviteAddressWithParams(addr: address, params: params) else {
@@ -402,7 +425,6 @@ private final class SipEngine {
         shutdownCompletions.append(completion)
         guard shutdownDeadline == nil else { return }
         shutdownDeadline = Self.deadline(afterSeconds: 5)
-        unregisterDeadline = nil
         controls.coreStopping()
         // Liblinphone will unregister and terminate calls on its iteration loop.
         if core.globalState == .On {
@@ -452,7 +474,7 @@ private final class SipEngine {
                 self?.controls.audioDevicesUpdated()
             },
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
-                guard let self, self.account === changed else { return }
+                guard let self, self.accounts.find(changed) != nil else { return }
                 self.onEvent?(self.controls.registrationEvent(changed, state))
             }
         )
@@ -489,23 +511,17 @@ private final class SipEngine {
             return
         }
 
-        if let deadline = unregisterDeadline {
-            if time >= deadline || account?.state == .Cleared || account?.state == .Failed {
-                if time >= deadline && account?.state != .Cleared {
-                    onEvent?(["kind": "registration", "state": "Failed"])
+        for entry in accounts.all {
+            guard let deadline = entry.removalDeadline else { continue }
+            let state = entry.account.state
+            if time >= deadline || state == .Cleared || state == .Failed {
+                if time >= deadline && state != .Cleared {
+                    onEvent?(["kind": "registration", "state": "Failed", "accountId": entry.id])
                 }
                 // Never remove the account from inside an SDK notification.
-                removeAccount(from: core)
+                forget(entry, from: core)
             }
         }
-    }
-
-    private func removeAccount(from core: Core) {
-        if let account { core.removeAccount(account: account) }
-        if let auth { core.removeAuthInfo(info: auth) }
-        account = nil
-        auth = nil
-        unregisterDeadline = nil
     }
 
     private func finishShutdown(error: FlutterError? = nil) {
@@ -515,10 +531,7 @@ private final class SipEngine {
         if let core { Self.stopOnMain(core, delegate: delegate) }
         core = nil
         if Self.owner === self { Self.owner = nil }
-        account = nil
-        auth = nil
         delegate = nil
-        unregisterDeadline = nil
         shutdownDeadline = nil
         controls.reset()
         let callbacks = shutdownCompletions
@@ -541,7 +554,6 @@ private final class SipEngine {
         let params = try core.createCallParams(call: call)
         params.audioEnabled = true
         params.videoEnabled = false
-        params.account = account
         return params
     }
 

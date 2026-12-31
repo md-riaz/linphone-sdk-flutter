@@ -51,8 +51,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
         Handler attachedWorker = new Handler(thread.getLooper());
         worker = attachedWorker;
         engine = new LinphoneSipEngine(context, attachedWorker,
-                (kind, state, id, uri, name, conference, details) ->
-                        queueEvent(attachedWorker, kind, state, id, uri, name, conference, details));
+                (kind, state, id, uri, name, conference, details, accountId) -> queueEvent(
+                        attachedWorker, kind, state, id, uri, name, conference, details, accountId));
         publicSdk = new AndroidPublicSdkChannel(context, binding.getBinaryMessenger(),
                 attachedWorker, main, this::completePublicPermissionRequest);
         methods = new MethodChannel(binding.getBinaryMessenger(), METHODS);
@@ -138,8 +138,9 @@ public final class LinphoneSdkFlutterAndroidPlugin
             if (generation != listenerGeneration) return;
             try {
                 attachedEngine.replayState(
-                        (kind, state, id, uri, name, conference, details) -> main.post(
-                                () -> publish(generation, kind, state, id, uri, name, conference, details)));
+                        (kind, state, id, uri, name, conference, details, accountId) -> main.post(
+                                () -> publish(generation, kind, state, id, uri, name, conference, details,
+                                        accountId)));
             } catch (RuntimeException | LinkageError failure) {
                 main.post(() -> {
                     if (generation == listenerGeneration && sink != null) {
@@ -157,18 +158,21 @@ public final class LinphoneSdkFlutterAndroidPlugin
 
     private void queueEvent(Handler origin, String kind, String state, String id,
                             String remoteUri, String remoteDisplayName,
-                            Map<String, Object> conference, Map<String, Object> details) {
+                            Map<String, Object> conference, Map<String, Object> details,
+                            String accountId) {
         long generation = listenerGeneration;
         main.post(() -> {
             if (worker == origin) {
-                publish(generation, kind, state, id, remoteUri, remoteDisplayName, conference, details);
+                publish(generation, kind, state, id, remoteUri, remoteDisplayName, conference, details,
+                        accountId);
             }
         });
     }
 
     private void publish(long generation, String kind, String state, String id,
                          String remoteUri, String remoteDisplayName,
-                         Map<String, Object> conference, Map<String, Object> details) {
+                         Map<String, Object> conference, Map<String, Object> details,
+                         String accountId) {
         if (sink == null || generation != listenerGeneration) return;
         Map<String, Object> event = new HashMap<>();
         boolean conferenceRecording = "conferenceRecording".equals(kind);
@@ -181,6 +185,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
         if (remoteDisplayName != null) event.put("remoteDisplayName", remoteDisplayName);
         if (conference != null) event.put("conference", conference);
         if (details != null) event.put("registration".equals(kind) ? "result" : "details", details);
+        if (accountId != null) event.put("accountId", accountId);
         sink.success(event);
     }
 
@@ -205,18 +210,32 @@ public final class LinphoneSdkFlutterAndroidPlugin
                 case "requestMicrophonePermission":
                     requestPermission(Manifest.permission.RECORD_AUDIO, result);
                     break;
-                case "register": {
+                case "register":
+                case "addAccount": {
                     String identity = requiredString(method, "identity", true);
                     String registrar = requiredString(method, "registrar", true);
                     String username = requiredString(method, "username", true);
                     String password = requiredString(method, "password", false);
                     String transport = requiredString(method, "transport", true);
-                    dispatch(result, () -> attachedEngine.register(
-                            identity, registrar, username, password, transport));
+                    if ("register".equals(method.method)) {
+                        dispatch(result, () -> attachedEngine.register(
+                                identity, registrar, username, password, transport));
+                    } else {
+                        dispatchValue(result, () -> attachedEngine.addAccount(
+                                identity, registrar, username, password, transport));
+                    }
                     break;
                 }
                 case "unregister":
                     dispatch(result, attachedEngine::unregister);
+                    break;
+                case "removeAccount": {
+                    String accountId = requiredString(method, "accountId", true);
+                    dispatch(result, () -> attachedEngine.removeAccount(accountId));
+                    break;
+                }
+                case "getAccounts":
+                    dispatchValue(result, attachedEngine::getAccounts);
                     break;
                 case "dial": {
                     ensureMicrophone();
@@ -246,7 +265,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     ensureMicrophone();
                     String uri = requiredString(method, "uri", true);
                     String filePath = optionalString(method, "recordFilePath");
-                    dispatchValue(result, () -> attachedEngine.dialCall(uri, filePath));
+                    String accountId = optionalString(method, "accountId");
+                    dispatchValue(result, () -> attachedEngine.dialCall(uri, filePath, accountId));
                     break;
                 }
                 case "answerCall": {
@@ -432,9 +452,12 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     dispatch(result, () -> attachedEngine.setUserAgent(name, version));
                     break;
                 }
-                case "refreshRegistration":
-                    dispatch(result, attachedEngine::refreshRegistration);
+                case "refreshRegistration": {
+                    // Dart sends no arguments to refresh every account.
+                    String accountId = method.arguments == null ? null : optionalString(method, "accountId");
+                    dispatch(result, () -> attachedEngine.refreshRegistration(accountId));
                     break;
+                }
                 case "shutdown":
                     dispatch(result, attachedEngine::shutdown);
                     break;

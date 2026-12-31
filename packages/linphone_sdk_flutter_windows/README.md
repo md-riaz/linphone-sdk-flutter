@@ -52,8 +52,9 @@ mean a microphone is present or allowed.
 
 The adapter implements and reports every managed capability: `multiCall`,
 `recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
-It allows one account, eight concurrent calls and one local conference.
+`conferenceRecording`, `conferenceStatistics`, `audioDevices`, `transfer` and
+`multipleAccounts`. It allows several accounts, eight concurrent calls and one
+local conference. There is no `foregroundService`, which is Android only.
 
 - The SDK configuration is held in memory, so credentials are not written to a
   configuration file.

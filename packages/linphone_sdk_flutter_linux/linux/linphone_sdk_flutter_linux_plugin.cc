@@ -1,5 +1,6 @@
 #include "include/linphone_sdk_flutter_linux/linphone_sdk_flutter_linux_plugin.h"
 
+#include "accounts.h"
 #include "call_details.h"
 #include "conference_audio_summary.h"
 #include "incoming_call_policy.h"
@@ -66,6 +67,8 @@ using linphone_sdk_flutter::StartConferenceRecorder;
 using linphone_sdk_flutter::StopConferenceRecorder;
 using linphone_sdk_flutter::RemoveConferenceCall;
 using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
+using linphone_sdk_flutter::SipAccountEntry;
+using linphone_sdk_flutter::SipAccounts;
 using linphone_sdk_flutter_linux::CallName;
 using linphone_sdk_flutter_linux::IsSipUri;
 using linphone_sdk_flutter_linux::RegistrationName;
@@ -260,10 +263,8 @@ bool HasStandaloneSdk() {
 struct Session {
   LinphoneCore* core = nullptr;
   LinphoneCoreCbs* callbacks = nullptr;
-  LinphoneAccount* account = nullptr;
-  LinphoneAuthInfo* auth = nullptr;
+  SipAccounts accounts;
   guint iterate = 0;
-  gint64 unregister_deadline = 0;
   bool listened = false;
   bool replay = false;
   bool do_not_disturb = false;
@@ -275,6 +276,8 @@ struct Session {
   std::string id_prefix;
   unsigned long long next_id = 1;
   std::unordered_map<LinphoneCall*, std::string> call_ids;
+  // Kept per call, so that a call keeps its account ID until it is released.
+  std::unordered_map<LinphoneCall*, std::string> call_accounts;
   std::unordered_set<LinphoneCall*> dnd_calls;
   std::unordered_map<LinphoneCall*, std::string> recording_paths;
   std::unordered_map<LinphoneCall*, std::string> active_recordings;
@@ -302,7 +305,7 @@ struct Session {
 
   void Emit(const char* kind, const char* state, const char* id_key = nullptr,
             const char* id = nullptr, LinphoneCall* call = nullptr,
-            FlValue* snapshot = nullptr) {
+            FlValue* snapshot = nullptr, const SipAccountEntry* account = nullptr) {
     if (!listened || state == nullptr) return;
     g_autoptr(GObject) event_object = G_OBJECT(g_weak_ref_get(&events));
     if (event_object == nullptr) return;
@@ -312,10 +315,12 @@ struct Session {
     if (id_key != nullptr && id != nullptr) {
       fl_value_set_string_take(event, id_key, fl_value_new_string(id));
     }
-    if (account && std::string_view(kind) == "registration") {
-      SetResult(event, ReadSipResult(linphone_account_get_error_info(account)));
+    if (account) {
+      fl_value_set_string_take(event, "accountId", fl_value_new_string(account->id.c_str()));
+      SetResult(event, ReadSipResult(linphone_account_get_error_info(account->account)));
     }
     if (call) {
+      AddAccountId(event, call);
       AddRemoteIdentity(event, call);
       AddDetails(event, ReadCallDetails(call));
       if (conference && linphone_call_get_conference(call) == conference.get()) {
@@ -334,6 +339,36 @@ struct Session {
     auto found = call_ids.find(call);
     if (found != call_ids.end()) return found->second;
     return call_ids.emplace(call, NextId("call")).first->second;
+  }
+
+  void EmitRegistration(const SipAccountEntry& account, LinphoneRegistrationState state) {
+    Emit("registration", RegistrationName(state), nullptr, nullptr, nullptr, nullptr, &account);
+  }
+
+  // Null when the SDK matched no account.
+  const std::string* AccountId(LinphoneCall* call) {
+    auto found = call_accounts.find(call);
+    if (found == call_accounts.end()) {
+      const auto* params = linphone_call_get_params(call);
+      auto* entry = params ? accounts.Find(linphone_call_params_get_account(params)) : nullptr;
+      if (!entry) return nullptr;
+      found = call_accounts.emplace(call, entry->id).first;
+    }
+    return &found->second;
+  }
+
+  void AddAccountId(FlValue* map, LinphoneCall* call) {
+    if (const auto* id = AccountId(call)) {
+      fl_value_set_string_take(map, "accountId", fl_value_new_string(id->c_str()));
+    }
+  }
+
+  bool HasCall(std::string_view account_id) {
+    for (auto* call : LiveCalls()) {
+      const auto* id = AccountId(call);
+      if (id && *id == account_id) return true;
+    }
+    return false;
   }
 
   std::vector<LinphoneCall*> LiveCalls() const {
@@ -395,6 +430,7 @@ struct Session {
       fl_value_set_string_take(row, "state", fl_value_new_string(state));
       fl_value_set_string_take(row, "direction", fl_value_new_string(direction));
       AddRemoteIdentity(row, call);
+      AddAccountId(row, call);
       AddDetails(row, ReadCallDetails(call));
       if (conference && linphone_call_get_conference(call) == conference.get()) {
         fl_value_set_string_take(row, "conferenceId", fl_value_new_string(conference_id.c_str()));
@@ -568,12 +604,13 @@ struct Session {
   static void OnRegistration(LinphoneCore* core, LinphoneAccount* changed,
                              LinphoneRegistrationState state, const char*) {
     Session* self = Get(core);
-    if (self == nullptr || changed != self->account) return;
-    self->Emit("registration", RegistrationName(state));
+    SipAccountEntry* entry = self ? self->accounts.Find(changed) : nullptr;
+    if (entry == nullptr) return;
+    self->EmitRegistration(*entry, state);
     // Do not mutate the account list while inside a native SDK callback.
-    if (self->unregister_deadline != 0 &&
+    if (entry->remove_at &&
         (state == LinphoneRegistrationCleared || state == LinphoneRegistrationFailed)) {
-      self->unregister_deadline = g_get_monotonic_time();
+      entry->remove_at = g_get_monotonic_time();
     }
   }
 
@@ -610,7 +647,10 @@ struct Session {
                                     ? "Stopped" : "Failed", "callId", id.c_str());
       }
       if (!IsLive(state)) self->recording_paths.erase(call);
-      if (state == LinphoneCallStateReleased) self->call_ids.erase(call);
+      if (state == LinphoneCallStateReleased) {
+        self->call_ids.erase(call);
+        self->call_accounts.erase(call);
+      }
     }
   }
 
@@ -654,9 +694,8 @@ struct Session {
     auto* self = static_cast<Session*>(data);
     if (self->replay) {
       self->replay = false;
-      if (self->account != nullptr) {
-        self->Emit("registration",
-                   RegistrationName(linphone_account_get_state(self->account)));
+      for (const auto& entry : self->accounts.entries) {
+        self->EmitRegistration(entry, linphone_account_get_state(entry.account));
       }
       for (auto* call : self->LiveCalls()) {
         const auto& id = self->CallId(call);
@@ -677,9 +716,14 @@ struct Session {
       self->EmitCalls();
     }
     self->PollConference();
-    if (self->unregister_deadline != 0 &&
-        g_get_monotonic_time() >= self->unregister_deadline) {
-      self->RemoveAccount();
+    for (const auto& entry : self->accounts.entries) {
+      if (entry.remove_at) entry.StopRegistering();
+    }
+    const gint64 now = g_get_monotonic_time();
+    while (auto* entry = self->accounts.FindIf([now](const SipAccountEntry& account) {
+             return account.remove_at && now >= *account.remove_at;
+           })) {
+      self->accounts.Remove(self->core, entry->account);
     }
     return G_SOURCE_CONTINUE;
   }
@@ -759,21 +803,6 @@ struct Session {
     return false;
   }
 
-  void RemoveAccount() {
-    LinphoneAccount* removed = account;
-    account = nullptr;
-    unregister_deadline = 0;
-    if (removed != nullptr) {
-      linphone_core_remove_account(core, removed);
-      linphone_account_unref(removed);
-    }
-    if (auth != nullptr) {
-      linphone_core_remove_auth_info(core, auth);
-      linphone_auth_info_unref(auth);
-      auth = nullptr;
-    }
-  }
-
   void Stop() {
     if (iterate != 0) {
       g_source_remove(iterate);
@@ -795,35 +824,29 @@ struct Session {
     if (linphone_core_get_global_state(core) == LinphoneGlobalOn) {
       linphone_core_stop(core);
     }
-    if (account != nullptr) {
-      linphone_account_unref(account);
-      account = nullptr;
-    }
-    if (auth != nullptr) {
-      linphone_auth_info_unref(auth);
-      auth = nullptr;
-    }
+    accounts.Clear();
     conference.reset();
     conference_id.clear();
     last_conference = {};
     call_ids.clear();
+    call_accounts.clear();
     dnd_calls.clear();
     recording_paths.clear();
     active_recordings.clear();
     linphone_core_unref(core);
     core = nullptr;
     audio_monitor.Detach();
-    unregister_deadline = 0;
     replay = false;
   }
 
-  void Register(FlMethodCall* call, FlValue* args) {
-    if (account != nullptr) {
+  // register and addAccount. Only register answers without the account ID.
+  void AddAccount(FlMethodCall* call, FlValue* args, bool from_register) {
+    if (from_register && accounts.Registered() != nullptr) {
       Fail(call, "ACCOUNT_EXISTS",
            "Unregister the current SIP account and wait for it to clear first.");
       return;
     }
-    if (ActiveCall() != nullptr) {
+    if (from_register && ActiveCall() != nullptr) {
       Fail(call, "CALL_ACTIVE", "End the current call first.");
       return;
     }
@@ -865,6 +888,14 @@ struct Session {
       Fail(call, "INVALID_ARGUMENT", "Invalid SIP address or incompatible transport.");
       return;
     }
+    if (const auto* existing = accounts.Find(identity.get())) {
+      if (existing->remove_at) {
+        Fail(call, "UNREGISTER_PENDING", "The previous account is still unregistering.");
+      } else {
+        Fail(call, "ACCOUNT_EXISTS", "This SIP identity has an account already.");
+      }
+      return;
+    }
     if (!StartFor(call)) return;
     LinphonePtr<LinphoneAccountParams, linphone_account_params_unref> params(
         linphone_core_create_account_params(core), linphone_account_params_unref);
@@ -877,34 +908,37 @@ struct Session {
     linphone_account_params_set_push_notification_allowed(params.get(), FALSE);
     linphone_account_params_set_remote_push_notification_allowed(params.get(), FALSE);
     linphone_account_params_enable_register(params.get(), TRUE);
-    account = linphone_core_create_account(core, params.get());
-    // The SDK finds credentials using the SIP identity. The optional user ID
-    // overrides the digest login for servers where it differs from the URI user.
-    const char* digest_user =
-        std::string_view(identity_user) == username ? nullptr : username;
-    auth = linphone_factory_create_auth_info(
-        factory, identity_user, digest_user, password, nullptr, nullptr,
-        linphone_address_get_domain(identity.get()));
-    if (account == nullptr || auth == nullptr) {
-      if (account != nullptr) linphone_account_unref(account);
-      if (auth != nullptr) linphone_auth_info_unref(auth);
-      account = nullptr;
-      auth = nullptr;
-      Fail(call, "SDK_ERROR", "Could not prepare Liblinphone account.");
-      return;
-    }
-    linphone_core_add_auth_info(core, auth);
-    if (linphone_core_add_account(core, account) != 0) {
-      linphone_account_unref(account);
-      account = nullptr;
-      linphone_core_remove_auth_info(core, auth);
-      linphone_auth_info_unref(auth);
-      auth = nullptr;
+    const std::string id = NextId("account");
+    if (!accounts.Add(core, params.get(), identity.get(), username, password, id, from_register)) {
       Fail(call, "SDK_ERROR", "The SDK could not add the SIP account.");
       return;
     }
-    linphone_core_set_default_account(core, account);
-    Success(call);
+    if (from_register) {
+      Success(call);
+      return;
+    }
+    g_autoptr(FlValue) result = fl_value_new_string(id.c_str());
+    fl_method_call_respond_success(call, result, nullptr);
+  }
+
+  // Removes the account at once, or starts to unregister it. Returns false
+  // after it has answered with an error.
+  bool Retire(FlMethodCall* call, SipAccountEntry& entry) {
+    if (entry.remove_at) return true;
+    const auto current = linphone_account_get_state(entry.account);
+    if (current == LinphoneRegistrationNone || current == LinphoneRegistrationCleared ||
+        current == LinphoneRegistrationFailed) {
+      accounts.Remove(core, entry.account);
+      return true;
+    }
+    entry.remove_at = g_get_monotonic_time() + kUnregisterTimeoutUs;
+    // With a REGISTER unanswered, Tick does this after the answer.
+    if (!entry.StopRegistering()) {
+      entry.remove_at.reset();
+      Fail(call, "SDK_ERROR", "The SDK did not accept the unregister request.");
+      return false;
+    }
+    return true;
   }
 
   void Unregister(FlMethodCall* call) {
@@ -912,40 +946,67 @@ struct Session {
       Fail(call, "CALL_ACTIVE", "End the current call first.");
       return;
     }
-    if (account == nullptr || unregister_deadline != 0) {
-      Success(call);
-      return;
-    }
-    const auto current = linphone_account_get_state(account);
-    if (current == LinphoneRegistrationNone || current == LinphoneRegistrationCleared ||
-        current == LinphoneRegistrationFailed) {
-      RemoveAccount();
-      Success(call);
-      return;
-    }
-    LinphonePtr<LinphoneAccountParams, linphone_account_params_unref> params(
-        linphone_account_params_clone(linphone_account_get_params(account)),
-        linphone_account_params_unref);
-    if (!params) {
-      Fail(call, "SDK_ERROR", "Could not prepare to unregister the SIP account.");
-      return;
-    }
-    linphone_account_params_enable_register(params.get(), FALSE);
-    unregister_deadline = g_get_monotonic_time() + kUnregisterTimeoutUs;
-    if (linphone_account_set_params(account, params.get()) != 0) {
-      unregister_deadline = 0;
-      Fail(call, "SDK_ERROR", "The SDK did not accept the unregister request.");
-      return;
-    }
-    Success(call);
+    auto* entry = accounts.Registered();
+    if (entry == nullptr || Retire(call, *entry)) Success(call);
   }
 
-  void RefreshRegistration(FlMethodCall* message) {
-    if (account == nullptr || unregister_deadline != 0) {
+  // The account named by the accountId argument. Answers with an error.
+  SipAccountEntry* RequireAccount(FlMethodCall* call, FlValue* args) {
+    const char* id = StringArgument(args, "accountId");
+    if (id == nullptr) {
+      Fail(call, "INVALID_ARGUMENT", "Provide an accountId.");
+      return nullptr;
+    }
+    auto* entry = accounts.Find(std::string_view(id));
+    if (entry == nullptr) Fail(call, "NOT_FOUND", "This SIP account does not exist.");
+    return entry;
+  }
+
+  static bool Given(FlValue* value) {
+    return value && fl_value_get_type(value) != FL_VALUE_TYPE_NULL;
+  }
+
+  void RemoveAccount(FlMethodCall* call, FlValue* args) {
+    auto* entry = RequireAccount(call, args);
+    if (entry == nullptr) return;
+    if (HasCall(entry->id)) {
+      Fail(call, "ACCOUNT_IN_USE", "End the calls of this account first.");
+      return;
+    }
+    if (Retire(call, *entry)) Success(call);
+  }
+
+  void GetAccounts(FlMethodCall* message) {
+    g_autoptr(FlValue) result = fl_value_new_list();
+    for (const auto& entry : accounts.entries) {
+      const char* state = RegistrationName(linphone_account_get_state(entry.account));
+      FlValue* row = fl_value_new_map();
+      fl_value_set_string_take(row, "id", fl_value_new_string(entry.id.c_str()));
+      fl_value_set_string_take(row, "identity", fl_value_new_string(entry.identity_uri().c_str()));
+      fl_value_set_string_take(row, "state", fl_value_new_string(state ? state : "None"));
+      SetResult(row, ReadSipResult(linphone_account_get_error_info(entry.account)));
+      fl_value_append_take(result, row);
+    }
+    fl_method_call_respond_success(message, result, nullptr);
+  }
+
+  // Without an accountId, every account.
+  void RefreshRegistration(FlMethodCall* message, FlValue* args) {
+    const SipAccountEntry* only = nullptr;
+    if (Given(Argument(args, "accountId"))) {
+      only = RequireAccount(message, args);
+      if (only == nullptr) return;
+    }
+    bool refreshed = false;
+    for (const auto& entry : accounts.entries) {
+      if (entry.remove_at || (only && only != &entry)) continue;
+      linphone_account_refresh_register(entry.account);
+      refreshed = true;
+    }
+    if (!refreshed) {
       Fail(message, "NOT_REGISTERED", "Register a SIP account first.");
       return;
     }
-    linphone_account_refresh_register(account);
     Success(message);
   }
 
@@ -1109,8 +1170,18 @@ struct Session {
     }
     const char* record = OptionalRecordingPath(call, args);
     if (Argument(args, "recordFilePath") != nullptr && record == nullptr) return;
-    if (account == nullptr || unregister_deadline != 0 ||
-        linphone_account_get_state(account) != LinphoneRegistrationOk) {
+    const SipAccountEntry* account = nullptr;
+    if (Given(Argument(args, "accountId"))) {
+      account = RequireAccount(call, args);
+      if (account == nullptr) return;
+    } else if (accounts.entries.size() > 1) {
+      Fail(call, "ACCOUNT_REQUIRED", "Choose the account to call from.");
+      return;
+    } else if (!accounts.entries.empty()) {
+      account = &accounts.entries.front();
+    }
+    if (account == nullptr || account->remove_at ||
+        linphone_account_get_state(account->account) != LinphoneRegistrationOk) {
       Fail(call, "NOT_REGISTERED", "SIP registration must succeed before calling.");
       return;
     }
@@ -1127,7 +1198,7 @@ struct Session {
       Fail(call, "SDK_ERROR", "Could not prepare audio call settings.");
       return;
     }
-    linphone_call_params_set_account(params.get(), account);
+    linphone_call_params_set_account(params.get(), account->account);
     linphone_call_params_enable_audio(params.get(), TRUE);
     linphone_call_params_enable_video(params.get(), FALSE);
     if (record) linphone_call_params_set_record_file(params.get(), record);
@@ -1588,7 +1659,10 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   Session* session = Get(data);
   const std::string_view method(fl_method_call_get_name(call));
   FlValue* args = fl_method_call_get_args(call);
-  if (method == "register") session->Register(call, args);
+  if (method == "register") session->AddAccount(call, args, true);
+  else if (method == "addAccount") session->AddAccount(call, args, false);
+  else if (method == "removeAccount") session->RemoveAccount(call, args);
+  else if (method == "getAccounts") session->GetAccounts(call);
   else if (method == "unregister") session->Unregister(call);
   else if (method == "dial") session->Dial(call, args);
   else if (method == "answer") session->Answer(call);
@@ -1599,7 +1673,8 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
                                 "conferenceStatistics", "callDetails", "callStatistics",
                                 "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
                                 "ringerDevice", "conferenceMicrophone", "conferenceAudioSummary",
-                                "playback", "userAgent", "registrationRefresh"}) {
+                                "playback", "userAgent", "registrationRefresh",
+                                "multipleAccounts"}) {
       fl_value_append_take(capabilities, fl_value_new_string(feature));
     }
     fl_method_call_respond_success(call, capabilities, nullptr);
@@ -1634,7 +1709,7 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   else if (method == "setRingtone") session->SetRingtone(call, args);
   else if (method == "setRingerDevice") session->SetRingerDevice(call, args);
   else if (method == "setUserAgent") session->SetUserAgent(call, args);
-  else if (method == "refreshRegistration") session->RefreshRegistration(call);
+  else if (method == "refreshRegistration") session->RefreshRegistration(call, args);
   else if (method == "startPlayback") session->StartPlayback(call, args);
   else if (method == "stopPlayback") {
     session->playback.Stop();
@@ -1673,6 +1748,11 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
       linphone_call_set_microphone_muted(current, fl_value_get_bool(muted));
       Success(call);
     }
+  } else if (method == "startForegroundService" || method == "stopForegroundService" ||
+             method == "isForegroundServiceRunning" ||
+             method == "requestNotificationPermission" || method == "canUseFullScreenIntent" ||
+             method == "openFullScreenIntentSettings") {
+    Fail(call, "UNSUPPORTED", "Only Android has a foreground service.");
   } else {
     fl_method_call_respond_not_implemented(call, nullptr);
   }

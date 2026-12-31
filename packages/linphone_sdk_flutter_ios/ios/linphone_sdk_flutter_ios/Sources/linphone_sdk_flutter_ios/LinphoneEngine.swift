@@ -18,10 +18,7 @@ final class LinphoneEngine {
     private let controls = ManagedCallControls()
     private var core: Core?
     private var delegate: CoreDelegateStub?
-    private var account: Account?
-    private var auth: AuthInfo?
-    private var pendingRemoval: Account?
-    private var removalTimeout: DispatchWorkItem?
+    private var accounts: ManagedAccounts { controls.accounts }
     private var generation = 0
 
     init() {
@@ -32,22 +29,15 @@ final class LinphoneEngine {
         let sdk = ManagedCallControls.coreStarters.contains(method) ? try ensureCore() : core
         return try controls.handle(
             method, args: args, sdk: sdk,
-            dial: { try self.startCall(uri: $0, recordPath: $1) },
-            answer: { try self.answerCall($0, recordPath: $1) },
-            refresh: { try self.refreshRegistration() })
-    }
-
-    private func refreshRegistration() throws {
-        guard let account else {
-            throw BridgeFailure("NOT_REGISTERED", "Register the SIP account first.")
-        }
-        account.refreshRegister()
+            dial: { try self.startCall(uri: $0, recordPath: $1, accountId: $2) },
+            answer: { try self.answerCall($0, recordPath: $1) })
     }
 
     func register(
-        identity: String, registrar: String, username: String, password: String, transport: String
-    ) throws {
-        guard account == nil, pendingRemoval == nil else {
+        identity: String, registrar: String, username: String, password: String, transport: String,
+        isRegisterAccount: Bool
+    ) throws -> String {
+        if isRegisterAccount, accounts.registerAccount != nil {
             throw BridgeFailure("ACCOUNT_EXISTS", "Unregister the current account and wait for completion.")
         }
         let selected: TransportType
@@ -85,38 +75,55 @@ final class LinphoneEngine {
             realm: nil,
             domain: sipIdentity.domain
         )
+        // Added accounts send calls through their registrar even to other domains.
+        // The register account keeps the SDK's routing, as before.
+        if !isRegisterAccount { try params.setRoutesaddresses(newValue: [proxy]) }
         let candidate = try sdk.createAccount(params: params)
-        sdk.addAuthInfo(info: credentials)
-        // Install before addAccount to recognize synchronous state callbacks there.
-        account = candidate
-        auth = credentials
-        do {
-            try sdk.addAccount(account: candidate)
-            sdk.defaultAccount = candidate
-        } catch {
-            account = nil
-            auth = nil
-            sdk.removeAuthInfo(info: credentials)
-            throw error
-        }
+        return try accounts.add(candidate, credentials, isRegisterAccount: isRegisterAccount, to: sdk).id
     }
 
     func unregister() throws {
-        guard let sdk = core, let registered = account else { return }
-        guard sdk.calls.isEmpty else {
+        guard let sdk = core, let entry = accounts.registerAccount, !entry.removing else { return }
+        // A call without a known account may be this account's.
+        guard !sdk.calls.contains(where: { [nil, entry.id].contains(controls.accountId(for: $0)) }) else {
             throw BridgeFailure("CALL_ACTIVE", "End the current call before unregistering.")
         }
-        let waitForNetwork = [.Ok, .Refreshing, .Progress].contains(registered.state)
-        account = nil
-        pendingRemoval = registered
+        startRemoval(entry, from: sdk)
+    }
+
+    func removeAccount(_ id: String) throws {
+        let entry = try accounts.require(id)
+        // Also covers a removal that unregister() already started.
+        entry.removalRequested = true
+        guard let sdk = core, !entry.removing else { return }
+        guard !controls.hasLiveCall(entry, sdk) else {
+            throw BridgeFailure("ACCOUNT_IN_USE", "End the calls of this account first.")
+        }
+        // Without a registration to clear no SDK event reaches the app.
+        var event = controls.registrationEvent(entry.account, .None)
+        event["result"] = nil
+        startRemoval(entry, from: sdk)
+        if !entry.removing { onEvent?(event) }
+    }
+
+    private func startRemoval(_ entry: ManagedAccount, from sdk: Core) {
+        let waitForNetwork = [.Ok, .Refreshing, .Progress].contains(entry.account.state)
+        entry.removing = waitForNetwork
         // Keep the SIP digest credentials until the unregistration can be authenticated.
-        sdk.removeAccount(account: registered)
+        sdk.removeAccount(account: entry.account)
         if waitForNetwork {
-            let timeout = DispatchWorkItem { [weak self] in self?.finishRemoval() }
-            removalTimeout = timeout
+            accounts.keepDefault(sdk)
+            let timeout = DispatchWorkItem { [weak self, weak entry] in
+                guard let self, let entry else { return }
+                if entry.removalRequested {
+                    self.onEvent?(["kind": "registration", "state": "Failed", "accountId": entry.id])
+                }
+                self.accounts.forget(entry, from: self.core)
+            }
+            entry.removalTimeout = timeout
             DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
         } else {
-            finishRemoval()
+            accounts.forget(entry, from: sdk)
         }
     }
 
@@ -124,15 +131,17 @@ final class LinphoneEngine {
         guard core?.calls.isEmpty != false else {
             throw BridgeFailure("CALL_ACTIVE", "Use dialCall to place a separate call.")
         }
-        _ = try startCall(uri: uri, recordPath: nil)
+        _ = try startCall(uri: uri, recordPath: nil, accountId: nil)
     }
 
-    private func startCall(uri: String, recordPath: String?) throws -> Call {
-        guard let sdk = core, let account, [.Ok, .Refreshing].contains(account.state) else {
+    private func startCall(uri: String, recordPath: String?, accountId: String?) throws -> Call {
+        let entry = try accounts.select(accountId)
+        guard let sdk = core else {
             throw BridgeFailure("NOT_REGISTERED", "Wait for successful SIP registration.")
         }
         let target = try address(uri)
         let params = try audioParams(sdk, call: nil)
+        params.account = entry.account
         params.recordFile = recordPath
         sdk.micEnabled = true
         guard let call = sdk.inviteAddressWithParams(addr: target, params: params) else {
@@ -171,17 +180,15 @@ final class LinphoneEngine {
     }
 
     func currentStates() -> [[String: Any]] {
-        var states = controls.states(core)
-        if let account {
-            states.insert(controls.registrationEvent(account, account.state), at: 0)
+        // As before, a pending unregister() is not replayed.
+        let departing = accounts.all.filter { $0.removing && !$0.removalRequested }.map(\.id)
+        return controls.states(core).filter {
+            $0["kind"] as? String != "registration" || !departing.contains($0["accountId"] as? String ?? "")
         }
-        return states
     }
 
     func shutdown() {
         generation += 1
-        removalTimeout?.cancel()
-        removalTimeout = nil
         if let sdk = core {
             if let delegate { sdk.removeDelegate(delegate: delegate) }
             controls.coreStopping()
@@ -189,9 +196,6 @@ final class LinphoneEngine {
         }
         core = nil
         delegate = nil
-        account = nil
-        auth = nil
-        pendingRemoval = nil
         controls.reset()
     }
 
@@ -239,11 +243,10 @@ final class LinphoneEngine {
             onAccountRegistrationStateChanged: { [weak self] _, changed, state, _ in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.generation == token else { return }
-                    let removing = self.pendingRemoval === changed
-                    guard self.account === changed || removing else { return }
+                    guard let entry = self.accounts.find(changed) else { return }
                     self.onEvent?(self.controls.registrationEvent(changed, state))
-                    if removing && (state == .Cleared || state == .Failed) {
-                        self.finishRemoval()
+                    if entry.removing && (state == .Cleared || state == .Failed) {
+                        self.accounts.forget(entry, from: self.core)
                     }
                 }
             }
@@ -273,14 +276,6 @@ final class LinphoneEngine {
         core = sdk
         delegate = listener
         return sdk
-    }
-
-    private func finishRemoval() {
-        removalTimeout?.cancel()
-        removalTimeout = nil
-        if let auth { core?.removeAuthInfo(info: auth) }
-        auth = nil
-        pendingRemoval = nil
     }
 
     private func address(_ raw: String, requiresUser: Bool = false) throws -> Address {

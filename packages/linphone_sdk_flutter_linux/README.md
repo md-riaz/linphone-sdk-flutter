@@ -81,8 +81,9 @@ but not missing media plugins or resources.
 
 The adapter implements and reports every managed capability: `multiCall`,
 `recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
-It allows one account, eight concurrent calls and one local conference. The
+`conferenceRecording`, `conferenceStatistics`, `audioDevices`, `transfer` and
+`multipleAccounts`. It allows several accounts, eight concurrent calls and one
+local conference. There is no `foregroundService`, which is Android only. The
 loopback test above did not cover recording, transfer, conference, do not
 disturb or device selection.
 
