@@ -3,7 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
+// The example keeps its own SipAccount for the sign-in form.
+import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart' hide SipAccount;
 
 import 'sip_address.dart';
 
@@ -50,6 +51,9 @@ final class _CallTrack {
 ///    is the only source for the [calls] shown on screen.
 class SipController extends ChangeNotifier {
   static const _sdk = LinphoneSdk();
+  static const _settings = MethodChannel(
+    'linphone_sdk_flutter_example/settings',
+  );
 
   StreamSubscription<SipEvent>? _subscription;
   final _messages = StreamController<String>.broadcast();
@@ -78,10 +82,18 @@ class SipController extends ChangeNotifier {
   bool muted = false;
   bool doNotDisturb = false;
 
+  /// Whether the Android foreground service keeps the session while the app is
+  /// closed.
+  bool keepRunning = false;
+
   /// Prepare new calls so that they can be recorded, and allow recording a
   /// conference. Off by default.
   bool allowRecording = false;
   Set<SipCapability> capabilities = const {};
+
+  /// Whether [muted] is what the SDK has, so that it can be applied again. It
+  /// is not yet known on a screen that took over a session.
+  bool _muteKnown = false;
   List<SipCall> calls = const [];
   SipCallId? _selectedId;
   SipAudioDeviceId? inputDevice;
@@ -199,7 +211,43 @@ class SipController extends ChangeNotifier {
     await _attempt(() async {
       capabilities = await _sdk.getManagedCapabilities();
     });
+    if (supports(SipCapability.foregroundService)) {
+      await _attempt(_resume);
+    }
     if (!_disposed) notifyListeners();
+  }
+
+  /// Takes over the session that the foreground service kept while the app was
+  /// closed. The password is not needed again.
+  Future<void> _resume() async {
+    if (!await _sdk.isForegroundServiceRunning()) return;
+    keepRunning = true;
+    final kept = (await _sdk.getAccounts()).firstOrNull;
+    if (kept == null) return;
+    final [user, server] = kept.identity.path.split('@');
+    account = SipAccount(user: Uri.decodeComponent(user), server: server);
+    _sessionOpen = true;
+    registration = kept.phase;
+    signedIn = online;
+    // The SDK does not report these two, so the Android app keeps them.
+    final saved = await _settings.invokeMapMethod<String, bool>('load');
+    if (saved != null) {
+      doNotDisturb = saved['doNotDisturb']!;
+      muted = saved['muted']!;
+      _muteKnown = true;
+    }
+    await _refreshCalls();
+    if (calls.isEmpty) muted = false;
+  }
+
+  /// Keeps what [_resume] needs for as long as the process, and so the session,
+  /// lives. See `MainActivity.kt`.
+  Future<void> _saveSettings() async {
+    if (!supports(SipCapability.foregroundService)) return;
+    await _settings.invokeMethod<void>('save', {
+      'doNotDisturb': doNotDisturb,
+      'muted': muted,
+    });
   }
 
   /// The password goes to the SDK and is not kept here.
@@ -233,6 +281,8 @@ class SipController extends ChangeNotifier {
     // This setting belongs to the native session, so apply it to a new one.
     // Skip it if the user canceled meanwhile: that session is gone.
     if (doNotDisturb && _sessionOpen) await _sdk.setDoNotDisturb(true);
+    _muteKnown = true;
+    await _saveSettings();
   });
 
   /// Also cancels a sign-in that is still in progress.
@@ -261,6 +311,7 @@ class SipController extends ChangeNotifier {
     ++_snapshot;
     _sessionOpen = false;
     signedIn = false;
+    keepRunning = false;
     registration = SipRegistrationPhase.idle;
     account = null;
     calls = const [];
@@ -281,6 +332,23 @@ class SipController extends ChangeNotifier {
   Future<void> setDoNotDisturb(bool enabled) => _run(() async {
     await _sdk.setDoNotDisturb(enabled);
     doNotDisturb = enabled;
+    await _saveSettings();
+  });
+
+  /// Runs the Android foreground service. A denied permission does not stop it:
+  /// without notifications or the microphone, calls are answered in the app.
+  Future<void> setKeepRunning(bool enabled) => _run(() async {
+    if (!enabled) {
+      await _sdk.stopForegroundService();
+      keepRunning = false;
+      return;
+    }
+    if (!await _sdk.requestNotificationPermission()) {
+      _say('Allow notifications to see incoming calls outside the app.');
+    }
+    await _sdk.requestMicrophonePermission();
+    await _sdk.startForegroundService();
+    keepRunning = true;
   });
 
   void setAllowRecording(bool enabled) {
@@ -356,6 +424,8 @@ class SipController extends ChangeNotifier {
   Future<void> toggleMute() => _run(() async {
     await _sdk.setMicrophoneMuted(!muted);
     muted = !muted;
+    _muteKnown = true;
+    await _saveSettings();
   });
 
   /// Not limited by [busy], so that quick key presses are not lost.
@@ -578,7 +648,9 @@ class SipController extends ChangeNotifier {
         track?.connectedAt ??= DateTime.now();
         // Mute is per call on Linux and per session elsewhere. Applying it
         // again keeps the button and the microphone in agreement.
-        unawaited(_sdk.setMicrophoneMuted(muted).catchError((Object _) {}));
+        if (_muteKnown) {
+          unawaited(_sdk.setMicrophoneMuted(muted).catchError((Object _) {}));
+        }
       case SipCallPhase.held:
         _holdWaiters.remove(id)?.complete(true);
       case SipCallPhase.ended:
@@ -809,7 +881,8 @@ class SipController extends ChangeNotifier {
     _disposed = true;
     unawaited(_subscription?.cancel());
     unawaited(_messages.close());
-    unawaited(_sdk.shutdown().catchError((Object _) {}));
+    // A shutdown would also stop the service that should keep the session.
+    if (!keepRunning) unawaited(_sdk.shutdown().catchError((Object _) {}));
     super.dispose();
   }
 }

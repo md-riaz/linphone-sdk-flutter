@@ -365,4 +365,100 @@ void main() {
       'uri': 'sip:105@pbx.test',
     });
   });
+
+  test('the background switch starts and stops the service', () async {
+    await signIn();
+    await sip.setKeepRunning(true);
+    expect(sip.keepRunning, isTrue);
+    expect(native.serviceRunning, isTrue);
+    expect(native.methods, contains('requestNotificationPermission'));
+    await sip.setKeepRunning(false);
+    expect(sip.keepRunning, isFalse);
+    expect(native.serviceRunning, isFalse);
+  });
+
+  test('a refused service leaves the switch off', () async {
+    await signIn();
+    native.failures['startForegroundService'] = PlatformException(
+      code: 'SERVICE_NOT_DECLARED',
+      message: 'Declare the service.',
+    );
+    await sip.setKeepRunning(true);
+    await pumpEventQueue();
+    expect(sip.keepRunning, isFalse);
+    expect(messages, contains('Declare the service.'));
+  });
+
+  test('a new screen takes over the session that the service kept', () async {
+    native
+      ..foregroundService = true
+      ..serviceRunning = true
+      ..accounts = [
+        {'id': 'account-1', 'identity': 'sip:100@pbx.test', 'state': 'Ok'},
+      ];
+    final next = SipController();
+    await next.start();
+    expect(next.keepRunning, isTrue);
+    expect(next.signedIn, isTrue);
+    expect(next.account?.user, '100');
+    expect(native.methods, isNot(contains('shutdown')));
+    // Closing the screen must not end what the service keeps.
+    next.dispose();
+    await pumpEventQueue();
+    expect(native.methods, isNot(contains('shutdown')));
+  });
+
+  test(
+    'a new screen keeps mute and do not disturb of a kept session',
+    () async {
+      native.foregroundService = true;
+      sip.dispose();
+      await pumpEventQueue(); // The session ends before the next one starts.
+      sip = SipController();
+      await sip.start();
+      await signIn();
+      await sip.setKeepRunning(true);
+      await sip.setDoNotDisturb(true);
+      final call = await talkTo('101');
+      await sip.toggleMute();
+      native.accounts = [
+        {'id': 'account-1', 'identity': 'sip:100@pbx.test', 'state': 'Ok'},
+      ];
+      native.log.clear();
+
+      final next = SipController();
+      addTearDown(next.dispose);
+      await next.start();
+      // The adapter replays the running call to the new listener.
+      await native.setState(call.id.value, 'StreamsRunning');
+      await pumpEventQueue();
+
+      expect(next.muted, isTrue);
+      expect(next.doNotDisturb, isTrue);
+      expect(native.methods, isNot(contains('setDoNotDisturb')));
+      expect(
+        native.log
+            .where((call) => call.method == 'mute')
+            .map((c) => c.arguments),
+        everyElement(equals({'muted': true})),
+      );
+    },
+  );
+
+  test('a takeover without kept settings leaves the SDK as it is', () async {
+    native
+      ..foregroundService = true
+      ..serviceRunning = true
+      ..accounts = [
+        {'id': 'account-1', 'identity': 'sip:100@pbx.test', 'state': 'Ok'},
+      ];
+    final next = SipController();
+    addTearDown(next.dispose);
+    await next.start();
+    final id = await native.receive('sip:101@pbx.test');
+    await native.connect(id);
+    await pumpEventQueue();
+    expect(native.methods, isNot(contains('mute')));
+    expect(native.methods, isNot(contains('setDoNotDisturb')));
+  });
 }

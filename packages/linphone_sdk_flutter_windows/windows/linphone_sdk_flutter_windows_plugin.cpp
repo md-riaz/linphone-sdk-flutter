@@ -5,6 +5,7 @@
 #include <windows.h>
 
 #include "include/linphone_sdk_flutter_windows/linphone_sdk_flutter_windows_plugin_c_api.h"
+#include "accounts.h"
 #include "call_details.h"
 #include "conference_audio_summary.h"
 #include "cpu_features.h"
@@ -51,8 +52,6 @@ using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 using Address = LinphonePtr<LinphoneAddress, linphone_address_unref>;
 using AccountParams =
     LinphonePtr<LinphoneAccountParams, linphone_account_params_unref>;
-using Account = LinphonePtr<LinphoneAccount, linphone_account_unref>;
-using AuthInfo = LinphonePtr<LinphoneAuthInfo, linphone_auth_info_unref>;
 using CallParams = LinphonePtr<LinphoneCallParams, linphone_call_params_unref>;
 using CallRef = LinphonePtr<LinphoneCall, linphone_call_unref>;
 
@@ -85,9 +84,18 @@ using linphone_sdk_flutter::StartConferenceRecorder;
 using linphone_sdk_flutter::StopConferenceRecorder;
 using linphone_sdk_flutter::RemoveConferenceCall;
 using linphone_sdk_flutter::ShouldAutoDeclineIncomingCall;
+using linphone_sdk_flutter::SipAccountEntry;
+using linphone_sdk_flutter::SipAccounts;
 
 constexpr UINT kIterateIntervalMs = 20;
 constexpr int kMaxCalls = 8;
+constexpr int64_t kUnregisterTimeoutUs = 8 * 1000 * 1000;
+
+int64_t NowUs() {
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             Clock::now().time_since_epoch())
+      .count();
+}
 
 bool TerminalCall(LinphoneCallState state) {
   return state == LinphoneCallStateEnd || state == LinphoneCallStateError ||
@@ -406,9 +414,8 @@ class Plugin final : public flutter::Plugin {
                    std::unique_ptr<flutter::EventSink<EncodableValue>>&& sink)
                 -> std::unique_ptr<flutter::StreamHandlerError<EncodableValue>> {
               sink_ = std::move(sink);
-              if (account_) {
-                Emit("registration",
-                     RegistrationState(linphone_account_get_state(account_.get())));
+              for (const auto& entry : accounts_.entries) {
+                EmitRegistration(entry, linphone_account_get_state(entry.account));
               }
               for (auto* call : ActiveCalls()) {
                 Emit("call", CallState(linphone_call_get_state(call)),
@@ -462,22 +469,32 @@ class Plugin final : public flutter::Plugin {
       plugin->delete_conference_after_iterate_ = false;
     }
     plugin->SyncConference();
-    if (plugin->remove_account_after_iterate_ ||
-        (plugin->unregister_deadline_ &&
-         Clock::now() >= *plugin->unregister_deadline_)) {
-      plugin->RemoveAccount();
+    for (const auto& entry : plugin->accounts_.entries) {
+      if (entry.remove_at) entry.StopRegistering();
+    }
+    const int64_t now = NowUs();
+    while (auto* entry = plugin->accounts_.FindIf([now](const SipAccountEntry& account) {
+             return account.remove_at && now >= *account.remove_at;
+           })) {
+      // The server did not answer in time.
+      if (entry->last_event_due) {
+        plugin->EmitRegistration(*entry, LinphoneRegistrationFailed);
+      }
+      plugin->accounts_.Remove(plugin->core_, entry->account);
     }
   }
 
   static void OnRegistration(LinphoneCore* core, LinphoneAccount* account,
                              LinphoneRegistrationState state, const char*) {
     auto* plugin = static_cast<Plugin*>(linphone_core_get_user_data(core));
-    if (!plugin || plugin->account_.get() != account) return;
-    plugin->Emit("registration", RegistrationState(state));
-    if (plugin->unregister_deadline_ &&
-        (state == LinphoneRegistrationCleared ||
-         state == LinphoneRegistrationFailed)) {
-      plugin->remove_account_after_iterate_ = true;
+    auto* entry = plugin ? plugin->accounts_.Find(account) : nullptr;
+    if (!entry) return;
+    plugin->EmitRegistration(*entry, state);
+    // Do not mutate the account list while inside a native SDK callback.
+    if (entry->remove_at && (state == LinphoneRegistrationCleared ||
+                             state == LinphoneRegistrationFailed)) {
+      entry->remove_at = NowUs();
+      entry->last_event_due = false;
     }
   }
 
@@ -516,6 +533,7 @@ class Plugin final : public flutter::Plugin {
                      "callId", id);
       }
       plugin->call_ids_.erase(call);
+      plugin->call_accounts_.erase(call);
       plugin->armed_recordings_.erase(call);
     }
   }
@@ -573,17 +591,20 @@ class Plugin final : public flutter::Plugin {
 
   void Emit(const char* kind, const char* state, const char* id_key = nullptr,
             const std::string& id = {}, LinphoneCall* call = nullptr,
-            const EncodableValue* snapshot = nullptr) {
+            const EncodableValue* snapshot = nullptr,
+            const SipAccountEntry* account = nullptr) {
     if (!sink_ || !state) return;
     EncodableMap value{
         {EncodableValue("kind"), EncodableValue(kind)},
         {EncodableValue("state"), EncodableValue(state)},
     };
     if (id_key) value.emplace(EncodableValue(id_key), EncodableValue(id));
-    if (account_ && std::string_view(kind) == "registration") {
-      SetResult(value, ReadSipResult(linphone_account_get_error_info(account_.get())));
+    if (account) {
+      value.emplace(EncodableValue("accountId"), EncodableValue(account->id));
+      SetResult(value, ReadSipResult(linphone_account_get_error_info(account->account)));
     }
     if (call) {
+      AddAccountId(value, call);
       AddRemoteIdentity(value, call);
       AddDetails(value, ReadCallDetails(call));
       if (conference_ && linphone_call_get_conference(call) == conference_.get()) {
@@ -592,6 +613,30 @@ class Plugin final : public flutter::Plugin {
     }
     if (snapshot) value.emplace(EncodableValue("conference"), *snapshot);
     sink_->Success(EncodableValue(value));
+  }
+
+  void EmitRegistration(const SipAccountEntry& account, LinphoneRegistrationState state) {
+    Emit("registration", RegistrationState(state), nullptr, {}, nullptr, nullptr, &account);
+  }
+
+  // Null when the SDK matched no account. Kept per call, so that a call keeps
+  // its account ID until it is released.
+  const std::string* AccountId(LinphoneCall* call) {
+    auto found = call_accounts_.find(call);
+    if (found == call_accounts_.end()) {
+      const auto* params = linphone_call_get_params(call);
+      auto* entry =
+          params ? accounts_.Find(linphone_call_params_get_account(params)) : nullptr;
+      if (!entry) return nullptr;
+      found = call_accounts_.emplace(call, entry->id).first;
+    }
+    return &found->second;
+  }
+
+  void AddAccountId(EncodableMap& map, LinphoneCall* call) {
+    if (const auto* id = AccountId(call)) {
+      map.emplace(EncodableValue("accountId"), EncodableValue(*id));
+    }
   }
 
   EncodableValue ConferenceValue(const LocalConferenceSnapshot& snapshot) {
@@ -823,8 +868,6 @@ class Plugin final : public flutter::Plugin {
       Timers().erase(id);
       KillTimer(nullptr, id);
     }
-    unregister_deadline_.reset();
-    remove_account_after_iterate_ = false;
     playback_.Stop();
     if (core_) {
       FinishConferenceRecording();
@@ -845,14 +888,14 @@ class Plugin final : public flutter::Plugin {
     last_conference_ = {};
     delete_conference_after_iterate_ = false;
     call_ids_.clear();
+    call_accounts_.clear();
     hidden_calls_.clear();
     armed_recordings_.clear();
     dnd_ = false;
     ringer_selected_ = false;
     audio_route_changed_ = false;
     ringtone_.Clear();
-    account_.reset();
-    auth_.reset();
+    accounts_.Clear();
   }
 
   std::vector<LinphoneCall*> ActiveCalls() const {
@@ -910,6 +953,7 @@ class Plugin final : public flutter::Plugin {
                   ? "incoming" : "outgoing")},
       };
       AddRemoteIdentity(item, call);
+      AddAccountId(item, call);
       AddDetails(item, ReadCallDetails(call));
       if (conference_ && linphone_call_get_conference(call) == conference_.get()) {
         item.emplace(EncodableValue("conferenceId"), EncodableValue(conference_id_));
@@ -919,13 +963,53 @@ class Plugin final : public flutter::Plugin {
     result.Success(EncodableValue(calls));
   }
 
-  void RefreshRegistration(MethodResult& result) {
-    if (!account_ || unregister_deadline_) {
+  // The account named by the accountId argument. Answers with an error.
+  SipAccountEntry* RequireAccount(const flutter::MethodCall<EncodableValue>& args,
+                                  MethodResult& result) {
+    const auto* id = GetString(args, "accountId");
+    if (!id) {
+      result.Error("INVALID_ARGUMENT", "Provide an accountId.");
+      return nullptr;
+    }
+    auto* entry = accounts_.Find(std::string_view(*id));
+    if (!entry) result.Error("NOT_FOUND", "This SIP account does not exist.");
+    return entry;
+  }
+
+  // Without an accountId, every account.
+  void RefreshRegistration(const flutter::MethodCall<EncodableValue>& args,
+                           MethodResult& result) {
+    const SipAccountEntry* only = nullptr;
+    if (HasArgument(args, "accountId")) {
+      only = RequireAccount(args, result);
+      if (!only) return;
+    }
+    bool refreshed = false;
+    for (const auto& entry : accounts_.entries) {
+      if (entry.remove_at || (only && only != &entry)) continue;
+      linphone_account_refresh_register(entry.account);
+      refreshed = true;
+    }
+    if (!refreshed) {
       result.Error("NOT_REGISTERED", "Register a SIP account first.");
       return;
     }
-    linphone_account_refresh_register(account_.get());
     result.Success();
+  }
+
+  void GetAccounts(MethodResult& result) {
+    EncodableList rows;
+    for (const auto& entry : accounts_.entries) {
+      const char* state = RegistrationState(linphone_account_get_state(entry.account));
+      EncodableMap row{
+          {EncodableValue("id"), EncodableValue(entry.id)},
+          {EncodableValue("identity"), EncodableValue(entry.identity_uri())},
+          {EncodableValue("state"), EncodableValue(state ? state : "None")},
+      };
+      SetResult(row, ReadSipResult(linphone_account_get_error_info(entry.account)));
+      rows.emplace_back(std::move(row));
+    }
+    result.Success(EncodableValue(std::move(rows)));
   }
 
   // Settings can come before an account, so they start the Core as well.
@@ -1075,9 +1159,10 @@ class Plugin final : public flutter::Plugin {
     }
   }
 
-  void Register(const flutter::MethodCall<EncodableValue>& call,
-                MethodResult& result) {
-    if (account_) {
+  // register and addAccount. Only register answers without the account ID.
+  void AddAccount(const flutter::MethodCall<EncodableValue>& call,
+                  MethodResult& result, bool from_register) {
+    if (from_register && accounts_.Registered()) {
       result.Error("ACCOUNT_EXISTS", "Unregister the current account first.");
       return;
     }
@@ -1107,6 +1192,14 @@ class Plugin final : public flutter::Plugin {
       result.Error("INVALID_ARGUMENT", "Invalid SIP identity or registrar.");
       return;
     }
+    if (const auto* existing = accounts_.Find(identity.get())) {
+      if (existing->remove_at) {
+        result.Error("UNREGISTER_PENDING", "The previous account is still unregistering.");
+      } else {
+        result.Error("ACCOUNT_EXISTS", "This SIP identity has an account already.");
+      }
+      return;
+    }
     AccountParams params(linphone_core_create_account_params(core_),
                          linphone_account_params_unref);
     if (!params ||
@@ -1122,77 +1215,73 @@ class Plugin final : public flutter::Plugin {
                                                                FALSE);
     linphone_account_params_enable_register(params.get(), TRUE);
 
-    const char* sip_user = linphone_address_get_username(identity.get());
-    // Liblinphone finds auth by the From URI user; Digest can use a
-    // separate login for that SIP identity.
-    const char* digest_user = *username == sip_user ? nullptr : username->c_str();
-    auth_.reset(linphone_factory_create_auth_info(
-        linphone_factory_get(), sip_user, digest_user, password->c_str(),
-        nullptr, nullptr, linphone_address_get_domain(identity.get())));
-    account_.reset(linphone_core_create_account(core_, params.get()));
-    if (!auth_ || !account_) {
-      auth_.reset();
-      account_.reset();
-      result.Error("SDK_REJECTED", "Could not create the SIP account.");
-      return;
-    }
-    linphone_core_add_auth_info(core_, auth_.get());
-    if (linphone_core_add_account(core_, account_.get()) != 0) {
-      linphone_core_remove_auth_info(core_, auth_.get());
-      account_.reset();
-      auth_.reset();
+    const std::string id = "account-" + std::to_string(++next_id_);
+    if (!accounts_.Add(core_, params.get(), identity.get(), username->c_str(),
+                       password->c_str(), id, from_register)) {
       result.Error("SDK_REJECTED", "Could not add the SIP account.");
       return;
     }
-    linphone_core_set_default_account(core_, account_.get());
-    result.Success();
+    if (from_register) result.Success();
+    else result.Success(EncodableValue(id));
   }
 
-  void Unregister(MethodResult& result) {
-    if (CurrentCall()) {
-      result.Error("CALL_ACTIVE", "End the current call before unregistering.");
-      return;
-    }
-    if (!account_ || unregister_deadline_) {
-      result.Success();
-      return;
-    }
-    const auto state = linphone_account_get_state(account_.get());
+  // Removes the account at once, or starts to unregister it. removeAccount asks
+  // for a last event. Returns false after it has answered with an error.
+  bool Retire(SipAccountEntry& entry, MethodResult& result, bool last_event) {
+    if (entry.remove_at) return true;
+    const auto state = linphone_account_get_state(entry.account);
     if (state == LinphoneRegistrationNone ||
         state == LinphoneRegistrationCleared ||
         state == LinphoneRegistrationFailed) {
-      RemoveAccount();
-      result.Success();
-      return;
-    }
-    AccountParams params(
-        linphone_account_params_clone(linphone_account_get_params(account_.get())),
-        linphone_account_params_unref);
-    if (!params) {
-      result.Error("SDK_REJECTED", "Could not update the SIP account.");
-      return;
+      if (last_event) {
+        EmitRegistration(entry, state == LinphoneRegistrationCleared
+                                    ? state : LinphoneRegistrationNone);
+      }
+      accounts_.Remove(core_, entry.account);
+      return true;
     }
     // Retain auth until the native unregister operation reaches a final state
     // or the local timeout expires. Do not synthesize a successful Cleared.
-    unregister_deadline_ = Clock::now() + std::chrono::seconds(8);
-    linphone_account_params_enable_register(params.get(), FALSE);
-    if (linphone_account_set_params(account_.get(), params.get()) != 0) {
-      unregister_deadline_.reset();
-      remove_account_after_iterate_ = false;
+    entry.remove_at = NowUs() + kUnregisterTimeoutUs;
+    entry.last_event_due = last_event;
+    // With a REGISTER unanswered, Tick does this after the answer.
+    if (!entry.StopRegistering()) {
+      entry.remove_at.reset();
       result.Error("SDK_REJECTED", "Could not disable SIP registration.");
-      return;
+      return false;
     }
-    result.Success();
+    return true;
   }
 
-  void RemoveAccount() {
-    unregister_deadline_.reset();
-    remove_account_after_iterate_ = false;
-    if (!core_ || !account_) return;
-    auto account = std::move(account_);
-    linphone_core_remove_account(core_, account.get());
-    if (auth_) linphone_core_remove_auth_info(core_, auth_.get());
-    auth_.reset();
+  void Unregister(MethodResult& result) {
+    auto* entry = accounts_.Registered();
+    // Calls of the other accounts stay.
+    for (auto* call : ActiveCalls()) {
+      const auto* id = AccountId(call);
+      if (!id || (entry && *id == entry->id)) {
+        result.Error("CALL_ACTIVE", "End the current call before unregistering.");
+        return;
+      }
+    }
+    if (!entry || Retire(*entry, result, false)) result.Success();
+  }
+
+  void RemoveAccount(const flutter::MethodCall<EncodableValue>& args,
+                     MethodResult& result) {
+    auto* entry = RequireAccount(args, result);
+    if (!entry) return;
+    if (entry->remove_at) {
+      result.Success();
+      return;
+    }
+    for (auto* call : ActiveCalls()) {
+      const auto* id = AccountId(call);
+      if (id && *id == entry->id) {
+        result.Error("ACCOUNT_IN_USE", "End the calls of this account first.");
+        return;
+      }
+    }
+    if (Retire(*entry, result, true)) result.Success();
   }
 
   CallParams AudioParams(LinphoneCall* call) {
@@ -1223,8 +1312,20 @@ class Plugin final : public flutter::Plugin {
 
   void Dial(const flutter::MethodCall<EncodableValue>& call,
             MethodResult& result, bool want_id = false) {
-    if (!account_ || unregister_deadline_ ||
-        linphone_account_get_state(account_.get()) != LinphoneRegistrationOk) {
+    const SipAccountEntry* account = nullptr;
+    if (HasArgument(call, "accountId")) {
+      account = RequireAccount(call, result);
+      if (!account) return;
+    } else {
+      bool several = false;
+      account = accounts_.Only(&several);
+      if (several) {
+        result.Error("ACCOUNT_REQUIRED", "Choose the account to call from.");
+        return;
+      }
+    }
+    if (!account || account->remove_at ||
+        linphone_account_get_state(account->account) != LinphoneRegistrationOk) {
       result.Error("NOT_REGISTERED", "Wait for SIP registration to succeed.");
       return;
     }
@@ -1250,6 +1351,7 @@ class Plugin final : public flutter::Plugin {
       return;
     }
     if (!PrepareRecording(call, params.get(), armed, result)) return;
+    linphone_call_params_set_account(params.get(), account->account);
     auto* native = linphone_core_invite_address_with_params(core_, address.get(),
                                                           params.get());
     if (!native) {
@@ -1636,7 +1738,13 @@ class Plugin final : public flutter::Plugin {
               MethodResult& result) {
     const auto& method = call.method_name();
     if (method == "register") {
-      Register(call, result);
+      AddAccount(call, result, true);
+    } else if (method == "addAccount") {
+      AddAccount(call, result, false);
+    } else if (method == "removeAccount") {
+      RemoveAccount(call, result);
+    } else if (method == "getAccounts") {
+      GetAccounts(result);
     } else if (method == "unregister") {
       Unregister(result);
     } else if (method == "dial") {
@@ -1654,6 +1762,7 @@ class Plugin final : public flutter::Plugin {
           EncodableValue("conferenceMicrophone"),
           EncodableValue("conferenceAudioSummary"), EncodableValue("playback"),
           EncodableValue("userAgent"), EncodableValue("registrationRefresh"),
+          EncodableValue("multipleAccounts"),
       }));
     } else if (method == "getCalls") {
       GetCalls(result);
@@ -1707,7 +1816,7 @@ class Plugin final : public flutter::Plugin {
     } else if (method == "setUserAgent") {
       SetUserAgent(call, result);
     } else if (method == "refreshRegistration") {
-      RefreshRegistration(result);
+      RefreshRegistration(call, result);
     } else if (method == "startPlayback") {
       StartPlayback(call, result);
     } else if (method == "stopPlayback") {
@@ -1762,6 +1871,12 @@ class Plugin final : public flutter::Plugin {
         }
       }
       result.Success();
+    } else if (method == "startForegroundService" || method == "stopForegroundService" ||
+               method == "isForegroundServiceRunning" ||
+               method == "requestNotificationPermission" ||
+               method == "canUseFullScreenIntent" ||
+               method == "openFullScreenIntentSettings") {
+      result.Error("UNSUPPORTED", "Only Android has a foreground service.");
     } else {
       result.NotImplemented();
     }
@@ -1774,10 +1889,9 @@ class Plugin final : public flutter::Plugin {
   LinphoneCoreCbs* callbacks_ = nullptr;
   UINT_PTR timer_ = 0;
   bool iterating_ = false;
-  bool remove_account_after_iterate_ = false;
-  std::optional<Clock::time_point> unregister_deadline_;
   std::uint64_t next_id_ = 0;
   std::map<LinphoneCall*, std::string> call_ids_;
+  std::map<LinphoneCall*, std::string> call_accounts_;
   std::set<LinphoneCall*> hidden_calls_;
   struct ArmedRecording {
     std::string path;
@@ -1796,8 +1910,7 @@ class Plugin final : public flutter::Plugin {
   LocalConferenceSnapshot last_conference_;
   std::string conference_recording_;  // Path of the running mixed recording.
   bool delete_conference_after_iterate_ = false;
-  Account account_{nullptr, linphone_account_unref};
-  AuthInfo auth_{nullptr, linphone_auth_info_unref};
+  SipAccounts accounts_;
 };
 
 }  // namespace

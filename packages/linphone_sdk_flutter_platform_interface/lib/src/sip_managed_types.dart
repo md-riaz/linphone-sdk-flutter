@@ -54,9 +54,17 @@ enum SipCapability {
 
   /// Sending REGISTER again on request.
   registrationRefresh,
+
+  /// Several accounts at once: adding, listing and removing them, and
+  /// choosing one for an outgoing call.
+  multipleAccounts,
+
+  /// A foreground service that keeps the SIP Core, its accounts and calls
+  /// while no Flutter engine is running. Android only.
+  foregroundService,
 }
 
-/// Call ownership relative to the local SIP account.
+/// Call direction relative to the local SIP account.
 enum SipCallDirection { incoming, outgoing, unknown }
 
 /// Stable UI-level projection of known SDK call states.
@@ -173,6 +181,7 @@ final class SipCall {
     this.remoteDisplayName,
     this.conferenceId,
     this.details,
+    this.accountId,
   });
 
   /// Session-local opaque ID; never persist it or use a remote number as an ID.
@@ -185,7 +194,35 @@ final class SipCall {
 
   /// Null for adapters without [SipCapability.callDetails].
   final SipCallDetails? details;
+
+  /// Account that the call belongs to. Null when the adapter or the SDK does
+  /// not know it.
+  final SipAccountId? accountId;
   SipCallPhase get phase => SipCallPhase.fromNative(state);
+}
+
+/// One SIP account of the managed SDK. It holds no username or password.
+final class SipAccount {
+  const SipAccount({
+    required this.id,
+    required this.identity,
+    required this.state,
+    this.result,
+  });
+
+  /// Session-local opaque ID; never persist it or derive it from [identity].
+  final SipAccountId id;
+
+  /// SIP address of the account.
+  final Uri identity;
+
+  /// Native registration state name, such as Progress, Ok or Failed.
+  final String state;
+
+  /// Last SIP result of the registration.
+  final SipResult? result;
+
+  SipRegistrationPhase get phase => SipRegistrationPhase.fromNative(state);
 }
 
 /// The local conference as the native SDK reports it at one moment.
@@ -404,6 +441,10 @@ final class SipAudioDevice {
   /// for adapters without [SipCapability.callDetails].
   final String? type;
 }
+
+/// Opaque account identifier, valid until the account is removed or the SDK
+/// shuts down. Do not persist it.
+extension type const SipAccountId(String value) {}
 
 /// Opaque call identifier. Do not infer or persist the underlying SDK value.
 extension type const SipCallId(String value) {}

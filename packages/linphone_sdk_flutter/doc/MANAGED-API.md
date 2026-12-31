@@ -7,9 +7,8 @@ supported platform. Import only:
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
 ```
 
-Use the [softphone guide](SOFTPHONE.md) for an end-to-end sequence. The client
-holds one managed account per engine. The extended API identifies each live
-call and local conference separately. The native adapters own Core iteration,
+Use the [softphone guide](SOFTPHONE.md) for an end-to-end sequence. The API
+identifies each account, live call and local conference by its own ID. The native adapters own Core iteration,
 SDK references and media callbacks. Don't use expert SDK bindings to drive
 the same managed session.
 
@@ -20,7 +19,8 @@ control only when the matching capability is present, then still validate
 the relevant call or device state. The returned capability means the adapter
 advertises the contract; it does **not** mean a hardware/media test passed.
 All five adapters report every capability in the table, except that iOS and
-Android do not report `ringerDevice`. `5.5.49-rc.3` and earlier releases do not
+Android do not report `ringerDevice` and only Android reports
+`foregroundService`. `5.5.49-rc.3` and earlier releases do not
 have `conferencePresence`, `conferenceRecording` or `conferenceStatistics`, and
 `5.5.49-rc.4` and earlier do not have those from `callDetails` on. An adapter that supports only basic calling may report an
 empty set. A missing capability must not be silently treated as a successful
@@ -49,6 +49,8 @@ unused operation.
 | `SipCapability.playback` | Play a local WAV file while there is no call |
 | `SipCapability.userAgent` | Set the SIP User-Agent header |
 | `SipCapability.registrationRefresh` | Send REGISTER again on request |
+| `SipCapability.multipleAccounts` | Add, list and remove accounts; choose one for a call |
+| `SipCapability.foregroundService` | Keep accounts and calls in an Android foreground service, with call notifications |
 
 Check the running capability set rather than hard-coding a desktop/mobile
 allowlist. SDK symbol presence, an adapter build, a smoke start, real SIP
@@ -113,8 +115,8 @@ device list changed; read it again.
 
 ## Operations
 
-Call IDs, conference IDs and audio device IDs are distinct opaque
-types: `SipCallId`, `SipConferenceId` and `SipAudioDeviceId`. Keep the
+Account IDs, call IDs, conference IDs and audio device IDs are distinct opaque
+types: `SipAccountId`, `SipCallId`, `SipConferenceId` and `SipAudioDeviceId`. Keep the
 values returned by the managed facade and pass them directly to the next
 operation; do not use a URI or convert an ID to a string to target a call.
 They are meaningful only until the corresponding object or Core ends.
@@ -125,7 +127,7 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | Method | Meaning |
 |---|---|
 | `getCalls()` → `Future<List<SipCall>>` | Current live calls; each has a `SipCallId`, native state, typed phase and direction. Optional remote identity and conference ID depend on adapter data. Not a call-history API. |
-| `dialCall(Uri uri, {SipRecordingPath? recordFilePath})` → `Future<SipCallId>` | Start an outgoing audio call and return its ID. Optional recording path preparation does not auto-record. |
+| `dialCall(Uri uri, {SipRecordingPath? recordFilePath, SipAccountId? accountId})` → `Future<SipCallId>` | Start an outgoing audio call and return its ID. Optional recording path preparation does not auto-record. With several accounts, `accountId` is required. |
 | `answerCall(SipCallId callId, {SipRecordingPath? recordFilePath})` | Answer that incoming call, optionally preparing its recording destination before media. |
 | `rejectCall(callId, {reason})`, `hangUpCall(callId)` | Decline an incoming call, as `declined` or `busy`, or end the selected call. They are not interchangeable UI labels. |
 | `holdCall(callId)`, `resumeCall(callId)` | Request a change on that call; wait for state events. |
@@ -167,11 +169,73 @@ These need the matching capability from the table above.
 | `getConferenceAudioSummary()` → `Future<SipConferenceAudioSummary?>` | See [conference audio summary](#conference-audio-summary) |
 | `startPlayback(filePath, {start, end})`, `stopPlayback()`, `isPlaybackActive()` | Play a 16-bit PCM WAV file or a part of it. Fails during a call; a new call stops it. No events are sent |
 | `setUserAgent(name, version)` | Set it before `register` |
-| `refreshRegistration()` | Register again, for example after a network change. Fails when no account is registered |
+| `refreshRegistration({accountId})` | Register one account or all of them again, for example after a network change. Fails when there is no account |
 
 The settings start the native Core when needed, so you can apply them before
 `register`. They last until `shutdown()` and are never written to disk: store the
 user's choice in your app and apply it again in each session.
+
+## Several accounts
+
+`register` and `unregister` manage one account, as before. With
+`SipCapability.multipleAccounts`, `addAccount` adds more, with the same
+arguments, and returns a `SipAccountId`.
+
+```dart
+final sales = await sip.addAccount(
+  identity: 'sip:100@sales.example.com',
+  registrar: 'sip:sales.example.com',
+  username: '100',
+  password: password,
+);
+await sip.dialCall(Uri.parse('sip:200@sales.example.com'), accountId: sales);
+```
+
+- `getAccounts()` lists all accounts, including the one from `register`, in the
+  order they were added. Registration and call events and `SipCall` carry an
+  `accountId`.
+- With more than one account, `dial` and a `dialCall` without `accountId` fail
+  with `ACCOUNT_REQUIRED`.
+- The same user and domain cannot be added twice (`ACCOUNT_EXISTS`). The same
+  user name on two servers works, each with its own password.
+- Calls of an added account always go through its registrar. The account from
+  `register` keeps the routing it had before.
+- `removeAccount(id)` fails with `ACCOUNT_IN_USE` during its calls. The account
+  stays in the list, but cannot be used, until its last event: `Cleared`, `None`,
+  or `Failed` when the server did not answer in time.
+- `unregister()` removes only the account from `register`.
+- Do not disturb, codecs and the other settings apply to all accounts.
+
+IDs last until the account is removed or `shutdown()`. Store the login in your
+app and add the accounts again in each session.
+
+If your app imports a class of its own named `SipAccount`, add `hide SipAccount`
+to one of the two imports.
+
+## Android foreground service
+
+With `SipCapability.foregroundService`, an app on Android can keep its accounts
+and calls while it is closed. The plugin supplies the service and its
+notifications for incoming and active calls, with Answer, Decline and Hang up.
+Your app declares the service and its permissions in the manifest; an app that
+does not declare it is unchanged. See the
+[setup and limits](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/packages/linphone_sdk_flutter_android/README.md#foreground-service).
+
+```dart
+await sip.requestMicrophonePermission();
+await sip.requestNotificationPermission();
+await sip.startForegroundService(); // While the app is visible.
+```
+
+| Method | Meaning |
+|---|---|
+| `startForegroundService()`, `stopForegroundService()`, `isForegroundServiceRunning()` | Control the service. `shutdown()` stops it too |
+| `requestNotificationPermission()` | Ask on Android 13 and newer; true below |
+| `canUseFullScreenIntent()`, `openFullScreenIntentSettings()` | Check and open the Android 14 setting for full-screen incoming calls |
+
+When the app opens again, call `isForegroundServiceRunning()` first. If it is
+true, read `getAccounts()` and `getCalls()` instead of registering again. The
+other platforms answer `UNSUPPORTED`.
 
 ## Leaving and rejoining a conference
 
@@ -355,6 +419,7 @@ stores.
 | SIP result, outcome and remote hold | Call history, missed calls and retry policy |
 | Measuring call and conference audio | Thresholds, reporting and privacy |
 | Writing a recording to the given path | File names, storage, consent and deletion |
+| The Android service and its notifications | Declaring it, its permissions, and starting after boot |
 | Keeping the password in memory while registered | Storing it securely, sign-in and provisioning |
 
 ## Errors and app responsibilities
@@ -384,8 +449,9 @@ states, not SIP passwords, Authorization headers or private file paths.
 | Blind or attended transfer | Managed facade when `SipCapability.transfer` is reported; provider and media outcomes still require verification |
 | Playing a WAV file outside calls | Managed facade when `SipCapability.playback` is reported |
 | Persistent call history | App implements it; no managed history contract |
-| Push, OS call UI, background wake, OS-level DND | Host-app integrations; not provided by these foreground methods |
-| Multiple SIP accounts, video and chat | Outside this managed foreground audio facade |
+| Calls while the app is closed | Android only, with the foreground service; not a replacement for push |
+| Push, OS call UI, OS-level DND | Host-app integrations; not provided by the managed API |
+| Video and chat | Outside the managed API |
 | Web and Windows UWP | Not target platforms |
 
 Dart event phases, local file checks and capability checks make the interface

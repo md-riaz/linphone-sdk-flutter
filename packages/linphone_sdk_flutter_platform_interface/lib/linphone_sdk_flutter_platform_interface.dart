@@ -30,6 +30,7 @@ final class SipEvent {
     this.conference,
     this.details,
     this.result,
+    this.accountId,
   });
   final SipEventKind kind;
 
@@ -56,6 +57,12 @@ final class SipEvent {
   /// Last SIP result, for registration events only.
   final SipResult? result;
 
+  /// Account of a registration event, and of a call event when it is known.
+  ///
+  /// Null for other events and for adapters without
+  /// [SipCapability.multipleAccounts].
+  final SipAccountId? accountId;
+
   SipCallPhase? get callPhase =>
       kind == SipEventKind.call ? SipCallPhase.fromNative(state) : null;
 
@@ -71,7 +78,7 @@ final class SipEvent {
       : null;
 }
 
-/// Platform contract for the managed single-account SIP API.
+/// Platform contract for the managed SIP API.
 abstract class LinphonePlatform extends PlatformInterface {
   LinphonePlatform() : super(token: _token);
   static final Object _token = Object();
@@ -92,6 +99,17 @@ abstract class LinphonePlatform extends PlatformInterface {
     required SipTransport transport,
   }) => throw UnimplementedError('register');
   Future<void> unregister() => throw UnimplementedError('unregister');
+  Future<SipAccountId> addAccount({
+    required String identity,
+    required String registrar,
+    required String username,
+    required String password,
+    required SipTransport transport,
+  }) => throw UnimplementedError('addAccount');
+  Future<void> removeAccount(SipAccountId accountId) =>
+      throw UnimplementedError('removeAccount');
+  Future<List<SipAccount>> getAccounts() =>
+      throw UnimplementedError('getAccounts');
   Future<void> dial(String uri) => throw UnimplementedError('dial');
   Future<void> answer() => throw UnimplementedError('answer');
   Future<void> hangUp() => throw UnimplementedError('hangUp');
@@ -104,6 +122,15 @@ abstract class LinphonePlatform extends PlatformInterface {
   Future<List<SipCall>> getCalls() => throw UnimplementedError('getCalls');
   Future<SipCallId> dialCall(Uri uri, {SipRecordingPath? recordFilePath}) =>
       throw UnimplementedError('dialCall');
+
+  /// [dialCall] from one account.
+  ///
+  /// A separate method, so that implementations of [dialCall] keep compiling.
+  Future<SipCallId> dialAccountCall(
+    SipAccountId accountId,
+    Uri uri, {
+    SipRecordingPath? recordFilePath,
+  }) => throw UnimplementedError('dialAccountCall');
   Future<void> answerCall(
     SipCallId callId, {
     SipRecordingPath? recordFilePath,
@@ -195,6 +222,22 @@ abstract class LinphonePlatform extends PlatformInterface {
       throw UnimplementedError('setUserAgent');
   Future<void> refreshRegistration() =>
       throw UnimplementedError('refreshRegistration');
+
+  /// [refreshRegistration] for one account.
+  Future<void> refreshAccountRegistration(SipAccountId accountId) =>
+      throw UnimplementedError('refreshAccountRegistration');
+  Future<void> startForegroundService() =>
+      throw UnimplementedError('startForegroundService');
+  Future<void> stopForegroundService() =>
+      throw UnimplementedError('stopForegroundService');
+  Future<bool> isForegroundServiceRunning() =>
+      throw UnimplementedError('isForegroundServiceRunning');
+  Future<bool> requestNotificationPermission() =>
+      throw UnimplementedError('requestNotificationPermission');
+  Future<bool> canUseFullScreenIntent() =>
+      throw UnimplementedError('canUseFullScreenIntent');
+  Future<void> openFullScreenIntentSettings() =>
+      throw UnimplementedError('openFullScreenIntentSettings');
 }
 
 /// Method/event channel shared by all officially endorsed native adapters.
@@ -242,6 +285,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
       conference: _optionalConference(raw['conference']),
       details: _optionalDetails(raw['details']),
       result: _optionalResult(raw['result']),
+      accountId: _optionalId(raw['accountId'], 'accountId', SipAccountId.new),
     );
   }
 
@@ -264,6 +308,37 @@ final class MethodChannelLinphone extends LinphonePlatform {
   });
   @override
   Future<void> unregister() => _methods.invokeMethod<void>('unregister');
+  @override
+  Future<SipAccountId> addAccount({
+    required String identity,
+    required String registrar,
+    required String username,
+    required String password,
+    required SipTransport transport,
+  }) async => SipAccountId(
+    await _id('addAccount', {
+      'identity': identity,
+      'registrar': registrar,
+      'username': username,
+      'password': password,
+      'transport': transport.name,
+    }),
+  );
+  @override
+  Future<void> removeAccount(SipAccountId accountId) => _methods
+      .invokeMethod<void>('removeAccount', {'accountId': accountId.value});
+  @override
+  Future<List<SipAccount>> getAccounts() async => List.unmodifiable(
+    (await _list('getAccounts')).map((value) {
+      final account = _object(value);
+      return SipAccount(
+        id: SipAccountId(_text(account['id'], 'id')),
+        identity: _identity(account['identity']),
+        state: _text(account['state'], 'state'),
+        result: _optionalResult(account['result']),
+      );
+    }),
+  );
   @override
   Future<void> dial(String uri) =>
       _methods.invokeMethod<void>('dial', {'uri': uri});
@@ -302,6 +377,14 @@ final class MethodChannelLinphone extends LinphonePlatform {
   static Uri? _remoteUri(Object? value) {
     final text = _optionalIdentity(value, 'remoteUri');
     return text == null ? null : Uri.tryParse(text);
+  }
+
+  static Uri _identity(Object? value) {
+    final uri = Uri.tryParse(_text(value, 'identity'));
+    if (uri == null || !const {'sip', 'sips'}.contains(uri.scheme)) {
+      throw const FormatException('Invalid native SDK field: identity.');
+    }
+    return uri;
   }
 
   static SipConference? _optionalConference(Object? value) {
@@ -471,18 +554,33 @@ final class MethodChannelLinphone extends LinphonePlatform {
           SipConferenceId.new,
         ),
         details: _optionalDetails(call['details']),
+        accountId: _optionalId(
+          call['accountId'],
+          'accountId',
+          SipAccountId.new,
+        ),
       );
     }),
   );
 
   @override
-  Future<SipCallId> dialCall(
+  Future<SipCallId> dialCall(Uri uri, {SipRecordingPath? recordFilePath}) =>
+      _dialCall(uri, recordFilePath, null);
+  @override
+  Future<SipCallId> dialAccountCall(
+    SipAccountId accountId,
     Uri uri, {
     SipRecordingPath? recordFilePath,
-  }) async => SipCallId(
+  }) => _dialCall(uri, recordFilePath, accountId);
+  Future<SipCallId> _dialCall(
+    Uri uri,
+    SipRecordingPath? recordFilePath,
+    SipAccountId? accountId,
+  ) async => SipCallId(
     await _id('dialCall', {
       'uri': uri.toString(),
       if (recordFilePath != null) 'recordFilePath': recordFilePath.value,
+      if (accountId != null) 'accountId': accountId.value,
     }),
   );
   @override
@@ -738,4 +836,33 @@ final class MethodChannelLinphone extends LinphonePlatform {
   @override
   Future<void> refreshRegistration() =>
       _methods.invokeMethod<void>('refreshRegistration');
+  @override
+  Future<void> refreshAccountRegistration(SipAccountId accountId) =>
+      _methods.invokeMethod<void>('refreshRegistration', {
+        'accountId': accountId.value,
+      });
+  @override
+  Future<void> startForegroundService() =>
+      _methods.invokeMethod<void>('startForegroundService');
+  @override
+  Future<void> stopForegroundService() =>
+      _methods.invokeMethod<void>('stopForegroundService');
+  @override
+  Future<bool> isForegroundServiceRunning() async => _flag(
+    await _methods.invokeMethod<Object?>('isForegroundServiceRunning'),
+    'isForegroundServiceRunning',
+  );
+  @override
+  Future<bool> requestNotificationPermission() async => _flag(
+    await _methods.invokeMethod<Object?>('requestNotificationPermission'),
+    'requestNotificationPermission',
+  );
+  @override
+  Future<bool> canUseFullScreenIntent() async => _flag(
+    await _methods.invokeMethod<Object?>('canUseFullScreenIntent'),
+    'canUseFullScreenIntent',
+  );
+  @override
+  Future<void> openFullScreenIntentSettings() =>
+      _methods.invokeMethod<void>('openFullScreenIntentSettings');
 }

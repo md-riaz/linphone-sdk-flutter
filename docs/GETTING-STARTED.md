@@ -38,10 +38,10 @@ not address this crash. See [Flutter #196402](https://github.com/flutter/flutter
 and [the upstream fix](https://github.com/flutter/flutter/pull/196451).
 
 The fix is merged on Flutter's master branch; the 3.50.1 to 3.50.3 releases do
-not include it. Prefer a stable Flutter version that includes the fix, and
-retest before shipping. Until then, the following **app-local workaround**
-passed the loopback SIP test on Linux x64 with Flutter 3.50.3.
-Add it after `add_executable` in your app's `linux/runner/CMakeLists.txt`,
+not include it. Releases of this plugin after `5.5.49-rc.4` add the
+following link option to your app, so you need to do nothing. With `5.5.49-rc.4`
+and earlier, use this **app-local workaround**, which passed the loopback SIP
+test on Linux x64 with Flutter 3.50.3. Add it after `add_executable` in your app's `linux/runner/CMakeLists.txt`,
 so the system unwinder loads before Flutter. Rebuild the Linux runner.
 
 ```cmake
@@ -50,8 +50,7 @@ target_link_options(${BINARY_NAME} PRIVATE
 ```
 
 The example app in this repository includes the workaround. Do not
-apply it to mobile, macOS or Windows. The wrapper does not inject
-the workaround, patch Liblinphone, or change other applications' toolchains.
+apply it to mobile, macOS or Windows.
 
 ## Report a problem
 

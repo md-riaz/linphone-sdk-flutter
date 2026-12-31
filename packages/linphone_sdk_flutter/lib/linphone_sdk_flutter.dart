@@ -7,6 +7,8 @@ export 'src/generated/sdk_build_info.dart' show LinphoneSdkBuildInfo;
 
 export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_platform_interface.dart'
     show
+        SipAccount,
+        SipAccountId,
         SipAudioCodec,
         SipAudioCodecId,
         SipAudioDevice,
@@ -55,7 +57,10 @@ final class LinphoneSdk {
     return _platform.events;
   }
 
+  /// Adds the one account of this method, the register account.
+  ///
   /// `username` is the Digest login, which may differ from the identity URI user.
+  /// The same identity cannot also be added by [addAccount].
   Future<void> register({
     required String identity,
     required String registrar,
@@ -74,13 +79,58 @@ final class LinphoneSdk {
     );
   }
 
+  /// Removes only the account that [register] added.
   Future<void> unregister() =>
       _usingManaged((platform) => platform.unregister());
+
+  /// Adds one more account and starts its registration.
+  ///
+  /// The arguments and their validation are those of [register]. It returns
+  /// once the SDK has accepted the account; [events] give the outcome. The same
+  /// user and domain twice fails with `ACCOUNT_EXISTS`. Requires
+  /// [SipCapability.multipleAccounts].
+  Future<SipAccountId> addAccount({
+    required String identity,
+    required String registrar,
+    required String username,
+    required String password,
+    SipTransport transport = SipTransport.tls,
+  }) async {
+    final platform = _managedPlatform();
+    linphoneSdkMode.claimManaged();
+    return platform.addAccount(
+      identity: identity,
+      registrar: registrar,
+      username: username,
+      password: password,
+      transport: transport,
+    );
+  }
+
+  /// Unregisters and removes an account.
+  ///
+  /// Fails with `NOT_FOUND` for an unknown ID and with `ACCOUNT_IN_USE` while a
+  /// call of the account exists. Requires [SipCapability.multipleAccounts].
+  Future<void> removeAccount(SipAccountId accountId) =>
+      _usingManaged((platform) {
+        _requireValue(accountId.value, 'accountId');
+        return platform.removeAccount(accountId);
+      });
+
+  /// Returns the accounts in the order they were added, including the one from
+  /// [register].
+  ///
+  /// Requires [SipCapability.multipleAccounts].
+  Future<List<SipAccount>> getAccounts() =>
+      _usingManaged((platform) => platform.getAccounts());
 
   /// Call before dialing or answering. The operating system may show a prompt.
   Future<bool> requestMicrophonePermission() =>
       _usingManaged((platform) => platform.requestMicrophonePermission());
 
+  /// Calls [sipUri] from the only account.
+  ///
+  /// With several accounts this fails with `ACCOUNT_REQUIRED`; use [dialCall].
   Future<void> dial(String sipUri) =>
       _usingManaged((platform) => platform.dial(sipUri));
   Future<void> answer() => _usingManaged((platform) => platform.answer());
@@ -101,11 +151,26 @@ final class LinphoneSdk {
   /// If given, [recordFilePath] pre-arms a new WAV file before the media starts.
   /// This does not start recording. Await [SipCallPhase.mediaRunning] and then
   /// call [startRecording] explicitly using the same path.
-  Future<SipCallId> dialCall(Uri uri, {SipRecordingPath? recordFilePath}) =>
-      _usingManaged((platform) {
-        _requireSipUri(uri);
-        return platform.dialCall(uri, recordFilePath: recordFilePath);
-      });
+  ///
+  /// [accountId] chooses the account and needs
+  /// [SipCapability.multipleAccounts]. Without it the only account is used;
+  /// with several the call fails with `ACCOUNT_REQUIRED`.
+  Future<SipCallId> dialCall(
+    Uri uri, {
+    SipRecordingPath? recordFilePath,
+    SipAccountId? accountId,
+  }) => _usingManaged((platform) {
+    _requireSipUri(uri);
+    if (accountId == null) {
+      return platform.dialCall(uri, recordFilePath: recordFilePath);
+    }
+    _requireValue(accountId.value, 'accountId');
+    return platform.dialAccountCall(
+      accountId,
+      uri,
+      recordFilePath: recordFilePath,
+    );
+  });
 
   /// Answers the specific incoming call; pre-arming is optional.
   Future<void> answerCall(
@@ -438,9 +503,54 @@ final class LinphoneSdk {
 
   /// Sends REGISTER again, for example after a network change.
   ///
-  /// Requires [SipCapability.registrationRefresh].
-  Future<void> refreshRegistration() =>
-      _usingManaged((platform) => platform.refreshRegistration());
+  /// Without [accountId] every account is refreshed. Requires
+  /// [SipCapability.registrationRefresh], and
+  /// [SipCapability.multipleAccounts] for [accountId].
+  Future<void> refreshRegistration({SipAccountId? accountId}) =>
+      _usingManaged((platform) {
+        if (accountId == null) return platform.refreshRegistration();
+        _requireValue(accountId.value, 'accountId');
+        return platform.refreshAccountRegistration(accountId);
+      });
+
+  /// Starts the Android foreground service, which keeps the SIP Core, its
+  /// accounts and calls while no Flutter engine is running.
+  ///
+  /// The app declares the service and owns its permissions; without exactly one
+  /// declaration this fails with `SERVICE_NOT_DECLARED`. Nothing is stored:
+  /// after the process is killed, register again. Requires
+  /// [SipCapability.foregroundService]; other platforms answer `UNSUPPORTED`.
+  Future<void> startForegroundService() =>
+      _configuring((platform) => platform.startForegroundService());
+
+  /// Stops the service. [shutdown] stops it too. Requires
+  /// [SipCapability.foregroundService].
+  Future<void> stopForegroundService() =>
+      _usingManaged((platform) => platform.stopForegroundService());
+
+  /// Whether the foreground service is running. Requires
+  /// [SipCapability.foregroundService].
+  Future<bool> isForegroundServiceRunning() =>
+      _usingManaged((platform) => platform.isForegroundServiceRunning());
+
+  /// Asks to show notifications. True without asking below Android 13 (API 33).
+  ///
+  /// The operating system may show a prompt. Requires
+  /// [SipCapability.foregroundService].
+  Future<bool> requestNotificationPermission() =>
+      _usingManaged((platform) => platform.requestNotificationPermission());
+
+  /// Whether an incoming call may open full screen. True below Android 14
+  /// (API 34). Requires [SipCapability.foregroundService].
+  Future<bool> canUseFullScreenIntent() =>
+      _usingManaged((platform) => platform.canUseFullScreenIntent());
+
+  /// Opens the system setting that allows full-screen incoming calls.
+  ///
+  /// Returns before the user decides; check [canUseFullScreenIntent] after the
+  /// app resumes. Requires [SipCapability.foregroundService].
+  Future<void> openFullScreenIntentSettings() =>
+      _usingManaged((platform) => platform.openFullScreenIntentSettings());
 
   static void _requireWav(String filePath) {
     if (filePath.contains('\u0000') ||

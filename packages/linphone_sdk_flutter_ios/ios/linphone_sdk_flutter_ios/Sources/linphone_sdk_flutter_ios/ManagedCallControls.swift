@@ -132,6 +132,127 @@ private final class SdkFaults {
     }
 }
 
+// One SIP account of the running Core.
+final class ManagedAccount {
+    let id = UUID().uuidString
+    let account: Account
+    // The account of register() and unregister().
+    let isRegisterAccount: Bool
+    fileprivate let username: String
+    fileprivate let domain: String
+    // Set from the removal request until the account is gone.
+    var removing = false
+    // When a removal stops waiting for the server: macOS polls, iOS schedules.
+    var removalDeadline: UInt64?
+    var removalTimeout: DispatchWorkItem?
+    // iOS: removeAccount asked, so the app is told how the removal ends.
+    var removalRequested = false
+
+    fileprivate init(_ account: Account, _ auth: AuthInfo, isRegisterAccount: Bool) {
+        self.account = account
+        self.isRegisterAccount = isRegisterAccount
+        username = auth.username ?? ""
+        domain = (auth.domain ?? "").lowercased()
+    }
+}
+
+// The accounts in the order added. The engine decides how one unregisters.
+final class ManagedAccounts {
+    private(set) var all: [ManagedAccount] = []
+
+    var registerAccount: ManagedAccount? { all.first { $0.isRegisterAccount } }
+
+    func find(_ account: Account?) -> ManagedAccount? {
+        guard let pointer = account?.getCobject else { return nil }
+        return all.first { $0.account.getCobject == pointer }
+    }
+
+    func require(_ id: String) throws -> ManagedAccount {
+        guard let entry = all.first(where: { $0.id == id }) else {
+            throw ManagedCallFailure("NOT_FOUND", "Unknown or removed account id.")
+        }
+        return entry
+    }
+
+    // The account for an outgoing call. There is no silent choice between several.
+    func select(_ id: String?) throws -> ManagedAccount {
+        let usable = try id.map { [try require($0)] } ?? all.filter { !$0.removing }
+        guard usable.count < 2 else {
+            throw ManagedCallFailure("ACCOUNT_REQUIRED", "Choose the account to call from.")
+        }
+        guard let entry = usable.first, !entry.removing,
+              [.Ok, .Refreshing].contains(entry.account.state) else {
+            throw ManagedCallFailure("NOT_REGISTERED", "Wait for SIP registration before placing a call.")
+        }
+        return entry
+    }
+
+    func refresh(_ id: String?) throws {
+        let entries = try id.map { [try require($0)] } ?? all
+        let usable = entries.filter { !$0.removing }
+        guard !usable.isEmpty else {
+            throw ManagedCallFailure("NOT_REGISTERED", "Register the SIP account first.")
+        }
+        for entry in usable { entry.account.refreshRegister() }
+    }
+
+    // The auth info holds the identity's user and domain. Nothing stays on failure.
+    func add(_ account: Account, _ auth: AuthInfo, isRegisterAccount: Bool, to sdk: Core) throws
+        -> ManagedAccount
+    {
+        let entry = ManagedAccount(account, auth, isRegisterAccount: isRegisterAccount)
+        if let other = all.first(where: { $0.username == entry.username && $0.domain == entry.domain }) {
+            throw other.removing
+                ? ManagedCallFailure("UNREGISTER_PENDING", "The previous account is still unregistering.")
+                : ManagedCallFailure("ACCOUNT_EXISTS", "This SIP identity is already added.")
+        }
+        sdk.addAuthInfo(info: auth)
+        // Listed before addAccount to recognize state callbacks from inside it.
+        all.append(entry)
+        do {
+            try sdk.addAccount(account: account)
+        } catch {
+            all.removeAll { $0 === entry }
+            removeCredentials(entry, from: sdk)
+            throw error
+        }
+        if isRegisterAccount { sdk.defaultAccount = account }
+        keepDefault(sdk)
+        return entry
+    }
+
+    // Call when the account no longer needs its credentials.
+    func forget(_ entry: ManagedAccount, from sdk: Core?) {
+        entry.removalTimeout?.cancel()
+        all.removeAll { $0 === entry }
+        guard let sdk else { return }
+        removeCredentials(entry, from: sdk)
+        keepDefault(sdk)
+    }
+
+    // SDK 5.5.49 crashes when it creates a conference without a default account.
+    func keepDefault(_ sdk: Core) {
+        let current = find(sdk.defaultAccount)
+        if current == nil || current?.removing == true,
+           let next = all.first(where: { !$0.removing }) {
+            sdk.defaultAccount = next.account
+        }
+    }
+
+    func removeAll() {
+        all.forEach { $0.removalTimeout?.cancel() }
+        all.removeAll()
+    }
+
+    // The Core stores a copy of an added auth info, so remove what it lists.
+    private func removeCredentials(_ entry: ManagedAccount, from sdk: Core) {
+        for auth in sdk.authInfoList
+        where auth.username == entry.username && auth.domain?.lowercased() == entry.domain {
+            sdk.removeAuthInfo(info: auth)
+        }
+    }
+}
+
 // The adapter owns this object and calls it only on the Liblinphone main loop.
 final class ManagedCallControls {
     static let methods: Set<String> = [
@@ -145,6 +266,10 @@ final class ManagedCallControls {
         "getCallStatistics", "getAudioCodecs", "setAudioCodecs", "setNatPolicy", "setMicrophoneGain",
         "setRingtone", "setRingerDevice", "setConferenceMicrophoneMuted", "getConferenceAudioSummary",
         "startPlayback", "stopPlayback", "isPlaybackActive", "setUserAgent", "refreshRegistration",
+        "getAccounts",
+        // Android only. handle() answers UNSUPPORTED.
+        "startForegroundService", "stopForegroundService", "isForegroundServiceRunning",
+        "requestNotificationPermission", "canUseFullScreenIntent", "openFullScreenIntentSettings",
     ]
 
     // These work without an account, so the adapter starts the Core for them.
@@ -222,6 +347,7 @@ final class ManagedCallControls {
     }
 
     var onEvent: (([String: Any]) -> Void)?
+    let accounts = ManagedAccounts()
     private var ids: [OpaquePointer: String] = [:]
     private var deferredDeclines: Set<OpaquePointer> = []
     private var recordingPaths: [String: String] = [:]
@@ -273,6 +399,7 @@ final class ManagedCallControls {
 
     func reset() {
         eventGeneration += 1
+        accounts.removeAll()
         coreStopped()
         conferenceSampler?.invalidate()
         conferenceSampler = nil
@@ -372,6 +499,7 @@ final class ManagedCallControls {
 
     func registrationEvent(_ account: Account, _ state: RegistrationState) -> [String: Any] {
         var event: [String: Any] = ["kind": "registration", "state": String(describing: state)]
+        event["accountId"] = accounts.find(account)?.id
         event["result"] = sipResult(account.errorInfo)
         return event
     }
@@ -412,7 +540,8 @@ final class ManagedCallControls {
     }
 
     func states(_ sdk: Core?) -> [[String: Any]] {
-        var result = liveCalls(sdk).compactMap { call -> [String: Any]? in
+        var result = accounts.all.map { registrationEvent($0.account, $0.account.state) }
+        result += liveCalls(sdk).compactMap { call -> [String: Any]? in
             guard let id = try? identify(call) else { return nil }
             return callEvent(id: id, state: String(describing: call.state), call: call)
         }
@@ -427,9 +556,8 @@ final class ManagedCallControls {
 
     func handle(
         _ method: String, args: [String: Any], sdk: Core?,
-        dial: (String, String?) throws -> Call,
-        answer: (Call, String?) throws -> Void,
-        refresh: () throws -> Void
+        dial: (String, String?, String?) throws -> Call,
+        answer: (Call, String?) throws -> Void
     ) throws -> Any? {
         switch method {
         case "getManagedCapabilities":
@@ -438,7 +566,7 @@ final class ManagedCallControls {
                 "conferencePresence", "conferenceRecording", "conferenceStatistics", "callDetails",
                 "callStatistics", "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
                 "conferenceMicrophone", "conferenceAudioSummary", "playback", "userAgent",
-                "registrationRefresh",
+                "registrationRefresh", "multipleAccounts",
             ]
             #if os(macOS)
             capabilities.append("ringerDevice")
@@ -451,6 +579,7 @@ final class ManagedCallControls {
                 snapshot["state"] = String(describing: call.state)
                 snapshot["direction"] = call.dir == .Incoming ? "incoming" : "outgoing"
                 snapshot["conferenceId"] = conferenceId(for: call)
+                snapshot["accountId"] = accountId(for: call)
                 snapshot["details"] = details(call, state: call.state)
                 return snapshot
             }
@@ -460,7 +589,7 @@ final class ManagedCallControls {
             if let sdk { applyDnd(sdk) }
         case "dialCall":
             let path = try optionalRecordingPath(args)
-            let call = try dial(string(args, "uri"), path)
+            let call = try dial(string(args, "uri"), path, optionalString(args, "accountId"))
             let id = try identify(call)
             recordingPaths[id] = path
             return id
@@ -730,11 +859,31 @@ final class ManagedCallControls {
         case "isPlaybackActive":
             return player?.state == .Playing
         case "refreshRegistration":
-            try refresh()
+            try accounts.refresh(optionalString(args, "accountId"))
+        case "getAccounts":
+            return accounts.all.map { entry -> [String: Any] in
+                var value: [String: Any] = [
+                    "id": entry.id,
+                    "identity": entry.account.params?.identityAddress?.asStringUriOnly() ?? "",
+                    "state": String(describing: entry.account.state),
+                ]
+                value["result"] = sipResult(entry.account.errorInfo)
+                return value
+            }
         default:
             throw ManagedCallFailure("UNSUPPORTED", "Unsupported managed SDK operation.")
         }
         return nil
+    }
+
+    // Whether a call of this account exists. Ended calls do not count.
+    func hasLiveCall(_ entry: ManagedAccount, _ sdk: Core?) -> Bool {
+        liveCalls(sdk).contains { accountId(for: $0) == entry.id }
+    }
+
+    // The account the SDK assigned to the call, if it is one of ours.
+    func accountId(for call: Call) -> String? {
+        accounts.find(call.params?.account)?.id
     }
 
     private func requireCore(_ sdk: Core?) throws -> Core {
@@ -768,6 +917,7 @@ final class ManagedCallControls {
         event["state"] = state
         event["direction"] = call.dir == .Incoming ? "incoming" : "outgoing"
         event["conferenceId"] = conferenceId(for: call)
+        event["accountId"] = accountId(for: call)
         event["details"] = details(call, state: call.state)
         return event
     }
@@ -1235,6 +1385,11 @@ final class ManagedCallControls {
             throw invalid(key)
         }
         return value
+    }
+
+    private func optionalString(_ args: [String: Any], _ key: String) throws -> String? {
+        if args[key] == nil || args[key] is NSNull { return nil }
+        return try string(args, key)
     }
 
     // A value that goes into a SIP header or a server address.

@@ -3,8 +3,10 @@ package dev.riaz.linphone_sdk_flutter_android;
 import android.os.Handler;
 
 import org.linphone.core.Account;
+import org.linphone.core.AccountParams;
 import org.linphone.core.Address;
 import org.linphone.core.AudioDevice;
+import org.linphone.core.AuthInfo;
 import org.linphone.core.Call;
 import org.linphone.core.CallLog;
 import org.linphone.core.CallParams;
@@ -52,7 +54,7 @@ public final class VerifyManagedSipEngine {
     private final Handler worker = new Handler();
     private Map<String, Object> lastDetails;
     private final LinphoneSipEngine engine = new LinphoneSipEngine(null, worker,
-            (kind, state, id, uri, name, conference, details) -> {
+            (kind, state, id, uri, name, conference, details, accountId) -> {
                 events.add(kind + ":" + state + ":" + id);
                 lastDetails = details;
                 if (conference != null) snapshots.add(conference);
@@ -94,8 +96,6 @@ public final class VerifyManagedSipEngine {
     private boolean coreStopped;
     private boolean logListening = true;
     private int logLevels = LogLevel.Warning.toInt() | LogLevel.Error.toInt();
-    private int refreshes;
-    private ErrorInfo accountError;
     private final LoggingService logs = proxy(LoggingService.class, (o, m, a) -> {
         switch (m.getName()) {
             case "getLogLevelMask": return logLevels;
@@ -112,8 +112,6 @@ public final class VerifyManagedSipEngine {
     private Account account = proxy(Account.class, (self, method, args) -> {
         switch (method.getName()) {
             case "getNativePointer": return 7L;
-            case "refreshRegister": refreshes++; return null;
-            case "getErrorInfo": return accountError;
             default: return null;
         }
     });
@@ -136,6 +134,10 @@ public final class VerifyManagedSipEngine {
         check(first.state == Call.State.Paused, "hold");
         engine.resumeCall(firstId);
         check(first.state == Call.State.StreamsRunning, "resume");
+        engine.endFromNotification(firstId);
+        check(first.state == Call.State.End, "notification hang up of a single call");
+        first.state = Call.State.StreamsRunning;
+        check(engine.hasCore(), "a Core exists");
         expectFailure("NO_CALL", () -> engine.hangUpCall("stale"));
         expectFailure("INVALID_ARGUMENT", () -> engine.createConference(List.of(firstId, firstId)));
 
@@ -179,6 +181,7 @@ public final class VerifyManagedSipEngine {
         }
         // Last, because it shuts the engine down.
         verifyConferenceRecording(firstId, secondId);
+        new Accounts().verify();
     }
 
     private void verifyConference(String firstId, String secondId) throws Exception {
@@ -336,6 +339,9 @@ public final class VerifyManagedSipEngine {
         check(members.size() == 2, "attached call is a failed removal");
 
         previousTerminating = terminating;
+        engine.endFromNotification(firstId);
+        check(terminating == previousTerminating + 1, "notification hang up ends the conference");
+        previousTerminating = terminating;
         engine.endConference(conferenceId);
         check(terminating == previousTerminating + 1, "end selected conference");
         terminated(listener);
@@ -392,7 +398,7 @@ public final class VerifyManagedSipEngine {
             check(mixerStops == stops && mixerPath != null, "membership changes do not interrupt");
 
             List<String> replayed = new ArrayList<>();
-            engine.replayState((kind, state, eventId, uri, name, conference, details) ->
+            engine.replayState((kind, state, eventId, uri, name, conference, details, accountId) ->
                     replayed.add(kind + ":" + state + ":" + eventId));
             check(replayed.contains("conferenceRecording:Started:" + id), "replayed recording");
 
@@ -401,7 +407,7 @@ public final class VerifyManagedSipEngine {
                     .equals("conferenceRecording:Stopped:" + id), "finalized mixed WAV");
             expectFailure("NO_RECORDING", () -> engine.stopConferenceRecording(id));
             replayed.clear();
-            engine.replayState((kind, state, eventId, uri, name, conference, details) -> replayed.add(kind));
+            engine.replayState((kind, state, eventId, uri, name, conference, details, accountId) -> replayed.add(kind));
             check(!replayed.contains("conferenceRecording"), "no replay after stop");
             Files.delete(file);
 
@@ -455,7 +461,7 @@ public final class VerifyManagedSipEngine {
             check(events.get(before).equals("conferenceRecording:Stopped:" + last) && mixerPath == null
                     && events.stream().filter(("conferenceRecording:Stopped:" + last)::equals).count() == 1,
                     "shutdown finalizes once: " + events);
-            expectFailure("NOT_REGISTERED", engine::refreshRegistration);
+            expectFailure("NOT_REGISTERED", () -> engine.refreshRegistration(null));
             expectFailure("NO_CALL", () -> engine.getCallStatistics(firstId));
         } finally {
             Files.deleteIfExists(file);
@@ -734,16 +740,6 @@ public final class VerifyManagedSipEngine {
         first.error = null;
         first.state = Call.State.StreamsRunning;
 
-        field("account").set(engine, account);
-        accountError = error(503, Reason.ServerTimeout, 0);
-        listener.onAccountRegistrationStateChanged(core, account, RegistrationState.Failed, "private text");
-        check(lastEvent().equals("registration:Failed:null") && lastDetails.equals(
-                Map.of("sipCode", 503, "reason", "ServerTimeout")), "registration result");
-        engine.refreshRegistration();
-        check(refreshes == 1, "refresh");
-        field("account").set(engine, null);
-        expectFailure("NOT_REGISTERED", engine::refreshRegistration);
-
         check(firstId.equals(engine.getCallStatistics(firstId).get("callId")), "standalone statistics");
         expectFailure("NO_CALL", () -> engine.getCallStatistics("stale"));
         String incomingId = null;
@@ -790,7 +786,7 @@ public final class VerifyManagedSipEngine {
 
         for (String capability : new String[]{"callDetails", "callStatistics", "audioCodecs", "natPolicy",
                 "microphoneGain", "ringtone", "conferenceMicrophone", "conferenceAudioSummary", "playback",
-                "userAgent", "registrationRefresh"}) {
+                "userAgent", "registrationRefresh", "foregroundService"}) {
             check(engine.getManagedCapabilities().contains(capability), capability);
         }
         check(!engine.getManagedCapabilities().contains("ringerDevice"), "a phone picks its ringer");
@@ -1153,6 +1149,7 @@ public final class VerifyManagedSipEngine {
             if ("getUsedAudioPayloadType".equals(m.getName())) return payload(codec);
             if ("isAudioEnabled".equals(m.getName())) return true;
             if ("getAudioDirection".equals(m.getName())) return remoteDirection;
+            if ("getAccount".equals(m.getName())) return null;
             throw new AssertionError("Unexpected CallParams: " + m);
         });
         final Call call = proxy(Call.class, (o, m, a) -> invoke(o, m, a));
@@ -1184,6 +1181,7 @@ public final class VerifyManagedSipEngine {
                 case "pause": state = Call.State.Paused; return 0;
                 case "resume": state = Call.State.StreamsRunning; return 0;
                 case "sendDtmf": lastTone = (Character) a[0]; return 0;
+                case "terminate": state = Call.State.End; return 0;
                 case "decline": reason = (Reason) a[0]; state = Call.State.End; return 0;
                 case "startRecording": recording = true; return null;
                 case "stopRecording":
@@ -1191,6 +1189,383 @@ public final class VerifyManagedSipEngine {
                     writeWav(recordPath);
                     return null;
                 default: throw new AssertionError("Unexpected Call: " + m);
+            }
+        }
+    }
+
+    /** Several accounts on an engine of their own, with a Core that keeps them. */
+    private static final class Accounts {
+        private final List<String> events = new ArrayList<>();
+        private final Map<String, Object> results = new HashMap<>();
+        private final Handler worker = new Handler();
+        private final LinphoneSipEngine engine = new LinphoneSipEngine(null, worker,
+                (kind, state, id, uri, name, conference, details, accountId) -> {
+                    events.add(kind + ":" + state + ":" + accountId);
+                    if (details != null) results.put(accountId, details);
+                });
+        private final List<FakeAccount> added = new ArrayList<>();
+        private final List<FakeAccount> removed = new ArrayList<>();
+        private final List<AuthInfo> credentials = new ArrayList<>();
+        private final List<Call> calls = new ArrayList<>();
+        private Account defaultAccount;
+        private boolean rejectAccount;
+        private boolean reportWhileAdding;
+        private boolean reportNoneOnRemove;
+        private int clearedAll;
+        private long pointers = 100L;
+        private Account dialedFrom;
+        private final List<Object> outboundProxy = new ArrayList<>();
+        private CoreListenerStub listener;
+        private final Core core = proxy(Core.class, this::core);
+
+        private final class FakeAccount {
+            final long pointer = pointers++;
+            final Address identity;
+            RegistrationState state = RegistrationState.None;
+            ErrorInfo error;
+            int refreshes;
+            final Account account = proxy(Account.class, (o, m, a) -> {
+                switch (m.getName()) {
+                    case "equals": return o == a[0];
+                    case "getNativePointer": return pointer;
+                    case "getState": return state;
+                    case "getErrorInfo": return error;
+                    case "refreshRegister": refreshes++; return null;
+                    default: throw new AssertionError("Unexpected Account: " + m);
+                }
+            });
+
+            FakeAccount(Address identity) { this.identity = identity; }
+        }
+
+        void verify() throws Exception {
+            field("core").set(engine, core);
+            field("sdk").set(engine, new LinphoneSipEngine.Sdk() {
+                @Override public Address address(String uri) { return sipAddress(uri); }
+                @Override public AuthInfo credential(String username, String userId, String password,
+                                                     String domain) {
+                    return proxy(AuthInfo.class, (o, m, a) -> {
+                        switch (m.getName()) {
+                            case "equals": return o == a[0];
+                            case "getUsername": return username;
+                            case "getDomain": return domain;
+                            case "toString": return username + "@" + domain;
+                            default: throw new AssertionError("Unexpected AuthInfo: " + m);
+                        }
+                    });
+                }
+            });
+            listener = (CoreListenerStub) field("nativeListener").get(engine);
+            check(engine.getManagedCapabilities().contains("multipleAccounts"), "capability");
+            expectFailure("NOT_REGISTERED", () -> engine.refreshRegistration(null));
+            expectFailure("NOT_REGISTERED", () -> engine.dialCall("sip:bob@example.test", null, null));
+
+            String first = add("sip:alice@a.example.test", "alice");
+            check(events.isEmpty(), "nothing to report before the SDK has a state");
+            check(engine.getAccounts().equals(List.of(Map.of("id", first,
+                    "identity", "sip:alice@a.example.test", "state", "None"))), "account row");
+            check(defaultAccount == added.get(0).account, "the first account is the default");
+            check(outboundProxy.equals(List.of(true)), "addAccount routes every call through its registrar");
+
+            // A rejected account leaves no account, credential or event.
+            rejectAccount = true;
+            expectFailure("SDK_REJECTED", () -> add("sip:carol@a.example.test", "carol"));
+            rejectAccount = false;
+            check(engine.getAccounts().size() == 1 && events.isEmpty()
+                    && credentials.toString().equals("[alice@a.example.test]"), "rollback");
+
+            // The same username on another server, with a synchronous state callback.
+            reportWhileAdding = true;
+            engine.register("sip:alice@b.example.test", "sip:b.example.test", "alice", "secret", "tls");
+            reportWhileAdding = false;
+            String second = (String) engine.getAccounts().get(1).get("id");
+            check(!first.equals(second) && events.equals(List.of("registration:Progress:" + second)),
+                    "one event per accepted account: " + events);
+            check(credentials.toString().equals("[alice@a.example.test, alice@b.example.test]"),
+                    "a credential per account");
+            check(defaultAccount == added.get(0).account, "a second account leaves the default");
+            expectFailure("ACCOUNT_EXISTS", () -> add("sip:alice@A.example.test", "other"));
+            expectFailure("ACCOUNT_EXISTS", () -> add("sip:alice@b.example.test", "alice"));
+            expectFailure("ACCOUNT_EXISTS", () -> engine.register(
+                    "sip:dan@example.test", "sip:example.test", "dan", "secret", "tls"));
+
+            FakeAccount a = added.get(0);
+            FakeAccount b = added.get(added.size() - 1);
+            a.state = RegistrationState.Failed;
+            a.error = error(503, Reason.ServerTimeout, 0);
+            listener.onAccountRegistrationStateChanged(core, a.account, RegistrationState.Failed, "private");
+            check(lastEvent().equals("registration:Failed:" + first) && results.get(first)
+                    .equals(Map.of("sipCode", 503, "reason", "ServerTimeout")), "registration result");
+            check(engine.getAccounts().get(0).containsKey("result"), "result in the account row");
+            engine.refreshRegistration(null);
+            engine.refreshRegistration(first);
+            check(a.refreshes == 2 && b.refreshes == 1, "refresh all or one");
+            expectFailure("NOT_FOUND", () -> engine.refreshRegistration("account-0"));
+
+            expectFailure("ACCOUNT_REQUIRED", () -> engine.dialCall("sip:bob@example.test", null, null));
+            expectFailure("ACCOUNT_REQUIRED", () -> engine.dial("sip:bob@example.test"));
+            expectFailure("NOT_FOUND", () -> engine.dialCall("sip:bob@example.test", null, "account-0"));
+            expectFailure("NOT_REGISTERED", () -> engine.dialCall("sip:bob@example.test", null, first));
+            a.state = RegistrationState.Ok;
+            b.state = RegistrationState.Ok;
+            String outgoing = engine.dialCall("sip:bob@example.test", null, first);
+            check(dialedFrom == a.account, "the call uses the chosen account");
+            check(first.equals(engine.getCalls().get(0).get("accountId")), "call snapshot account");
+
+            // An incoming call reports the account that the SDK matched.
+            Call incoming = call(55L, b.account);
+            calls.add(incoming);
+            check(second.equals(engine.getCalls().get(1).get("accountId")), "incoming account");
+            listener.onCallStateChanged(core, incoming, Call.State.IncomingReceived, "");
+            check(lastEvent().equals("call:IncomingReceived:" + second), "call event account: " + lastEvent());
+            calls.add(call(66L, null));
+            check(!engine.getCalls().get(2).containsKey("accountId"), "unknown account");
+            calls.remove(2);
+            expectFailure("ACCOUNT_IN_USE", () -> engine.removeAccount(first));
+            expectFailure("ACCOUNT_IN_USE", () -> engine.removeAccount(second));
+            expectFailure("CALL_ACTIVE", engine::unregister);
+            calls.remove(incoming);
+
+            // A call of another account does not block unregister.
+            engine.unregister();
+            check(ids().equals(List.of(first, second)) && removed.equals(List.of(b)), "unregister removes its own");
+            check(credentials.size() == 2, "the credential stays for the unregister challenge");
+            expectFailure("UNREGISTER_PENDING", () -> engine.register(
+                    "sip:dan@example.test", "sip:example.test", "dan", "secret", "tls"));
+            expectFailure("UNREGISTER_PENDING", () -> add("sip:alice@b.example.test", "alice"));
+            engine.removeAccount(second);
+            check(removed.equals(List.of(b)), "removing it again does nothing");
+            expectFailure("NOT_REGISTERED", () -> engine.dialCall("sip:bob@example.test", null, second));
+            expectFailure("NOT_REGISTERED", () -> engine.refreshRegistration(second));
+            events.clear();
+            engine.replayState((kind, state, id, uri, name, conference, details, accountId) ->
+                    events.add(kind + ":" + state + ":" + accountId));
+            check(events.equals(List.of("registration:Ok:" + first, "registration:Ok:" + second,
+                    "call:StreamsRunning:" + first)), "replay per account: " + events);
+            events.clear();
+            listener.onAccountRegistrationStateChanged(core, b.account, RegistrationState.Cleared, "");
+            worker.runPosted();
+            check(events.equals(List.of("registration:Cleared:" + second, "registration:None:" + second)),
+                    "cleared keeps the account ID: " + events);
+            check(credentials.toString().equals("[alice@a.example.test]") && clearedAll == 0,
+                    "only its credential is removed");
+            check(worker.runDelayed() == 0, "the timeout is cancelled");
+            expectFailure("NOT_FOUND", () -> engine.dialCall("sip:bob@example.test", null, second));
+
+            // Removing the default leaves a default; the timeout ends an unanswered unregister.
+            String third = add("sip:erin@a.example.test", "alice");
+            calls.clear();
+            engine.removeAccount(first);
+            check(defaultAccount == added.get(added.size() - 1).account, "a new default");
+            events.clear();
+            check(worker.runDelayed() == 1 && events.equals(List.of("registration:Failed:" + first)), "timeout");
+            check(credentials.toString().equals("[erin@a.example.test]"), "the other credential stays");
+            engine.removeAccount(third);
+            worker.runPosted();
+            check(clearedAll == 1 && credentials.isEmpty() && engine.getAccounts().isEmpty(), "all gone");
+            check(outgoing != null && defaultAccount == null, "no default without accounts");
+
+            verifyRemoval();
+            verifyUnregisterWithUnknownCall();
+
+            String fourth = add("sip:alice@a.example.test", "alice");
+            String fifth = add("sip:alice@b.example.test", "alice");
+            events.clear();
+            engine.shutdown();
+            check(events.equals(List.of("registration:None:" + fourth, "registration:None:" + fifth,
+                    "call:Idle:null")), "shutdown: " + events);
+            check(engine.getAccounts().isEmpty(), "shutdown forgets the accounts");
+        }
+
+        private void verifyRemoval() {
+            String kept = add("sip:frank@a.example.test", "frank");
+            String going = add("sip:grace@a.example.test", "grace");
+            String last = add("sip:heidi@a.example.test", "heidi");
+            FakeAccount keptAccount = added.get(added.size() - 3);
+            FakeAccount goingAccount = added.get(added.size() - 2);
+            FakeAccount lastAccount = added.get(added.size() - 1);
+            keptAccount.state = RegistrationState.Ok;
+            // Its first REGISTER is unanswered: the SDK unregisters after the answer.
+            goingAccount.state = RegistrationState.Progress;
+            engine.removeAccount(going);
+            check(ids().equals(List.of(kept, going, last)), "listed in its place until it is gone");
+            int removals = removed.size();
+            engine.removeAccount(going);
+            check(removed.size() == removals, "removed once");
+            expectFailure("NOT_REGISTERED", () -> engine.dialCall("sip:bob@example.test", null, going));
+            expectFailure("NOT_REGISTERED", () -> engine.refreshRegistration(going));
+            events.clear();
+            engine.replayState((kind, state, id, uri, name, conference, details, accountId) ->
+                    events.add(kind + ":" + state + ":" + accountId));
+            check(events.equals(List.of("registration:Ok:" + kept, "registration:Progress:" + going,
+                    "registration:None:" + last, "call:Idle:null")), "replay while removing: " + events);
+            engine.removeAccount(last);
+            worker.runPosted();
+            expectFailure("NOT_FOUND", () -> engine.removeAccount(last));
+            // It is no choice: the only other account is used.
+            engine.dialCall("sip:bob@example.test", null, null);
+            check(dialedFrom == keptAccount.account, "the account being removed is ignored");
+            calls.clear();
+
+            events.clear();
+            goingAccount.state = RegistrationState.Ok;
+            listener.onAccountRegistrationStateChanged(core, goingAccount.account, RegistrationState.Ok, "");
+            goingAccount.state = RegistrationState.Cleared;
+            listener.onAccountRegistrationStateChanged(core, goingAccount.account, RegistrationState.Cleared, "");
+            listener.onAccountRegistrationStateChanged(core, goingAccount.account, RegistrationState.None, "");
+            check(ids().equals(List.of(kept)), "gone with its last event");
+            worker.runPosted();
+            check(worker.runDelayed() == 0 && events.equals(List.of("registration:Ok:" + going,
+                    "registration:Cleared:" + going)), "one last event: " + events);
+
+            // The SDK clears a failed account with None while it removes it.
+            String failed = add("sip:ivan@a.example.test", "ivan");
+            FakeAccount failedAccount = added.get(added.size() - 1);
+            failedAccount.state = RegistrationState.Failed;
+            reportNoneOnRemove = true;
+            events.clear();
+            engine.removeAccount(failed);
+            reportNoneOnRemove = false;
+            worker.runPosted();
+            check(worker.runDelayed() == 0 && events.equals(List.of("registration:None:" + failed)),
+                    "one None: " + events);
+
+            // Never sent: nothing to wait for, and one None.
+            String unsent = add("sip:judy@a.example.test", "judy");
+            events.clear();
+            engine.removeAccount(unsent);
+            worker.runPosted();
+            check(events.equals(List.of("registration:None:" + unsent)), "never registered: " + events);
+            check(lastAccount.state == RegistrationState.None, "untouched");
+            engine.removeAccount(kept);
+            worker.runDelayed();
+            check(engine.getAccounts().isEmpty() && credentials.isEmpty(), "removed");
+        }
+
+        private void verifyUnregisterWithUnknownCall() {
+            engine.register("sip:ken@a.example.test", "sip:a.example.test", "ken", "secret", "tls");
+            String own = ids().get(0);
+            String other = add("sip:liz@a.example.test", "liz");
+            calls.add(call(66L, null));
+            expectFailure("CALL_ACTIVE", engine::unregister);
+            engine.removeAccount(other);
+            worker.runPosted();
+            calls.clear();
+            engine.removeAccount(own);
+            worker.runPosted();
+            check(engine.getAccounts().isEmpty(), "removed");
+        }
+
+        private List<String> ids() {
+            List<String> ids = new ArrayList<>();
+            for (Map<String, Object> item : engine.getAccounts()) ids.add((String) item.get("id"));
+            return ids;
+        }
+
+        private String add(String identity, String username) {
+            return engine.addAccount(identity, "sip:registrar.example.test", username, "secret", "tcp");
+        }
+
+        private String lastEvent() {
+            return events.get(events.size() - 1);
+        }
+
+        private static Address sipAddress(String uri) {
+            String[] parts = uri.substring(uri.indexOf(':') + 1).split("@");
+            return proxy(Address.class, (o, m, a) -> {
+                switch (m.getName()) {
+                    case "getUsername": return parts.length == 2 ? parts[0] : null;
+                    case "getDomain": return parts[parts.length - 1];
+                    case "setTransport": return 0;
+                    case "clone": return o;
+                    case "setPassword": return 0;
+                    case "asStringUriOnly": return uri;
+                    case "getDisplayName": return null;
+                    default: throw new AssertionError("Unexpected Address: " + m);
+                }
+            });
+        }
+
+        private Call call(long pointer, Account account) {
+            CallParams params = proxy(CallParams.class, (o, m, a) -> {
+                if ("getAccount".equals(m.getName())) return account;
+                if ("isAudioEnabled".equals(m.getName()) || "isRecording".equals(m.getName())) return false;
+                throw new AssertionError("Unexpected CallParams: " + m);
+            });
+            return proxy(Call.class, (o, m, a) -> {
+                switch (m.getName()) {
+                    case "equals": return o == a[0];
+                    case "getNativePointer": return pointer;
+                    case "getState": return pointer == 55L ? Call.State.IncomingReceived : Call.State.StreamsRunning;
+                    case "getDir": return pointer == 55L ? Call.Dir.Incoming : Call.Dir.Outgoing;
+                    case "getParams": return params;
+                    default: return null;
+                }
+            });
+        }
+
+        private Object core(Object o, Method m, Object[] a) {
+            switch (m.getName()) {
+                case "getNativePointer": return 1L;
+                case "createAccountParams": {
+                    Address[] identity = new Address[1];
+                    return proxy(AccountParams.class, (p, method, args) -> {
+                        if ("setIdentityAddress".equals(method.getName())) identity[0] = (Address) args[0];
+                        if ("getIdentityAddress".equals(method.getName())) return identity[0];
+                        if ("setOutboundProxyEnabled".equals(method.getName())) outboundProxy.add(args[0]);
+                        return method.getReturnType() == int.class ? 0 : null;
+                    });
+                }
+                case "createAccount": {
+                    FakeAccount created = new FakeAccount(((AccountParams) a[0]).getIdentityAddress());
+                    added.add(created);
+                    return created.account;
+                }
+                case "addAuthInfo": credentials.add((AuthInfo) a[0]); return null;
+                case "getAuthInfoList": return credentials.toArray(new AuthInfo[0]);
+                case "removeAuthInfo": credentials.remove(a[0]); return null;
+                case "clearAllAuthInfo": clearedAll++; credentials.clear(); return null;
+                case "addAccount": {
+                    if (rejectAccount) return -1;
+                    if (reportWhileAdding) {
+                        FakeAccount adding = added.get(added.size() - 1);
+                        adding.state = RegistrationState.Progress;
+                        listener.onAccountRegistrationStateChanged(
+                                (Core) o, adding.account, RegistrationState.Progress, "");
+                    }
+                    return 0;
+                }
+                case "getDefaultAccount": return defaultAccount;
+                case "setDefaultAccount": defaultAccount = (Account) a[0]; return null;
+                case "removeAccount": {
+                    for (FakeAccount entry : added) if (entry.account == a[0]) removed.add(entry);
+                    if (defaultAccount == a[0]) defaultAccount = null;
+                    if (reportNoneOnRemove) {
+                        for (FakeAccount entry : added) {
+                            if (entry.account != a[0]) continue;
+                            entry.state = RegistrationState.None;
+                            listener.onAccountRegistrationStateChanged(
+                                    (Core) o, entry.account, RegistrationState.None, "");
+                        }
+                    }
+                    return null;
+                }
+                case "getCalls": return calls.toArray(new Call[0]);
+                case "getCurrentCall": return calls.isEmpty() ? null : calls.get(0);
+                case "createCallParams":
+                    return proxy(CallParams.class, (p, method, args) -> {
+                        if ("setAccount".equals(method.getName())) dialedFrom = (Account) args[0];
+                        return null;
+                    });
+                case "setMicEnabled": return null;
+                case "inviteAddressWithParams": {
+                    Call outgoing = call(44L, dialedFrom);
+                    calls.add(outgoing);
+                    return outgoing;
+                }
+                case "removeListener": return null;
+                case "getGlobalState": return GlobalState.Off;
+                default: throw new AssertionError("Unexpected Core: " + m);
             }
         }
     }

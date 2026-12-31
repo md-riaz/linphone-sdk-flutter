@@ -7,6 +7,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -48,22 +49,61 @@ final class LinphoneSipEngine {
         /** The details of a registration are its SIP result. */
         void stateChanged(String kind, String state, String id, String remoteUri,
                           String remoteDisplayName, Map<String, Object> conference,
-                          Map<String, Object> details);
+                          Map<String, Object> details, String accountId);
         default void stateChanged(String kind, String state, String id) {
-            stateChanged(kind, state, id, null, null, null, null);
+            stateChanged(kind, state, id, null, null, null, null, null);
         }
         default void conferenceChanged(String state, String id, Map<String, Object> conference) {
-            stateChanged("conference", state, id, null, null, conference, null);
+            stateChanged("conference", state, id, null, null, conference, null, null);
         }
         // A separate internal kind keeps the ID apart from per-call recording events.
         default void conferenceRecordingChanged(String state, String conferenceId) {
             stateChanged("conferenceRecording", state, conferenceId);
         }
-        default void registrationChanged(String state, Map<String, Object> result) {
-            stateChanged("registration", state, null, null, null, null, result);
+        default void registrationChanged(String state, String accountId, Map<String, Object> result) {
+            stateChanged("registration", state, null, null, null, null, result, accountId);
         }
         default void stateChanged(String kind, String state) {
-            stateChanged(kind, state, null, null, null, null, null);
+            stateChanged(kind, state, null, null, null, null, null, null);
+        }
+    }
+
+    /** The two SDK objects made from text. Host tests replace them: the SDK factory is native. */
+    interface Sdk {
+        Address address(String uri);
+        AuthInfo credential(String username, String userId, String password, String domain);
+    }
+
+    private static final Sdk LIBLINPHONE = new Sdk() {
+        @Override public Address address(String uri) {
+            return Factory.instance().createAddress(uri);
+        }
+        @Override public AuthInfo credential(String username, String userId, String password, String domain) {
+            return Factory.instance().createAuthInfo(username, userId, password, null, null, domain);
+        }
+    };
+
+    /** One account of the private Core. It keeps no username or password of the caller. */
+    private static final class SipAccount {
+        // Also the order in which the accounts were added.
+        final long number = NEXT_ID.getAndIncrement();
+        final String id = "account-" + number;
+        final Account account;
+        final String identity;
+        // The identity's user and domain, which also index its credential.
+        final String user;
+        final String domain;
+        // Set when the account starts to unregister.
+        Runnable expire;
+        // Set when removeAccount removes it, and when its last event was reported.
+        boolean removedById;
+        boolean ended;
+
+        SipAccount(Account account, String identity, String user, String domain) {
+            this.account = account;
+            this.identity = identity;
+            this.user = user;
+            this.domain = domain;
         }
     }
 
@@ -89,10 +129,17 @@ final class LinphoneSipEngine {
     private final Context context;
     private final Handler worker;
     private final Listener listener;
-    private Core core;
+    // Volatile for hasCore.
+    private volatile Core core;
     private boolean ownershipFenced;
-    private Account account;
-    private Account retiring;
+    private Sdk sdk = LIBLINPHONE;
+    // In the order added, and those that are still unregistering.
+    private final List<SipAccount> accounts = new ArrayList<>();
+    private final List<SipAccount> retiring = new ArrayList<>();
+    // The account that register added and unregister removes.
+    private SipAccount registered;
+    private SipAccount unregistering;
+    private final Map<Long, String> callAccounts = new HashMap<>();
     private final Map<Long, String> callIds = new HashMap<>();
     private final Set<Long> dndCalls = new HashSet<>();
     private final Map<Long, File> recordings = new HashMap<>();
@@ -109,7 +156,6 @@ final class LinphoneSipEngine {
     private final ManagedPlayback playback;
     private boolean ringtoneReplaced;
     private String defaultRingtone;
-    private final Runnable expireRetiring = this::clearRetiring;
     private final Runnable sampleAudio = this::sampleConferenceAudio;
 
     LinphoneSipEngine(Context context, Handler worker, Listener listener) {
@@ -123,14 +169,19 @@ final class LinphoneSipEngine {
         @Override public void onAccountRegistrationStateChanged(
                 Core source, Account changed, RegistrationState state, String message) {
             if (source.getNativePointer() != pointer(core)) return;
-            if (same(account, changed) || same(retiring, changed)) {
-                listener.registrationChanged(state.name(), registrationResult(changed));
-            }
-            if (same(retiring, changed) &&
-                    (state == RegistrationState.Cleared || state == RegistrationState.Failed)) {
+            SipAccount active = find(accounts, changed);
+            SipAccount removed = active == null ? find(retiring, changed) : null;
+            SipAccount known = active == null ? removed : active;
+            if (known == null || known.ended) return;
+            listener.registrationChanged(state.name(), known.id, registrationResult(changed));
+            // The SDK ends a removed account that was not registered with None.
+            if (removed != null &&
+                    (state == RegistrationState.Cleared || state == RegistrationState.Failed
+                            || state == RegistrationState.None && removed.removedById)) {
+                removed.ended = removed.removedById;
                 // Do not mutate the core from inside its native notification.
-                worker.removeCallbacks(expireRetiring);
-                worker.post(expireRetiring);
+                worker.removeCallbacks(removed.expire);
+                worker.post(removed.expire);
             }
         }
 
@@ -177,6 +228,7 @@ final class LinphoneSipEngine {
                             idFor(call));
                 }
                 callIds.remove(pointer);
+                callAccounts.remove(pointer);
             }
             // Another call can take the audio and leave the mixer. The SDK updates
             // conference membership and the joined flag around this callback.
@@ -193,11 +245,9 @@ final class LinphoneSipEngine {
     };
 
     void replayState(Listener target) {
-        if (account != null) {
-            target.registrationChanged(account.getState().name(), registrationResult(account));
-        } else if (retiring != null) {
-            target.registrationChanged(retiring.getState().name(), registrationResult(retiring));
-        } else {
+        List<SipAccount> listed = listedAccounts();
+        for (SipAccount entry : listed) replayAccount(target, entry);
+        if (listed.isEmpty()) {
             target.stateChanged("registration", RegistrationState.None.name());
         }
         if (activeCall() == null) {
@@ -218,15 +268,48 @@ final class LinphoneSipEngine {
         }
     }
 
+    /** Also those that are still being removed, in the order added. */
+    private List<SipAccount> listedAccounts() {
+        List<SipAccount> listed = new ArrayList<>(accounts);
+        for (SipAccount entry : retiring) if (!entry.ended) listed.add(entry);
+        listed.sort(Comparator.comparingLong(entry -> entry.number));
+        return listed;
+    }
+
+    private static void replayAccount(Listener target, SipAccount entry) {
+        target.registrationChanged(entry.account.getState().name(), entry.id,
+                registrationResult(entry.account));
+    }
+
     void register(String identityValue, String registrarValue, String username,
                   String password, String transportValue) {
-        if (account != null) {
+        if (registered != null) {
             throw new Failure("ACCOUNT_EXISTS", "Unregister the current SIP account first.");
         }
-        if (retiring != null) {
+        if (retiring.contains(unregistering)) {
             throw new Failure("UNREGISTER_PENDING", "The previous account is still unregistering.");
         }
         ensureNoCall();
+        registered = add(identityValue, registrarValue, username, password, transportValue);
+        announce(registered);
+    }
+
+    String addAccount(String identityValue, String registrarValue, String username,
+                      String password, String transportValue) {
+        SipAccount added = add(identityValue, registrarValue, username, password, transportValue);
+        announce(added);
+        return added.id;
+    }
+
+    // The SDK may report a state while it adds the account. Nothing is reported
+    // for an account that is not accepted, so report the state it has now.
+    private void announce(SipAccount added) {
+        RegistrationState state = added.account.getState();
+        if (state != null && state != RegistrationState.None) replayAccount(listener, added);
+    }
+
+    private SipAccount add(String identityValue, String registrarValue, String username,
+                           String password, String transportValue) {
         TransportType transport;
         switch (transportValue) {
             case "udp": transport = TransportType.Udp; break;
@@ -238,9 +321,16 @@ final class LinphoneSipEngine {
             throw new Failure("INVALID_ARGUMENT", "A SIPS registrar requires TLS.");
         }
         Core engine = startCore();
-        Factory factory = Factory.instance();
-        Address identity = parseAddress(factory, identityValue, true);
-        Address registrar = parseAddress(factory, registrarValue, false);
+        Address identity = parseAddress(identityValue, true);
+        Address registrar = parseAddress(registrarValue, false);
+        String identityUser = identity.getUsername();
+        String domain = identity.getDomain();
+        if (hasIdentity(accounts, identityUser, domain)) {
+            throw new Failure("ACCOUNT_EXISTS", "This SIP identity already has an account.");
+        }
+        if (hasIdentity(retiring, identityUser, domain)) {
+            throw new Failure("UNREGISTER_PENDING", "The previous account is still unregistering.");
+        }
         check(registrar.setTransport(transport), "The registrar transport could not be applied.");
 
         AccountParams parameters = engine.createAccountParams();
@@ -253,68 +343,202 @@ final class LinphoneSipEngine {
 
         // Match SDK account lookup by SIP identity user; the supplied
         // username is the actual Digest authentication user ID.
-        String identityUser = identity.getUsername();
-        AuthInfo credential = factory.createAuthInfo(identityUser,
-                identityUser.equals(username) ? null : username,
-                password, null, null, identity.getDomain());
+        AuthInfo credential = sdk.credential(identityUser,
+                identityUser.equals(username) ? null : username, password, domain);
         Account candidate = engine.createAccount(parameters);
-        // Set these before addAccount: registration callbacks may be synchronous.
-        account = candidate;
+        SipAccount entry = new SipAccount(candidate, remoteUri(identity), identityUser, domain);
         boolean added = false;
         try {
             engine.addAuthInfo(credential);
             check(engine.addAccount(candidate), "The SDK rejected the SIP account.");
             added = true;
-            engine.setDefaultAccount(candidate);
+            if (engine.getDefaultAccount() == null) engine.setDefaultAccount(candidate);
         } catch (RuntimeException | LinkageError failure) {
-            account = null;
             if (added) engine.removeAccount(candidate);
-            // Only this plugin supplies credentials to its private core.
-            engine.clearAllAuthInfo();
+            removeCredential(entry);
             throw failure;
+        }
+        accounts.add(entry);
+        return entry;
+    }
+
+    // Only this plugin supplies credentials to its private core. The identity is
+    // unique, so this leaves the credential of every other account alone.
+    private void removeCredential(SipAccount entry) {
+        for (AuthInfo info : core.getAuthInfoList()) {
+            if (entry.user.equals(info.getUsername()) && entry.domain.equals(info.getDomain())) {
+                core.removeAuthInfo(info);
+            }
         }
     }
 
-    void refreshRegistration() {
-        if (account == null) throw new Failure("NOT_REGISTERED", "Register a SIP account first.");
-        account.refreshRegister();
+    /** Null refreshes every account. */
+    void refreshRegistration(String accountId) {
+        if (accountId != null) {
+            requireAccount(accountId).account.refreshRegister();
+            return;
+        }
+        if (accounts.isEmpty()) throw new Failure("NOT_REGISTERED", "Register a SIP account first.");
+        for (SipAccount entry : accounts) entry.account.refreshRegister();
     }
 
     void unregister() {
-        if (account == null) return;
-        ensureNoCall();
-        Account removing = account;
-        account = null;
-        retiring = removing;
+        if (registered == null) return;
+        // A call of an unknown account may belong to this one.
+        for (Call call : liveCalls()) {
+            String owner = accountIdOf(call);
+            if (owner == null || owner.equals(registered.id)) ensureNoCall();
+        }
+        SipAccount removing = registered;
+        remove(removing);
+        unregistering = removing;
+    }
+
+    void removeAccount(String accountId) {
+        for (SipAccount entry : retiring) {
+            if (!entry.ended && entry.id.equals(accountId)) return;
+        }
+        SipAccount removing = requireAccount(accountId);
+        for (Call call : liveCalls()) {
+            if (removing.id.equals(accountIdOf(call))) {
+                throw new Failure("ACCOUNT_IN_USE", "End the calls of this account first.");
+            }
+        }
+        removing.removedById = true;
+        remove(removing);
+    }
+
+    private void remove(SipAccount removing) {
+        int position = accounts.indexOf(removing);
+        accounts.remove(position);
+        retiring.add(removing);
+        removing.expire = () -> retire(removing);
         try {
             // SDK removeAccount sends an unregister. Keep the credential for
             // potential challenge/response until the operation ends.
-            core.removeAccount(removing);
+            core.removeAccount(removing.account);
         } catch (RuntimeException | LinkageError failure) {
-            retiring = null;
-            account = removing;
+            removing.removedById = false;
+            retiring.remove(removing);
+            accounts.add(position, removing);
             throw failure;
         }
-        worker.postDelayed(expireRetiring, UNREGISTER_TIMEOUT_MS);
+        if (registered == removing) registered = null;
+        if (!removing.ended) {
+            // removeAccount of an account with nothing at the server does not wait.
+            if (removing.removedById && !awaitsServer(removing.account)) worker.post(removing.expire);
+            else worker.postDelayed(removing.expire, UNREGISTER_TIMEOUT_MS);
+        }
+        // The SDK clears a removed default, and it crashes on a conference without one.
+        if (!accounts.isEmpty() && core.getDefaultAccount() == null) {
+            core.setDefaultAccount(accounts.get(0).account);
+        }
     }
 
-    private void clearRetiring() {
-        if (retiring == null) return;
-        worker.removeCallbacks(expireRetiring);
-        retiring = null;
+    // Registered, or a REGISTER is unanswered. In the latter case the SDK sends
+    // the unregister of a removed account when the answer arrives.
+    private static boolean awaitsServer(Account account) {
+        RegistrationState state = account.getState();
+        return state == RegistrationState.Ok || state == RegistrationState.Progress
+                || state == RegistrationState.Refreshing;
+    }
+
+    private void retire(SipAccount removed) {
+        if (!retiring.remove(removed)) return;
+        worker.removeCallbacks(removed.expire);
+        // removeAccount ends with Failed when the server did not answer in time.
+        boolean unanswered = removed.removedById && !removed.ended && awaitsServer(removed.account);
+        List<SipAccount> closed = new ArrayList<>();
         try {
-            if (core != null) core.clearAllAuthInfo();
+            if (core != null) {
+                if (accounts.isEmpty() && retiring.isEmpty()) core.clearAllAuthInfo();
+                else removeCredential(removed);
+            }
         } catch (RuntimeException | LinkageError failure) {
             // Do not reuse a core that may still contain a stale credential.
+            closed.addAll(accounts);
+            closed.addAll(retiring);
             try {
                 close();
             } catch (RuntimeException | LinkageError suppressed) {
                 // The Flutter side still receives local cleared/idle states.
             }
         }
+        closed.add(removed);
         // None is local state only. A native Cleared callback is the SDK's
         // deregistration status and is passed through unchanged above.
-        listener.stateChanged("registration", RegistrationState.None.name());
+        for (SipAccount entry : closed) {
+            if (entry.ended) continue;
+            RegistrationState last = entry == removed && unanswered
+                    ? RegistrationState.Failed : RegistrationState.None;
+            listener.registrationChanged(last.name(), entry.id, null);
+        }
+    }
+
+    /** In the order added. */
+    List<Map<String, Object>> getAccounts() {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (SipAccount entry : listedAccounts()) {
+            Map<String, Object> item = new HashMap<>();
+            item.put("id", entry.id);
+            item.put("identity", entry.identity);
+            item.put("state", entry.account.getState().name());
+            Map<String, Object> last = registrationResult(entry.account);
+            if (last != null) item.put("result", last);
+            result.add(item);
+        }
+        return result;
+    }
+
+    private SipAccount requireAccount(String accountId) {
+        for (SipAccount entry : accounts) if (entry.id.equals(accountId)) return entry;
+        for (SipAccount entry : retiring) {
+            if (!entry.ended && entry.id.equals(accountId)) {
+                throw new Failure("NOT_REGISTERED", "This SIP account is being removed.");
+            }
+        }
+        throw new Failure("NOT_FOUND", "This SIP account does not exist.");
+    }
+
+    private static boolean hasIdentity(List<SipAccount> entries, String user, String domain) {
+        for (SipAccount entry : entries) {
+            if (entry.user.equals(user) && entry.domain.equalsIgnoreCase(domain)) return true;
+        }
+        return false;
+    }
+
+    private static SipAccount find(List<SipAccount> entries, Account account) {
+        if (account == null) return null;
+        for (SipAccount entry : entries) {
+            if (entry.account.getNativePointer() == account.getNativePointer()) return entry;
+        }
+        return null;
+    }
+
+    /** Null when the SDK matched no account of this plugin. */
+    private String accountIdOf(Call call) {
+        long pointer = call.getNativePointer();
+        String known = callAccounts.get(pointer);
+        if (known != null) return known;
+        try {
+            CallParams params = call.getParams();
+            Account account = params == null ? null : params.getAccount();
+            SipAccount entry = find(accounts, account);
+            if (entry == null) entry = find(retiring, account);
+            if (entry == null) return null;
+            callAccounts.put(pointer, entry.id);
+            return entry.id;
+        } catch (RuntimeException | LinkageError ignored) {
+            // Optional like the other call metadata.
+            return null;
+        }
+    }
+
+    private List<Call> liveCalls() {
+        List<Call> live = new ArrayList<>();
+        if (core == null || ownershipFenced) return live;
+        for (Call call : core.getCalls()) if (isLive(call)) live.add(call);
+        return live;
     }
 
     List<String> getManagedCapabilities() {
@@ -322,7 +546,7 @@ final class LinphoneSipEngine {
                 "conferencePresence", "conferenceRecording", "conferenceStatistics", "callDetails",
                 "callStatistics", "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
                 "conferenceMicrophone", "conferenceAudioSummary", "playback", "userAgent",
-                "registrationRefresh");
+                "registrationRefresh", "multipleAccounts", "foregroundService");
     }
 
     List<Map<String, Object>> getCalls() {
@@ -343,6 +567,8 @@ final class LinphoneSipEngine {
                 if (displayName != null) info.put("remoteDisplayName", displayName);
             }
             info.put("details", callDetails(call, call.getState()));
+            String accountId = accountIdOf(call);
+            if (accountId != null) info.put("accountId", accountId);
             calls.add(info);
         }
         return calls;
@@ -350,22 +576,30 @@ final class LinphoneSipEngine {
 
     void dial(String uri) {
         ensureNoCall(); // The original single-call method keeps its behavior.
-        dialCall(uri, null);
+        dialCall(uri, null, null);
     }
 
-    String dialCall(String uri, String recordFilePath) {
-        if (account == null || account.getState() != RegistrationState.Ok) {
+    String dialCall(String uri, String recordFilePath, String accountId) {
+        if (accountId == null && accounts.size() > 1) {
+            throw new Failure("ACCOUNT_REQUIRED", "Choose the SIP account for this call.");
+        }
+        SipAccount from = accountId != null ? requireAccount(accountId)
+                : accounts.isEmpty() ? null : accounts.get(0);
+        if (from == null || from.account.getState() != RegistrationState.Ok) {
             throw new Failure("NOT_REGISTERED", "Wait for SIP registration to succeed.");
         }
         if (core.getCalls().length >= MAX_CALLS) {
             throw new Failure("CALL_LIMIT", "The maximum number of SIP calls is active.");
         }
-        Address destination = parseAddress(Factory.instance(), uri, true);
+        Address destination = parseAddress(uri, true);
         CallParams params = audioParams(null);
+        // The account gives the call its identity, route and transport.
+        params.setAccount(from.account);
         armRecording(params, recordFilePath);
         if (activeCall() == null) core.setMicEnabled(true);
         Call call = core.inviteAddressWithParams(destination, params);
         if (call == null) throw new Failure("SDK_REJECTED", "The SDK could not start the call.");
+        callAccounts.put(call.getNativePointer(), from.id);
         return idFor(call);
     }
 
@@ -412,6 +646,18 @@ final class LinphoneSipEngine {
         check(requireCall(callId).terminate(), "The SDK could not end the call.");
     }
 
+    /** Hang up of the notification, which stands for the whole conference. */
+    void endFromNotification(String callId) {
+        Call call = requireCall(callId);
+        if (ownsConference(call.getConference())) endConference(conferenceId);
+        else hangUpCall(callId);
+    }
+
+    /** May be read from another thread. */
+    boolean hasCore() {
+        return core != null;
+    }
+
     void holdCall(String callId) {
         Call call = requireCall(callId);
         if (call.getState() != Call.State.StreamsRunning || call.getConference() != null) {
@@ -440,7 +686,7 @@ final class LinphoneSipEngine {
 
     void transferCall(String callId, String uri) {
         Call call = requireTransferLeg(callId);
-        Address destination = parseAddress(Factory.instance(), uri, true);
+        Address destination = parseAddress(uri, true);
         check(call.transferTo(destination), "The SDK could not request the blind transfer.");
     }
 
@@ -1208,6 +1454,7 @@ final class LinphoneSipEngine {
             String id = callIds.get(entry.getKey());
             if (id != null) finalizeFiles.put(id, entry.getValue());
         }
+        List<SipAccount> closing = listedAccounts();
         try {
             close();
             for (Map.Entry<String, File> entry : finalizeFiles.entrySet()) {
@@ -1216,7 +1463,10 @@ final class LinphoneSipEngine {
                         entry.getKey());
             }
         } finally {
-            listener.stateChanged("registration", RegistrationState.None.name());
+            if (closing.isEmpty()) listener.stateChanged("registration", RegistrationState.None.name());
+            for (SipAccount entry : closing) {
+                listener.registrationChanged(RegistrationState.None.name(), entry.id, null);
+            }
             listener.stateChanged("call", Call.State.Idle.name());
         }
     }
@@ -1225,12 +1475,15 @@ final class LinphoneSipEngine {
         // Shutdown and detach: close the mixed file while the Core still runs.
         finalizeConferenceRecording();
         playback.stop();
-        worker.removeCallbacks(expireRetiring);
+        for (SipAccount entry : retiring) worker.removeCallbacks(entry.expire);
         worker.removeCallbacks(sampleAudio);
         Core closing = core;
         core = null;
-        account = null;
-        retiring = null;
+        accounts.clear();
+        retiring.clear();
+        registered = null;
+        unregistering = null;
+        callAccounts.clear();
         callIds.clear();
         dndCalls.clear();
         recordings.clear();
@@ -1368,7 +1621,8 @@ final class LinphoneSipEngine {
         } catch (RuntimeException | LinkageError ignored) {
             // Optional peer metadata can disappear during a terminal callback.
         }
-        target.stateChanged("call", event, idFor(call), uri, name, null, callDetails(call, state));
+        target.stateChanged("call", event, idFor(call), uri, name, null, callDetails(call, state),
+                accountIdOf(call));
     }
 
     private static Map<String, Object> callDetails(Call call, Call.State state) {
@@ -1484,22 +1738,18 @@ final class LinphoneSipEngine {
         }
     }
 
-    private static Address parseAddress(Factory factory, String uri, boolean requireUser) {
+    private Address parseAddress(String uri, boolean requireUser) {
         if (uri.indexOf('\r') >= 0 || uri.indexOf('\n') >= 0 ||
                 (!uri.regionMatches(true, 0, "sip:", 0, 4) &&
                  !uri.regionMatches(true, 0, "sips:", 0, 5))) {
             throw new Failure("INVALID_ARGUMENT", "Use a valid SIP or SIPS URI.");
         }
-        Address address = factory.createAddress(uri);
+        Address address = sdk.address(uri);
         if (address == null || address.getDomain() == null ||
                 (requireUser && address.getUsername() == null)) {
             throw new Failure("INVALID_ARGUMENT", "Use a valid SIP or SIPS URI.");
         }
         return address;
-    }
-
-    private static boolean same(Account left, Account right) {
-        return left != null && right != null && left.getNativePointer() == right.getNativePointer();
     }
 
     private static long pointer(Core core) {

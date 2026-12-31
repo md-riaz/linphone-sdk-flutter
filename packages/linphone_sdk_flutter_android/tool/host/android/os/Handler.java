@@ -8,6 +8,10 @@ public class Handler {
     private final List<Runnable> posted = new ArrayList<>();
     private final List<Runnable> delayed = new ArrayList<>();
 
+    public Handler() {}
+
+    public Handler(Looper looper) {}
+
     public final boolean post(Runnable task) {
         return posted.add(task);
     }

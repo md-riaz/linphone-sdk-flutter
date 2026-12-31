@@ -12,13 +12,15 @@ void main() {
     Size size, {
     bool conferenceRecording = true,
     bool conferenceStatistics = true,
+    bool foregroundService = false,
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     native = FakeSip()
       ..conferenceRecording = conferenceRecording
-      ..conferenceStatistics = conferenceStatistics;
+      ..conferenceStatistics = conferenceStatistics
+      ..foregroundService = foregroundService;
     await tester.pumpWidget(const SoftphoneApp());
     await tester.pumpAndSettle();
   }
@@ -89,6 +91,17 @@ void main() {
     await tester.tap(find.text('Recent'));
     await tester.pumpAndSettle();
     expect(find.text('101'), findsOneWidget);
+    await closeApp(tester);
+  });
+
+  testWidgets('one switch keeps the app running on Android', (tester) async {
+    await openApp(tester, phone, foregroundService: true);
+    await signIn(tester);
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Keep running in the background'));
+    await tester.pumpAndSettle();
+    expect(native.serviceRunning, isTrue);
     await closeApp(tester);
   });
 

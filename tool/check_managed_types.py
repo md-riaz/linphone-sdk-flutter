@@ -12,6 +12,7 @@ const sip = LinphoneSdk();
 const call = SipCallId('c1');
 const conference = SipConferenceId('m1');
 const device = SipAudioDeviceId('d1');
+const account = SipAccountId('a1');
 final path = SipRecordingPath('/tmp/lab.wav');
 """
 
@@ -22,6 +23,7 @@ Future<void> valid() async {
   await sip.startRecording(id, path);
   await sip.addConferenceCall(conference, call);
   await sip.setAudioDevices(outputId: device);
+  await sip.removeAccount(account);
 }
 """
 
@@ -33,6 +35,7 @@ Future<void> invalid() async {
   await sip.startRecording(call, '/tmp/lab.wav');
   await sip.setAudioDevices(outputId: call);
   await sip.dialCall('sip:100@example.test');
+  await sip.removeAccount(call);
 }
 """
 
@@ -56,9 +59,9 @@ def main():
         check.write_text(NEGATIVE)
         invalid = analyze(args.dart, check)
         details = invalid.stdout + invalid.stderr
-        if not invalid.returncode or details.count("argument_type_not_assignable") != 6:
+        if not invalid.returncode or details.count("argument_type_not_assignable") != 7:
             raise SystemExit(details)
-    print("PASS facade type contract: 6 ID/input mismatches rejected at analysis time.")
+    print("PASS facade type contract: 7 ID/input mismatches rejected at analysis time.")
 
 
 if __name__ == "__main__":

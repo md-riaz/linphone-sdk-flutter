@@ -32,11 +32,9 @@ foreground only.
 
 ## Features and behavior
 
-The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
-It allows one account, eight concurrent calls and one local conference, owned by a
-single Flutter engine.
+The adapter implements and reports every managed capability except
+`foregroundService` and `ringerDevice`. It allows several accounts, eight
+concurrent calls and one local conference, owned by a single Flutter engine.
 
 - The SDK configuration is held in memory, so credentials are not written to a
   configuration file.

@@ -24,7 +24,7 @@ flutter pub add linphone_sdk_flutter:5.5.49-rc.4
 Then follow the
 [platform setup](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md)
 for each target. Linux needs a separately installed SDK, and Flutter 3.50.x on
-Linux needs a runner workaround before calls can be dialled.
+Linux needs a runner workaround with releases up to `5.5.49-rc.4`.
 
 ```dart
 import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';

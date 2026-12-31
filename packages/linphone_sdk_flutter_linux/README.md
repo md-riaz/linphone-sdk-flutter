@@ -11,9 +11,9 @@ SIP test of registration, outgoing and incoming calls, hang-up and unregister,
 with virtual audio devices. Real audio hardware, other architectures and
 production SIP servers are untested.
 
-> **Flutter 3.50.x:** a managed call aborts on dial with stock Flutter 3.50.3.
-> Apply the [runner workaround](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md#linux-flutter-350x-dial-crash)
-> in your app before testing calls.
+> **Flutter 3.50.x:** with releases up to `5.5.49-rc.4`, a managed call aborts on
+> dial unless your app has the [runner workaround](https://github.com/md-riaz/linphone-sdk-flutter/blob/main/docs/GETTING-STARTED.md#linux-flutter-350x-dial-crash).
+> Later releases contain it.
 
 ## Requirements
 
@@ -79,12 +79,11 @@ but not missing media plugins or resources.
 
 ## Features and behavior
 
-The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
-It allows one account, eight concurrent calls and one local conference. The
-loopback test above did not cover recording, transfer, conference, do not
-disturb or device selection.
+The adapter implements and reports every managed capability except
+`foregroundService`, which is Android only. It allows several accounts, eight
+concurrent calls and one local conference. `tool/verify_plugin.sh` and
+`tool/verify_local_conference.sh` test accounts, calls, settings, playback and
+conferences with the real SDK over loopback. Attended transfer is not covered.
 
 - Linux has no microphone prompt, so `requestMicrophonePermission()` always
   returns `true`. That does not mean a microphone is present or allowed.
