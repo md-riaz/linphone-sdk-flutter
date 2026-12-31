@@ -58,6 +58,13 @@ set_target_properties(${PLUGIN_NAME} PROPERTIES CXX_VISIBILITY_PRESET hidden)
 target_include_directories(${PLUGIN_NAME} INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter PkgConfig::GTK linphone_flutter_linux_sdk ${CMAKE_DL_LIBS})
 
+# The Flutter engine exports a partial unwinder of its own. When the app loads it
+# before libgcc_s, C++ uses a mix of both and any exception ends the process,
+# including those that Liblinphone throws and catches during a call. Link options
+# come before all libraries, so this puts libgcc_s first in the app.
+target_link_options(${PLUGIN_NAME} INTERFACE
+  "LINKER:--push-state,--no-as-needed,-lgcc_s,--pop-state")
+
 # Require the external SDK installation at runtime as well. Do not silently
 # bundle its libraries or modify distribution terms for host applications.
 set(${PROJECT_NAME}_bundled_libraries "" PARENT_SCOPE)

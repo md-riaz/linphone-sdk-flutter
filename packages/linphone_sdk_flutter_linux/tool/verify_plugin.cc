@@ -321,6 +321,7 @@ void Dial(Peer& peer) {
 void DialAndWait(Peer& peer) {
   Dial(peer);
   if (!Eventually([&] { return InState(peer.id, "StreamsRunning"); })) Fail("connect " + std::string(peer.name));
+  Pump(2000);  // The first seconds of new audio are not steady.
 }
 
 void HangUp(const std::string& id) {
@@ -561,8 +562,21 @@ void TestIncoming() {
   auto event = WaitEvent("call", "End", id);
   std::printf("    %s\n", Show(event).c_str());
   Check(Eventually([] { return peer_reason == LinphoneReasonBusy; }), "busy reaches the caller");
-  Check(GetText(event, {"details", "outcome"}) == "Declined", "the event names the outcome");
+  // The SDK logs a busy rejection as aborted, not as declined.
+  Check(GetText(event, {"details", "outcome"}) == "Aborted", "the event names the outcome");
   std::printf("    %s\n", Show(WaitEvent("call", "Released", id)).c_str());
+  linphone_call_unref(call);
+  Pump(300);
+
+  // Without a reason the call is declined.
+  events.clear();
+  peer_reason = LinphoneReasonNone;
+  call = CallHost(anna);
+  const auto declined = GetText(WaitEvent("call", "IncomingReceived"), {"callId"});
+  Call("rejectCall", Map({{"callId", String(declined)}}));
+  Check(GetText(WaitEvent("call", "End", declined), {"details", "outcome"}) == "Declined", "a declined call");
+  Check(Eventually([] { return peer_reason == LinphoneReasonDeclined; }), "declined reaches the caller");
+  WaitEvent("call", "Released", declined);
   linphone_call_unref(call);
   Pump(300);
 
@@ -618,7 +632,12 @@ void TestCall() {
   CheckError("startPlayback", Map({{"filePath", String(work + "/tones.wav")}}), "CALL_ACTIVE", "no playback in a call");
   bool basic = false;
   for (const auto& [port, algorithm] : jitter_algorithms) {
-    if (port < 20000) {
+    // Unbound sessions have port -1. The peers' ports are those of StartCore.
+    const bool peer_port = std::any_of(peers.begin(), peers.end(), [port = port](const Peer& peer) {
+      const int first = 20000 + (peer.port - kHostPort) * 200;
+      return port >= first && port < first + 200;
+    });
+    if (port > 0 && !peer_port) {
       Check(algorithm == OrtpJitterBufferBasic, "the host's stream uses the basic jitter buffer");
       basic = true;
     }
@@ -639,11 +658,17 @@ void TestCall() {
         "the first chosen codec is used");
 
   const double normal = PeerLevel(anna, kHostTone);
-  Call("setMicrophoneGain", Map({{"decibels", Float(-12)}}));
+  // The SDK reads decibels as a power ratio: -6 dB is a quarter of the amplitude.
+  Call("setMicrophoneGain", Map({{"decibels", Float(-6)}}));
   Pump(300);
   const double quiet = PeerLevel(anna, kHostTone);
-  std::printf("    level %.0f, with -12 dB %.0f\n", normal, quiet);
+  std::printf("    level %.0f, with -6 dB %.0f\n", normal, quiet);
   Check(quiet > normal * 0.15 && quiet < normal * 0.4, "the gain changes a running call");
+  Call("mute", Map({{"muted", Bool(true)}}));
+  Call("setMicrophoneGain", Map({{"decibels", Float(-6)}}));
+  CheckPeer(anna, kHostTone, false, "a new gain keeps a muted call muted");
+  Call("mute", Map({{"muted", Bool(false)}}));
+  CheckPeer(anna, kHostTone, true, "and unmuting restores it");
 
   events.clear();
   Call("setAudioDevices", Map({{"outputId", String(DeviceId("bell"))}}));
@@ -713,6 +738,7 @@ std::string Merge() {
   if (!Eventually([&] { return InState(anna.id, "StreamsRunning") && InState(ben.id, "StreamsRunning"); })) {
     Fail("conference legs running");
   }
+  Pump(2000);
   return fl_value_get_string(id.get());
 }
 
@@ -752,6 +778,21 @@ void TestConference() {
   Call("setConferenceMicrophoneMuted", mute(id, false));
   CheckPeer(anna, kHostTone, true, "anna hears the unmuted host");
   Call("setConferenceMicrophoneMuted", mute(id, true));
+  Call("setMicrophoneGain", Map({{"decibels", Float(0)}}));
+  CheckPeer(anna, kHostTone, false, "a new gain keeps the conference muted");
+  Call("setConferenceMicrophoneMuted", mute(id, false));
+  CheckPeer(anna, kHostTone, true, "anna hears the host");
+  const double mixed = PeerLevel(anna, kHostTone), other = PeerLevel(anna, ben.tone);
+  Call("setMicrophoneGain", Map({{"decibels", Float(-6)}}));
+  Pump(500);
+  const double gained = PeerLevel(anna, kHostTone), unchanged = PeerLevel(anna, ben.tone);
+  std::printf("    host %.0f, with -6 dB %.0f; ben %.0f, then %.0f\n", mixed, gained, other, unchanged);
+  Check(gained > mixed * 0.15 && gained < mixed * 0.4, "the gain changes what a running conference hears");
+  Check(unchanged > other * 0.7 && unchanged < other * 1.4, "and leaves the other participants alone");
+  Check(GetBool(Call("getConference"), {"joined"}) == 1, "the host stays joined");
+  Call("setConferenceMicrophoneMuted", mute(id, true));
+  Call("setMicrophoneGain", Map({{"decibels", Float(0)}}));
+  CheckPeer(anna, kHostTone, false, "a gain change keeps the muted mix muted");
 
   Check(Eventually([&] { return Get(summary(), {"worstRoundTripMs"}) != nullptr; }), "the summary has measurements");
   // Real faults are hard to cause here, so log the SDK's own lines, as its
@@ -778,12 +819,16 @@ void TestConference() {
   Check(Eventually([&] { return InState(ben.id, "Paused"); }), "remove ben");
   Call("resumeCall", Map({{"callId", String(ben.id)}}));
   Check(Eventually([&] { return InState(ben.id, "StreamsRunning"); }), "talk to ben alone");
+  Pump(2000);
   CheckPeer(ben, kHostTone, true, "ben hears the host outside the conference");
   Call("addConferenceCall", Map({{"conferenceId", String(id)}, {"callId", String(ben.id)}}));
   Check(Eventually([&] { return GetBool(Call("getConference"), {"joined"}) == 1; }), "back in the conference");
+  Pump(2000);
   CheckPeer(ben, kHostTone, false, "which is still muted");
   Call("endConference", leave);
-  WaitEvent("conference", "Terminated");
+  // The mixer can be gone before the plugin reads it again.
+  Check(Eventually([] { return FindEvent("conference", "Terminated") || FindEvent("conference", "Deleted"); }),
+        "the conference ends");
   if (!Eventually([] { return fl_value_get_length(Call("getCalls").get()) == 0; })) Fail("end the conference");
   const auto ended = summary();
   Pump(1200);
@@ -819,7 +864,12 @@ int main(int argc, char** argv) {
   work = argv[1];
   speaker.path = work + "/speaker.raw";
   bell.path = work + "/bell.raw";
-  // The app's own log output: it must keep working.
+  // The app's own log output: it must keep working. The first Core of a process
+  // replaces it, so create one before.
+  auto* first = StartCore(25070, "sip:first@127.0.0.1");
+  linphone_core_stop(first);
+  linphone_core_unref(first);
+  last_started = nullptr;
   bctbx_set_log_handler(&OnDefaultLog);
   messenger = FL_BINARY_MESSENGER(g_object_new(test_messenger_get_type(), nullptr));
   auto* registrar = FL_PLUGIN_REGISTRAR(g_object_new(test_registrar_get_type(), nullptr));
@@ -849,6 +899,9 @@ int main(int argc, char** argv) {
   last_started = host;
   // Tones are judged by level, so keep the echo canceller from changing them.
   linphone_core_enable_echo_cancellation(host, FALSE);
+  // Loopback is IPv4 only, and a machine without IPv6 cannot open the default
+  // listening points.
+  linphone_core_enable_ipv6(host, FALSE);
   TestPlayback();
   TestRegistration();
   TestIncoming();

@@ -96,6 +96,15 @@ class LegMicrophoneScope {
   std::vector<std::pair<LinphoneCall*, bool_t>> legs_;
 };
 
+// The Core microphone switch applies the conference's mute setting again, so
+// use this instead of linphone_core_enable_mic(). `conference` may be null.
+inline void SetCoreMicrophoneEnabled(LinphoneCore* core, const LinphoneConference* conference,
+                                     bool enabled) {
+  std::optional<LegMicrophoneScope> legs;
+  if (conference) legs.emplace(core, conference);
+  linphone_core_enable_mic(core, enabled ? TRUE : FALSE);
+}
+
 // Mutes only the local user. The mixer keeps the setting while they are away,
 // and a new conference starts with a new mixer.
 inline bool SetMixerMicrophoneMuted(LinphoneConference* conference, bool muted) {

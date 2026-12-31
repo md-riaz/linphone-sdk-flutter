@@ -595,6 +595,7 @@ struct Session {
       self->dnd_calls.insert(call);
       if (linphone_call_decline(call, LinphoneReasonBusy) == 0) return;
       self->dnd_calls.erase(call);
+      self->playback.Stop();  // The call is visible after all.
     }
     // Use a copy because callback-driven cleanup can invalidate a map entry.
     const std::string id = self->CallId(call);
@@ -1007,7 +1008,8 @@ struct Session {
       return;
     }
     if (!StartFor(message)) return;
-    linphone_core_set_mic_gain_db(core, static_cast<float>(fl_value_get_float(value)));
+    linphone_sdk_flutter::SetMicrophoneGain(core, conference.get(),
+                                            static_cast<float>(fl_value_get_float(value)));
     Success(message);
   }
 

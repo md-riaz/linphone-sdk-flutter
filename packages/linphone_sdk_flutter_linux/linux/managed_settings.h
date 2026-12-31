@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "local_conference.h"
+
 // Core settings and file playback shared by the Linux and Windows
 // adapters. Keep both copies identical. Call only on the thread that iterates
 // the Core.
@@ -107,6 +109,22 @@ inline bool SetNatPolicy(LinphoneCore* core, const char* stun_server, bool ice) 
   linphone_core_set_nat_policy(core, policy);
   linphone_nat_policy_unref(policy);
   return true;
+}
+
+// The SDK applies a new gain to a muted stream too, which would open its
+// microphone. Setting the Core's microphone state again restores every mute.
+inline void SetMicrophoneGain(LinphoneCore* core, LinphoneConference* conference, float decibels) {
+  const bool changed = linphone_core_get_mic_gain_db(core) != decibels;
+  linphone_core_set_mic_gain_db(core, decibels);
+  SetCoreMicrophoneEnabled(core, conference, linphone_core_mic_enabled(core));
+  // The mixer's microphone stream reads the gain only when it is created, so
+  // join again. While another call locks the audio the SDK would not let the
+  // local user back in; the gain then applies at the next join.
+  if (changed && conference && linphone_conference_is_in(conference) &&
+      !linphone_core_sound_resources_locked(core)) {
+    LeaveLocalMixer(conference);
+    JoinLocalMixer(conference);
+  }
 }
 
 // Goes into a SIP header, so it must not contain spaces or control characters.

@@ -278,6 +278,28 @@ void TestRecording() {
   HangUpAll();
 }
 
+// What an adapter's mute switches does not stay on a leg after it leaves.
+void TestCoreMicrophoneSwitch() {
+  auto &anna = peers[0], &ben = peers[1];
+  DialAndWait(anna);
+  DialAndWait(ben);
+  auto* conference = Merge({anna.host_leg, ben.host_leg});
+  Check(sdk::SetMixerMicrophoneMuted(conference, true), "mute the host in the mixer");
+  sdk::SetCoreMicrophoneEnabled(host, conference, false);
+  sdk::SetCoreMicrophoneEnabled(host, conference, true);
+  Check(!linphone_call_get_microphone_muted(anna.host_leg) && !linphone_call_get_microphone_muted(ben.host_leg),
+        "the Core switch leaves the legs unmuted");
+  Check(sdk::RemoveConferenceCall(conference, ben.host_leg), "remove one call");
+  Check(Eventually([&] { return State(ben) == LinphoneCallStatePaused; }), "it is held");
+  sdk::LeaveLocalMixer(conference);
+  linphone_call_resume(ben.host_leg);
+  Check(Eventually([&] { return Running(ben); }), "resume it");
+  CheckHears(ben, kHostTone, "the host");
+  linphone_conference_terminate(conference);
+  linphone_conference_unref(conference);
+  HangUpAll();
+}
+
 // Statistics are empty before media flows and plausible afterwards.
 void TestStatistics() {
   auto &anna = peers[0], &ben = peers[1];
@@ -468,6 +490,7 @@ int main(int argc, char** argv) {
   TestLeaveAndRejoin();
   TestRecording();
   TestStatistics();
+  TestCoreMicrophoneSwitch();
   auto* log = linphone_logging_service_get();
   if (std::getenv("VERBOSE") == nullptr) linphone_logging_service_set_log_level_mask(log, 0x3c);
   auto* log_callbacks = linphone_factory_create_logging_service_cbs(linphone_factory_get());
