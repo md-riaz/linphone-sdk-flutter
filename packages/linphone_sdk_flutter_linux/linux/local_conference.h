@@ -98,6 +98,8 @@ class LegMicrophoneScope {
 
 // The Core microphone switch applies the conference's mute setting again, so
 // use this instead of linphone_core_enable_mic(). `conference` may be null.
+// It keeps the own mute of a standalone call: the SDK writes back what it reads
+// from the call's audio stream, which every call has from its start.
 inline void SetCoreMicrophoneEnabled(LinphoneCore* core, const LinphoneConference* conference,
                                      bool enabled) {
   std::optional<LegMicrophoneScope> legs;
@@ -297,13 +299,23 @@ inline bool AddConferenceCall(LinphoneConference* conference, LinphoneCall* call
 // Joins every leg and the local user, or takes the admitted legs out again.
 // Hold a reference to each leg and to the conference during this call.
 inline bool MergeCalls(LinphoneConference* conference, const std::vector<LinphoneCall*>& legs) {
-  std::vector<LinphoneCall*> joined;
+  std::vector<LinphoneCall*> joined, muted;
+  for (auto* leg : legs) {
+    if (linphone_call_get_microphone_muted(leg)) muted.push_back(leg);
+  }
   for (auto* leg : legs) {
     if (!AddConferenceCall(conference, leg)) break;
     joined.push_back(leg);
   }
-  if (joined.size() == legs.size() && JoinLocalMixer(conference)) return true;
+  if (joined.size() == legs.size() && JoinLocalMixer(conference)) {
+    // The conference's microphone rules from here on. A leg's own mute would
+    // silence the whole mix for that peer.
+    for (auto* leg : muted) linphone_call_set_microphone_muted(leg, FALSE);
+    return true;
+  }
   for (auto* leg : joined) RemoveConferenceCall(conference, leg);
+  // A failed merge must not open a muted call's microphone.
+  for (auto* leg : muted) linphone_call_set_microphone_muted(leg, TRUE);
   // Terminating a mixer that still has legs would hang them up.
   const auto state = linphone_conference_get_state(conference);
   if (linphone_conference_get_participant_count(conference) == 0 &&

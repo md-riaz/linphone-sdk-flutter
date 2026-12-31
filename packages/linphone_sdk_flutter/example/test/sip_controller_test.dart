@@ -461,4 +461,150 @@ void main() {
     expect(native.methods, isNot(contains('mute')));
     expect(native.methods, isNot(contains('setDoNotDisturb')));
   });
+
+  /// A controller of an app whose adapter keeps ended calls.
+  Future<SipController> openWithEndedCalls() async {
+    native.keepsEndedCalls = true;
+    sip.dispose();
+    await pumpEventQueue();
+    sip = SipController();
+    sip.messages.listen(messages.add);
+    await sip.start();
+    return sip;
+  }
+
+  test('without the capability no ended calls are asked for', () async {
+    await signIn();
+    await sip.hangUp(await talkTo('101'));
+    await pumpEventQueue();
+    expect(native.methods, isNot(contains('takeEndedCalls')));
+    expect(sip.history, hasLength(1));
+  });
+
+  test('history comes from the SDK once per call', () async {
+    await openWithEndedCalls();
+    await signIn();
+    final call = await talkTo('101');
+    await sip.hangUp(call);
+    await native.emit({
+      'kind': 'call',
+      'state': 'Released',
+      'callId': call.id.value,
+    });
+    await pumpEventQueue();
+    final entry = sip.history.single;
+    expect(entry.name, '101');
+    expect(entry.address, Uri.parse('sip:101@pbx.test'));
+    // Only the SDK's entry has this start time.
+    expect(entry.startedAt, DateTime.utc(2026, 1, 2, 3, 4).toLocal());
+
+    await sip.dial('104');
+    await native.setState(native.calls.keys.last, 'Error');
+    await pumpEventQueue();
+    expect([for (final entry in sip.history) entry.name], ['104', '101']);
+    expect(messages, ['The call with 104 could not be completed.']);
+  });
+
+  test('outcome and duration of an ended call give its result', () async {
+    await openWithEndedCalls();
+    Map<String, Object?> entry(
+      String direction, {
+      int durationMs = 0,
+      String? outcome,
+    }) => native.endedCall(
+      'old',
+      {'direction': direction, 'remoteUri': 'sip:101@pbx.test'},
+      durationMs: durationMs,
+      outcome: outcome,
+    );
+    native.ended.addAll([
+      entry('incoming', outcome: 'Missed'),
+      entry('incoming', outcome: 'Declined'),
+      entry('incoming', durationMs: 7000, outcome: 'Success'),
+      entry('outgoing', outcome: 'Declined'),
+      entry('outgoing', outcome: 'Success'),
+    ]);
+    await native.setState(await native.receive('sip:102@pbx.test'), 'End');
+    await pumpEventQueue();
+    expect(
+      [for (final entry in sip.history.reversed) entry.result],
+      [
+        CallResult.missed,
+        CallResult.declined,
+        CallResult.completed,
+        CallResult.notCompleted,
+        CallResult.completed,
+        CallResult.missed,
+      ],
+    );
+    expect(sip.history[3].duration, const Duration(seconds: 7));
+  });
+
+  test('calls missed while the app was closed appear at start-up', () async {
+    native
+      ..foregroundService = true
+      ..serviceRunning = true
+      ..accounts = [
+        {'id': 'account-1', 'identity': 'sip:100@pbx.test', 'state': 'Ok'},
+      ];
+    native.ended.add(
+      native.endedCall('old', {
+        'direction': 'incoming',
+        'remoteUri': 'sip:101@pbx.test',
+        'remoteDisplayName': 'Rahim',
+      }, outcome: 'Missed'),
+    );
+    await openWithEndedCalls();
+    expect(
+      [for (final entry in sip.history) (entry.name, entry.result)],
+      [('Rahim', CallResult.missed)],
+    );
+  });
+
+  test('sign-out keeps one entry for a call that did not end', () async {
+    await openWithEndedCalls();
+    await signIn();
+    await talkTo('101');
+    // The end is not reported before the session closes.
+    native.failures['hangUpCall'] = PlatformException(code: 'CALL_STATE');
+    await sip.signOut();
+    await pumpEventQueue();
+    expect([for (final entry in sip.history) entry.name], ['101']);
+  });
+
+  test('a screen that takes over a call continues its timer', () async {
+    await signIn();
+    final id = await native.receive('sip:101@pbx.test');
+    await native.connect(id);
+    native.calls[id]!['durationMs'] = 90000;
+    final next = SipController();
+    addTearDown(next.dispose);
+    await next.start();
+    final before = DateTime.now();
+    await native.setState(id, 'Paused');
+    await pumpEventQueue();
+    final since = next.connectedAt(SipCallId(id))!;
+    expect(before.difference(since).inSeconds, inInclusiveRange(89, 90));
+  });
+
+  test('the display name is sent only with the capability', () async {
+    Future<Object?> register(String name) async {
+      await sip.signIn(
+        server: 'pbx.test',
+        user: '100',
+        password: 'test',
+        displayName: name,
+      );
+      return (native.argumentsOf('register')! as Map)['displayName'];
+    }
+
+    expect(await register('Rahim'), isNull);
+    native.accountOptions = true;
+    sip.dispose();
+    await pumpEventQueue();
+    sip = SipController();
+    await sip.start();
+    expect(await register(' Rahim '), 'Rahim');
+    expect(await register('  '), isNull);
+  });
 }

@@ -10,7 +10,7 @@ import 'sip_address.dart';
 
 enum CallResult { completed, missed, declined, notCompleted }
 
-/// One finished call. The SDK keeps no history, so the app records it.
+/// One finished call. The SDK stores no history, so the app keeps it.
 final class CallRecord {
   const CallRecord({
     required this.name,
@@ -39,6 +39,9 @@ final class _CallTrack {
   Uri? address;
   String? displayName;
   bool declined = false;
+
+  /// Whether [SipController.history] already has this call from the SDK.
+  bool recorded = false;
 }
 
 /// All use of the Linphone plugin in this app. The pages only read this class
@@ -69,6 +72,13 @@ class SipController extends ChangeNotifier {
   Uri? _dialing;
   bool _sessionOpen = false;
   bool _disposed = false;
+
+  /// Whether this class writes the history itself, because the SDK does not
+  /// keep the calls that ended.
+  bool _localHistory = false;
+
+  /// True while a session is shut down, which discards what the SDK kept.
+  bool _closing = false;
   int _snapshot = 0;
   SipConferenceId? _conferenceId;
   SipConference? _conference;
@@ -211,6 +221,9 @@ class SipController extends ChangeNotifier {
     await _attempt(() async {
       capabilities = await _sdk.getManagedCapabilities();
     });
+    _localHistory = !supports(SipCapability.endedCalls);
+    // Calls that ended while no screen was open, such as missed ones.
+    await _takeHistory();
     if (supports(SipCapability.foregroundService)) {
       await _attempt(_resume);
     }
@@ -250,12 +263,14 @@ class SipController extends ChangeNotifier {
     });
   }
 
-  /// The password goes to the SDK and is not kept here.
+  /// The password goes to the SDK and is not kept here. [displayName] is used
+  /// only with [SipCapability.accountOptions].
   Future<void> signIn({
     required String server,
     required String user,
     required String password,
     String authUser = '',
+    String displayName = '',
     SipTransport transport = SipTransport.tls,
   }) => _run(() async {
     final next = SipAccount(user: user, server: server);
@@ -273,6 +288,11 @@ class SipController extends ChangeNotifier {
         username: authUser.trim().isEmpty ? next.user : authUser.trim(),
         password: password,
         transport: transport,
+        displayName:
+            supports(SipCapability.accountOptions) &&
+                displayName.trim().isNotEmpty
+            ? displayName
+            : null,
       );
     } on Object {
       if (_sessionOpen) registration = SipRegistrationPhase.failed;
@@ -303,10 +323,18 @@ class SipController extends ChangeNotifier {
   }, force: true);
 
   Future<void> _closeSession() async {
-    await _sdk.shutdown();
-    // Call, conference and device IDs are invalid after a shutdown.
-    for (final id in [..._tracks.keys]) {
-      _finishCall(id);
+    // Take what ended first. The calls that end from here on, and those still
+    // live, are written by [_finishCall].
+    await _takeHistory();
+    _closing = true;
+    try {
+      await _sdk.shutdown();
+      // Call, conference and device IDs are invalid after a shutdown.
+      for (final id in [..._tracks.keys]) {
+        _finishCall(id);
+      }
+    } finally {
+      _closing = false;
     }
     ++_snapshot;
     _sessionOpen = false;
@@ -570,6 +598,12 @@ class SipController extends ChangeNotifier {
         _onRegistration(event.registrationPhase!);
       case SipEventKind.call:
         _onCall(event);
+        // The SDK has the entry before it reports the end of a call.
+        if (!_closing &&
+            (event.callPhase == SipCallPhase.ended ||
+                event.callPhase == SipCallPhase.failed)) {
+          unawaited(_takeHistory());
+        }
         unawaited(_refreshCalls());
       case SipEventKind.conference:
         if (event.conferencePhase == SipConferencePhase.ended) {
@@ -708,8 +742,9 @@ class SipController extends ChangeNotifier {
     _say('Recording saved.');
   }
 
-  /// Writes the history entry. Safe to call twice: `End` is followed by
-  /// `Released` for the same call.
+  /// Forgets a live call and, without [SipCapability.endedCalls], writes its
+  /// history entry. Safe to call twice: `End` is followed by `Released` for the
+  /// same call.
   void _finishCall(SipCallId id, {bool failed = false}) {
     _endedCalls.add(id);
     _holdWaiters.remove(id)?.complete(false);
@@ -717,26 +752,63 @@ class SipController extends ChangeNotifier {
     if (track == null) return;
     final connectedAt = track.connectedAt;
     final name = track.displayName ?? shortAddress(track.address);
-    history.insert(
-      0,
-      CallRecord(
-        name: name,
-        address: track.address,
-        incoming: track.incoming,
-        result: switch (track) {
-          _ when connectedAt != null => CallResult.completed,
-          _CallTrack(incoming: false) => CallResult.notCompleted,
-          _CallTrack(declined: true) => CallResult.declined,
-          _ => CallResult.missed,
-        },
-        startedAt: track.startedAt,
-        duration: connectedAt == null
-            ? Duration.zero
-            : DateTime.now().difference(connectedAt),
-      ),
-    );
+    if ((_localHistory || _closing) && !track.recorded) {
+      history.insert(
+        0,
+        CallRecord(
+          name: name,
+          address: track.address,
+          incoming: track.incoming,
+          result: switch (track) {
+            _ when connectedAt != null => CallResult.completed,
+            _CallTrack(incoming: false) => CallResult.notCompleted,
+            _CallTrack(declined: true) => CallResult.declined,
+            _ => CallResult.missed,
+          },
+          startedAt: track.startedAt,
+          duration: connectedAt == null
+              ? Duration.zero
+              : DateTime.now().difference(connectedAt),
+        ),
+      );
+    }
     if (failed) _say('The call with $name could not be completed.');
     if (_tracks.isEmpty) muted = false;
+  }
+
+  /// Moves the calls that the SDK kept since the last time into [history].
+  Future<void> _takeHistory() async {
+    if (!supports(SipCapability.endedCalls)) return;
+    final List<SipEndedCall> ended;
+    try {
+      ended = await _sdk.takeEndedCalls();
+    } on Object {
+      return; // The next ended call asks again.
+    }
+    for (final call in ended) {
+      _tracks[call.id]?.recorded = true;
+      final incoming = call.direction == SipCallDirection.incoming;
+      history.insert(
+        0,
+        CallRecord(
+          name: call.remoteDisplayName ?? shortAddress(call.remoteUri),
+          address: call.remoteUri,
+          incoming: incoming,
+          result: switch (call.outcome) {
+            // The duration has whole seconds, so a short call can show zero.
+            SipCallOutcome.completed => CallResult.completed,
+            _ when call.duration > Duration.zero => CallResult.completed,
+            _ when !incoming => CallResult.notCompleted,
+            SipCallOutcome.declined ||
+            SipCallOutcome.declinedElsewhere => CallResult.declined,
+            _ => CallResult.missed,
+          },
+          startedAt: call.startedAt.toLocal(),
+          duration: call.duration,
+        ),
+      );
+    }
+    if (!_disposed && ended.isNotEmpty) notifyListeners();
   }
 
   /// Replaces [calls] and [conference]. An older reply that arrives late is dropped.
@@ -763,7 +835,11 @@ class SipController extends ChangeNotifier {
       );
       track.address = call.remoteUri ?? track.address;
       track.displayName = call.remoteDisplayName ?? track.displayName;
-      if (call.phase == SipCallPhase.mediaRunning) {
+      // A call that was running before this screen opened keeps its timer.
+      final duration = call.duration ?? Duration.zero;
+      if (duration > Duration.zero) {
+        track.connectedAt ??= DateTime.now().subtract(duration);
+      } else if (call.phase == SipCallPhase.mediaRunning) {
         track.connectedAt ??= DateTime.now();
       }
     }

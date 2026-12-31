@@ -22,9 +22,11 @@ All five adapters report every capability in the table, except that iOS and
 Android do not report `ringerDevice` and only Android reports
 `foregroundService`. `5.5.49-rc.3` and earlier releases do not
 have `conferencePresence`, `conferenceRecording` or `conferenceStatistics`, and
-`5.5.49-rc.4` and earlier do not have those from `callDetails` on. An adapter
-that supports only basic calling may report an empty set. A missing capability must not be silently treated as a successful
-unused operation.
+`5.5.49-rc.4` and earlier do not have those from `callDetails` on.
+`5.5.49-rc.5` and earlier do not have `recordingDirectory`, `endedCalls`,
+`accountOptions`, `incomingCallTimeout` or `callMicrophone`. An adapter that
+supports only basic calling may report an empty set. A missing capability must
+not be silently treated as a successful unused operation.
 
 | Capability | Advertised operation group |
 |---|---|
@@ -51,6 +53,11 @@ unused operation.
 | `SipCapability.registrationRefresh` | Send REGISTER again on request |
 | `SipCapability.multipleAccounts` | Add, list and remove accounts; choose one for a call |
 | `SipCapability.foregroundService` | Keep accounts and calls in an Android foreground service, with call notifications |
+| `SipCapability.recordingDirectory` | Arm every dialed or answered call with a recording path in one directory |
+| `SipCapability.endedCalls` | Take the calls that have ended; start time and duration of calls |
+| `SipCapability.accountOptions` | Display name and registration expiry of an account |
+| `SipCapability.incomingCallTimeout` | Choose how long an incoming call rings |
+| `SipCapability.callMicrophone` | Mute the local microphone for one call |
 
 Check the running capability set rather than hard-coding a desktop/mobile
 allowlist. SDK symbol presence, an adapter build, a smoke start, real SIP
@@ -68,7 +75,8 @@ stops the managed Core and invalidates its live call/conference IDs.
 `requestMicrophonePermission()` returns the host adapter's permission result.
 `setMicrophoneMuted(bool)` mutes the local microphone; call it while a call is
 live, because most adapters reject it otherwise. On Linux it affects the current
-call only; on the other platforms it affects the whole Core.
+call only; on the other platforms it affects the whole Core. To mute one chosen
+call, see [muting one call](#muting-one-call).
 
 Subscribe to the `events` stream before invoking registration or call
 commands. A successful future reports local processing/request acceptance
@@ -148,6 +156,8 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | `startConferenceRecording(SipConferenceId conferenceId, SipRecordingPath filePath)` | Record the conference mix to a new WAV file. The conference must be active. |
 | `stopConferenceRecording(conferenceId)` | Stop and finalize the file. The file is complete only after the `Stopped` event. |
 | `getConferenceStatistics(SipConferenceId conferenceId)` → `Future<SipConferenceStatistics>` | One snapshot of the conference audio. No events are sent. |
+| `setCallMicrophoneMuted(SipCallId callId, bool muted)` | Mute the local microphone for one call. See [muting one call](#muting-one-call). |
+| `takeEndedCalls()` → `Future<List<SipEndedCall>>` | See [ended calls](#ended-calls). |
 
 The compatibility calls `dial(uri)`, `answer()` and `hangUp()` remain for a
 single-call client. To build a multi-call UI, consistently use the ID-based
@@ -170,10 +180,94 @@ These need the matching capability from the table above.
 | `startPlayback(filePath, {start, end})`, `stopPlayback()`, `isPlaybackActive()` | Play a 16-bit PCM WAV file or a part of it. Fails during a call; a new call stops it. No events are sent |
 | `setUserAgent(name, version)` | Set it before `register` |
 | `refreshRegistration({accountId})` | Register one account or all of them again, for example after a network change. Fails when there is no account |
+| `setRecordingDirectory(String? directoryPath)` | See [recording directory](#recording-directory); null turns it off |
+| `setIncomingCallTimeout(Duration timeout)` | See [incoming call timeout](#incoming-call-timeout) |
 
 The settings start the native Core when needed, so you can apply them before
 `register`. They last until `shutdown()` and are never written to disk: store the
 user's choice in your app and apply it again in each session.
+
+## Recording directory
+
+With `SipCapability.recordingDirectory` (not in `5.5.49-rc.5` or earlier), an app
+does not have to choose a path for each call, which it cannot do for a call
+answered from the Android notification.
+
+```dart
+await sip.setRecordingDirectory(appOwnedDirectory); // Before or after register.
+// Later, for a call with media:
+final call = (await sip.getCalls()).firstWhere((call) => call.id == callId);
+final path = call.recordFilePath;
+if (path != null) await sip.startRecording(call.id, path);
+```
+
+- The directory must be absolute, exist, be writable and not contain `.wav`.
+- Every later `dialCall`, `dial`, `answerCall` and `answer` without its own
+  `recordFilePath` is armed with a new file name in it, which starts with
+  `call-` and ends with `.wav`. An explicit path wins.
+- Arming records nothing and creates no file. `startRecording` works as before.
+- If the directory is unusable when a call is dialed or answered, the call goes
+  ahead unarmed and `SipCall.recordFilePath` is null.
+- `SipCall.recordFilePath` also reports an explicit path.
+
+## Ended calls
+
+With `SipCapability.endedCalls` (not in `5.5.49-rc.5` or earlier),
+`takeEndedCalls()` returns the calls that ended since the last take, oldest
+first. Each call is returned once, and it is already there when its `ended` or
+`failed` event arrives.
+
+```dart
+for (final call in await sip.takeEndedCalls()) {
+  saveToHistory(call);
+}
+```
+
+The adapter keeps the last 100 in memory only, until they are taken or
+`shutdown()`. On Android with the [foreground service](#android-foreground-service),
+a call that ends while no Flutter engine runs is there for the next one, as long
+as the process lives, so take them when the app opens. Without the service,
+entries not yet taken are lost when the Flutter engine goes, for example when
+the activity is destroyed, and also when the service stops with no Flutter
+engine attached.
+Calls that the managed API never showed, such as those declined by do not
+disturb, are not included. Taking does not start the Core.
+
+| `SipEndedCall` | Meaning |
+|---|---|
+| `id`, `direction`, `remoteUri`, `remoteDisplayName`, `accountId` | As the live `SipCall` had them |
+| `startedAt` | When the SDK created the call, in UTC, to the second |
+| `duration` | Connected time, to the second; zero when it never connected |
+| `outcome`, `result` | As in `SipCallDetails` |
+| `recordFilePath` | Set only when a recording was started for the call |
+
+With the same capability `SipCall` has `startedAt` and `duration` (connected
+time at the snapshot, zero before the answer), so an app that attaches to a
+running call can show its timer.
+
+## Incoming call timeout
+
+`setIncomingCallTimeout` needs `SipCapability.incomingCallTimeout` (not in
+`5.5.49-rc.5` or earlier). The value is in whole seconds, at least 1. When an
+incoming call has rung longer, the SDK declines it with 486 Busy Here and the
+call ends as `missed`. It checks about once a second, so allow a second or so
+more. The SDK's default is 30 seconds, and 45 on Android and iOS. The PBX or
+the caller can give up sooner.
+
+## Muting one call
+
+`setCallMicrophoneMuted(callId, muted)` needs `SipCapability.callMicrophone`
+(not in `5.5.49-rc.5` or earlier). It works on a held call too, the state
+survives hold and resume, and `SipCall.microphoneMuted` reports it.
+
+- On Android, iOS, macOS and Windows, `setMicrophoneMuted` is a separate switch
+  for the whole Core. The other side hears you only when neither mutes, and
+  changing one leaves the other as it was.
+- On Linux, `setMicrophoneMuted` sets this same per-call flag on the current
+  call, so the later of the two requests wins for that call.
+- A call in the local conference is refused; use
+  `setConferenceMicrophoneMuted`. Merging a muted call into the conference clears
+  its flag, and the conference microphone applies.
 
 ## Several accounts
 
@@ -191,6 +285,12 @@ final sales = await sip.addAccount(
 await sip.dialCall(Uri.parse('sip:200@sales.example.com'), accountId: sales);
 ```
 
+- With `SipCapability.accountOptions` (not in `5.5.49-rc.5` or earlier),
+  `register` and `addAccount` take a `displayName` for the From address and a
+  `registrationExpiry` in whole seconds. `identity` stays a plain SIP URI: one
+  that starts with a display name is refused.
+  The registrar may answer with another expiry. `getAccounts()` returns the
+  identity without the display name.
 - `getAccounts()` lists all accounts, including the one from `register`, in the
   order they were added. Registration and call events and `SipCall` carry an
   `accountId`.
@@ -403,8 +503,13 @@ measured with the Linux build of `libortp` 5.5.49.
 - A microphone gain set during a conference restarts the local audio in the mix on
   Linux and Windows, which causes a short gap. On Android, iOS and macOS it takes
   effect the next time the local user joins.
-- On Windows, ringtone and playback paths must fit the system code page. Other
-  characters are refused.
+- On Windows, recording, ringtone and playback paths must fit the system code
+  page. When one does not, the short (8.3) form of its folder is tried; if that
+  does not fit either, the request fails, and a call armed by the recording
+  directory goes ahead unarmed. An app that sets `activeCodePage` to `UTF-8` in
+  its runner manifest (Windows 10 1903 or later) supports every path. Dart
+  always sees the original path. `5.5.49-rc.5` and earlier do not have this for
+  recording paths.
 - There is no setting for media encryption or TURN.
 
 ## What the plugin does and what your app does
@@ -416,9 +521,9 @@ stores.
 |---|---|
 | Registration, calls, hold, transfer, conference | When to do them, the UI and the wording of errors |
 | Codec, NAT, gain and device settings | Storing the user's choices and applying them in each session |
-| SIP result, outcome and remote hold | Call history, missed calls and retry policy |
+| SIP result, outcome, remote hold and ended calls in memory | Storing call history, missed calls and retry policy |
 | Measuring call and conference audio | Thresholds, reporting and privacy |
-| Writing a recording to the given path | File names, storage, consent and deletion |
+| Writing a recording to the given path, or naming it in the given directory | The directory, storage, consent and deletion |
 | The Android service and its notifications | Declaring it, its permissions, and starting after boot |
 | Keeping the password in memory while registered | Storing it securely, sign-in and provisioning |
 
@@ -448,7 +553,7 @@ states, not SIP passwords, Authorization headers or private file paths.
 | Separate participant tracks | Not an advertised managed operation |
 | Blind or attended transfer | Managed facade when `SipCapability.transfer` is reported; provider and media outcomes still require verification |
 | Playing a WAV file outside calls | Managed facade when `SipCapability.playback` is reported |
-| Persistent call history | App implements it; no managed history contract |
+| Persistent call history | App implements it; `takeEndedCalls` only hands over ended calls held in memory |
 | Calls while the app is closed | Android only, with the foreground service; not a replacement for push |
 | Push, OS call UI, OS-level DND | Host-app integrations; not provided by the managed API |
 | Video and chat | Outside the managed API |

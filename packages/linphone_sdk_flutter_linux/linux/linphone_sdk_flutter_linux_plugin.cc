@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -43,6 +44,9 @@ using LinphonePtr = std::unique_ptr<T, decltype(Unref)>;
 using linphone_sdk_flutter::AddConferenceCall;
 using linphone_sdk_flutter::AudioRouteName;
 using linphone_sdk_flutter::CallDetails;
+using linphone_sdk_flutter::CallDurationMs;
+using linphone_sdk_flutter::CallStartedAtMs;
+using linphone_sdk_flutter::CanHoldRecordings;
 using linphone_sdk_flutter::ConferenceAudioMonitor;
 using linphone_sdk_flutter::ConferenceHasRemote;
 using linphone_sdk_flutter::CreateLocalConference;
@@ -53,6 +57,7 @@ using linphone_sdk_flutter::IsRingingIncomingCall;
 using linphone_sdk_flutter::IsUserAgentToken;
 using linphone_sdk_flutter::JoinLocalMixer;
 using linphone_sdk_flutter::JoiningInterruptsRecording;
+using linphone_sdk_flutter::kMaxEndedCalls;
 using linphone_sdk_flutter::LeaveLocalMixer;
 using linphone_sdk_flutter::LocalConferenceSnapshot;
 using linphone_sdk_flutter::MergeCalls;
@@ -212,6 +217,12 @@ bool IsRecordPath(const char* path) {
          lstat(path, &existing) != 0 && errno == ENOENT;
 }
 
+// Whether armed recordings can go into this directory.
+bool IsRecordingDirectory(const char* path) {
+  return path != nullptr && g_path_is_absolute(path) && CanHoldRecordings(path) &&
+         g_file_test(path, G_FILE_TEST_IS_DIR) && access(path, W_OK | X_OK) == 0;
+}
+
 // Creates the empty file exclusively, so that the SDK never opens a foreign one.
 bool ReserveRecording(const char* path) {
   const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -279,8 +290,15 @@ struct Session {
   // Kept per call, so that a call keeps its account ID until it is released.
   std::unordered_map<LinphoneCall*, std::string> call_accounts;
   std::unordered_set<LinphoneCall*> dnd_calls;
+  // Muted one by one. Without an audio stream, as after an INVITE without SDP,
+  // the SDK neither keeps nor reports a call's mute.
+  std::unordered_set<LinphoneCall*> muted_calls;
   std::unordered_map<LinphoneCall*, std::string> recording_paths;
   std::unordered_map<LinphoneCall*, std::string> active_recordings;
+  // The file of the last recording that was started, for takeEndedCalls.
+  std::unordered_map<LinphoneCall*, std::string> started_recordings;
+  std::string recording_directory;  // Empty: only explicit paths are armed.
+  std::deque<FlValue*> ended_calls;  // Owned, oldest first.
   LinphonePtr<LinphoneConference, linphone_conference_unref> conference{
       nullptr, linphone_conference_unref};
   std::string conference_id;
@@ -418,20 +436,75 @@ struct Session {
     return call;
   }
 
+  void SetRemoteAndAccount(FlValue* row, LinphoneCall* call) {
+    fl_value_set_string_take(row, "id", fl_value_new_string(CallId(call).c_str()));
+    fl_value_set_string_take(row, "direction",
+                             fl_value_new_string(linphone_call_get_dir(call) == LinphoneCallIncoming
+                                                     ? "incoming" : "outgoing"));
+    AddRemoteIdentity(row, call);
+    AddAccountId(row, call);
+  }
+
+  void SetCallMute(LinphoneCall* call, bool muted) {
+    if (muted) muted_calls.insert(call);
+    else muted_calls.erase(call);
+    linphone_call_set_microphone_muted(call, muted ? TRUE : FALSE);
+  }
+
+  // The SDK also mutes a call itself, such as one that replaces a muted call.
+  bool IsCallMuted(LinphoneCall* call) const {
+    return muted_calls.count(call) || linphone_call_get_microphone_muted(call);
+  }
+
+  // Call once per call, when it reaches End or Error.
+  void KeepEndedCall(LinphoneCall* call) {
+    FlValue* row = fl_value_new_map();
+    SetRemoteAndAccount(row, call);
+    fl_value_set_string_take(row, "startedAtMs", fl_value_new_int(CallStartedAtMs(call)));
+    fl_value_set_string_take(row, "durationMs", fl_value_new_int(CallDurationMs(call)));
+    const auto details = ReadCallDetails(call);
+    SetOptional(row, "outcome", details.outcome);
+    SetResult(row, details.result);
+    const auto recorded = started_recordings.find(call);
+    if (recorded != started_recordings.end()) {
+      fl_value_set_string_take(row, "recordFilePath", fl_value_new_string(recorded->second.c_str()));
+    }
+    ended_calls.push_back(row);
+    if (ended_calls.size() > kMaxEndedCalls) {
+      fl_value_unref(ended_calls.front());
+      ended_calls.pop_front();
+    }
+  }
+
+  void ClearEndedCalls() {
+    for (auto* row : ended_calls) fl_value_unref(row);
+    ended_calls.clear();
+  }
+
+  void TakeEndedCalls(FlMethodCall* message) {
+    g_autoptr(FlValue) result = fl_value_new_list();
+    for (auto* row : ended_calls) fl_value_append(result, row);
+    ClearEndedCalls();
+    fl_method_call_respond_success(message, result, nullptr);
+  }
+
   void GetCalls(FlMethodCall* message) {
     g_autoptr(FlValue) result = fl_value_new_list();
     for (auto* call : LiveCalls()) {
       const char* state = CallName(linphone_call_get_state(call));
       if (state == nullptr) continue;
       g_autoptr(FlValue) row = fl_value_new_map();
-      const char* direction = linphone_call_get_dir(call) == LinphoneCallIncoming
-                                  ? "incoming" : "outgoing";
-      fl_value_set_string_take(row, "id", fl_value_new_string(CallId(call).c_str()));
+      SetRemoteAndAccount(row, call);
       fl_value_set_string_take(row, "state", fl_value_new_string(state));
-      fl_value_set_string_take(row, "direction", fl_value_new_string(direction));
-      AddRemoteIdentity(row, call);
-      AddAccountId(row, call);
       AddDetails(row, ReadCallDetails(call));
+      const auto armed = recording_paths.find(call);
+      if (armed != recording_paths.end()) {
+        fl_value_set_string_take(row, "recordFilePath", fl_value_new_string(armed->second.c_str()));
+      }
+      fl_value_set_string_take(row, "startedAtMs", fl_value_new_int(CallStartedAtMs(call)));
+      fl_value_set_string_take(row, "durationMs", fl_value_new_int(CallDurationMs(call)));
+      fl_value_set_string_take(row, "microphoneMuted",
+                               fl_value_new_bool(IsCallMuted(call)));
       if (conference && linphone_call_get_conference(call) == conference.get()) {
         fl_value_set_string_take(row, "conferenceId", fl_value_new_string(conference_id.c_str()));
       }
@@ -637,6 +710,14 @@ struct Session {
     }
     // Use a copy because callback-driven cleanup can invalidate a map entry.
     const std::string id = self->CallId(call);
+    // The new audio stream of a call that was muted without one starts open.
+    if (IsLive(state) && self->muted_calls.count(call) && !linphone_call_get_conference(call) &&
+        !linphone_call_get_microphone_muted(call)) {
+      linphone_call_set_microphone_muted(call, TRUE);
+    }
+    // Before the event, so that the app can take it while it handles the event.
+    // Released follows End or Error and adds nothing.
+    if (state == LinphoneCallStateEnd || state == LinphoneCallStateError) self->KeepEndedCall(call);
     self->Emit("call", CallName(state), "callId", id.c_str(), call);
     if (!IsLive(state) || state == LinphoneCallStatePausedByRemote) {
       auto pending = self->active_recordings.find(call);
@@ -647,10 +728,14 @@ struct Session {
         self->Emit("recording", RecordingHasPayload(path.c_str())
                                     ? "Stopped" : "Failed", "callId", id.c_str());
       }
-      if (!IsLive(state)) self->recording_paths.erase(call);
+      if (!IsLive(state)) {
+        self->recording_paths.erase(call);
+        self->started_recordings.erase(call);
+      }
       if (state == LinphoneCallStateReleased) {
         self->call_ids.erase(call);
         self->call_accounts.erase(call);
+        self->muted_calls.erase(call);
       }
     }
   }
@@ -816,6 +901,8 @@ struct Session {
     audio_route_changed = false;
     ringtone.Clear();
     playback.Stop();
+    recording_directory.clear();
+    ClearEndedCalls();
     if (core == nullptr) return;
     FinishConferenceRecording();
     if (callbacks != nullptr) {
@@ -834,8 +921,12 @@ struct Session {
     call_ids.clear();
     call_accounts.clear();
     dnd_calls.clear();
+    muted_calls.clear();
     recording_paths.clear();
     active_recordings.clear();
+    started_recordings.clear();
+    // Calls that the stop itself ended are not for the next session.
+    ClearEndedCalls();
     linphone_core_unref(core);
     core = nullptr;
     audio_monitor.Detach();
@@ -874,6 +965,19 @@ struct Session {
       return;
     }
 
+    FlValue* name_value = Argument(args, "displayName");
+    FlValue* expiry_value = Argument(args, "expirySeconds");
+    if (Given(name_value) && fl_value_get_type(name_value) != FL_VALUE_TYPE_STRING) {
+      Fail(call, "INVALID_ARGUMENT", "The display name must be a string.");
+      return;
+    }
+    if (Given(expiry_value) && (fl_value_get_type(expiry_value) != FL_VALUE_TYPE_INT ||
+                                fl_value_get_int(expiry_value) < 1 ||
+                                fl_value_get_int(expiry_value) > G_MAXINT32)) {
+      Fail(call, "INVALID_ARGUMENT", "The registration expiry must be at least one second.");
+      return;
+    }
+
     if (!CheckRuntime(call)) return;
 
     LinphoneFactory* factory = linphone_factory_get();
@@ -900,6 +1004,10 @@ struct Session {
       return;
     }
     if (!StartFor(call)) return;
+    // The SDK quotes and escapes it.
+    if (const char* name = StringArgument(args, "displayName")) {
+      linphone_address_set_display_name(identity.get(), name);
+    }
     LinphonePtr<LinphoneAccountParams, linphone_account_params_unref> params(
         linphone_core_create_account_params(core), linphone_account_params_unref);
     if (!params ||
@@ -907,6 +1015,10 @@ struct Session {
         linphone_account_params_set_server_address(params.get(), registrar.get()) != 0) {
       Fail(call, "INVALID_ARGUMENT", "The SDK rejected the SIP account addresses.");
       return;
+    }
+    if (Given(expiry_value)) {
+      linphone_account_params_set_expires(params.get(),
+                                          static_cast<int>(fl_value_get_int(expiry_value)));
     }
     linphone_account_params_set_push_notification_allowed(params.get(), FALSE);
     linphone_account_params_set_remote_push_notification_allowed(params.get(), FALSE);
@@ -1130,6 +1242,55 @@ struct Session {
     Success(message);
   }
 
+  void SetRecordingDirectory(FlMethodCall* message, FlValue* args) {
+    const char* path = StringArgument(args, "directoryPath");
+    if (Given(Argument(args, "directoryPath")) && !IsRecordingDirectory(path)) {
+      Fail(message, "INVALID_RECORDING_PATH", "Use an absolute path to a writable directory.");
+      return;
+    }
+    recording_directory = path ? path : "";
+    Success(message);
+  }
+
+  // A new file name in the recording directory. Empty when there is none or it
+  // is not usable now: a call never fails because of recording.
+  std::string NewRecordingPath() const {
+    if (!IsRecordingDirectory(recording_directory.c_str())) return {};
+    g_autofree char* uuid = g_uuid_string_random();
+    const std::string name = std::string("call-") + uuid + ".wav";
+    g_autofree char* path = g_build_filename(recording_directory.c_str(), name.c_str(), nullptr);
+    return IsRecordPath(path) ? std::string(path) : std::string();
+  }
+
+  void SetIncomingCallTimeout(FlMethodCall* message, FlValue* args) {
+    FlValue* value = Argument(args, "seconds");
+    if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_INT || fl_value_get_int(value) < 1 ||
+        fl_value_get_int(value) > G_MAXINT32) {
+      Fail(message, "INVALID_ARGUMENT", "Provide a timeout of at least one second.");
+      return;
+    }
+    if (!StartFor(message)) return;
+    linphone_core_set_inc_timeout(core, static_cast<int>(fl_value_get_int(value)));
+    Success(message);
+  }
+
+  void SetCallMicrophoneMuted(FlMethodCall* message, FlValue* args) {
+    auto* call = RequireCall(message, args);
+    if (!call) return;
+    FlValue* muted = Argument(args, "muted");
+    if (!muted || fl_value_get_type(muted) != FL_VALUE_TYPE_BOOL) {
+      Fail(message, "INVALID_ARGUMENT", "Provide a boolean muted value.");
+      return;
+    }
+    if (linphone_call_get_conference(call)) {
+      Fail(message, "INVALID_CALL_STATE",
+           "Mute a conference with setConferenceMicrophoneMuted.");
+      return;
+    }
+    SetCallMute(call, fl_value_get_bool(muted));
+    Success(message);
+  }
+
   void StartPlayback(FlMethodCall* message, FlValue* args) {
     FlValue* start = Argument(args, "startMs");
     FlValue* end = Argument(args, "endMs");
@@ -1219,7 +1380,8 @@ struct Session {
     linphone_call_params_set_account(params.get(), account->account);
     linphone_call_params_enable_audio(params.get(), TRUE);
     linphone_call_params_enable_video(params.get(), FALSE);
-    if (record) linphone_call_params_set_record_file(params.get(), record);
+    const std::string armed = record ? record : NewRecordingPath();
+    if (!armed.empty()) linphone_call_params_set_record_file(params.get(), armed.c_str());
     LinphoneCall* outgoing = linphone_core_invite_address_with_params(core, address.get(), params.get());
     if (!outgoing) {
       Fail(call, "SDK_ERROR", "The SDK could not start this call.");
@@ -1230,7 +1392,7 @@ struct Session {
       return;
     }
     const auto& id = CallId(outgoing);
-    if (record) recording_paths[outgoing] = record;
+    if (!armed.empty()) recording_paths[outgoing] = armed;
     if (multiple) {
       g_autoptr(FlValue) result = fl_value_new_string(id.c_str());
       fl_method_call_respond_success(call, result, nullptr);
@@ -1266,16 +1428,19 @@ struct Session {
     }
     linphone_call_params_enable_audio(params.get(), TRUE);
     linphone_call_params_enable_video(params.get(), FALSE);
+    // Muted while it rang: answering must not open the microphone.
+    if (muted_calls.count(ringing)) linphone_call_params_enable_mic(params.get(), FALSE);
     const char* record = OptionalRecordingPath(call, args);
     if (Argument(args, "recordFilePath") != nullptr && record == nullptr) return;
     LinphonePtr<LinphoneCall, linphone_call_unref> keep(ringing ? linphone_call_ref(ringing) : nullptr,
                                                       linphone_call_unref);
-    if (record) linphone_call_params_set_record_file(params.get(), record);
+    const std::string armed = record ? record : NewRecordingPath();
+    if (!armed.empty()) linphone_call_params_set_record_file(params.get(), armed.c_str());
     if (linphone_call_accept_with_params(ringing, params.get()) != 0) {
       Fail(call, "SDK_ERROR", "The SDK could not answer this call.");
       return;
     }
-    if (record && IsLive(linphone_call_get_state(ringing))) recording_paths[ringing] = record;
+    if (!armed.empty() && IsLive(linphone_call_get_state(ringing))) recording_paths[ringing] = armed;
     if (ringer_selected && IsLive(linphone_call_get_state(ringing))) {
       linphone_sdk_flutter::UseDefaultOutputDevice(core, ringing);
     }
@@ -1396,6 +1561,7 @@ struct Session {
         return;
       }
       active_recordings.emplace(call, path);
+      started_recordings[call] = path;
       Emit("recording", "Started", "callId", id.c_str());
       Success(message);
       return;
@@ -1474,6 +1640,7 @@ struct Session {
       Fail(message, "CONFERENCE_START_FAILED", "The SDK could not merge all selected calls.");
       return;
     }
+    for (auto* leg : legs) muted_calls.erase(leg);  // The conference rules now.
     audio_monitor.Commit(conference_id);
     g_autoptr(FlValue) result = fl_value_new_string(conference_id.c_str());
     fl_method_call_respond_success(message, result, nullptr);
@@ -1574,7 +1741,11 @@ struct Session {
         ok = AddConferenceCall(conf, call);
         // The SDK joins the local user for a running leg but not for a held
         // one. The snapshot shows it when another call blocks the audio.
-        if (ok) JoinLocalMixer(conf);
+        if (ok) {
+          JoinLocalMixer(conf);
+          // As in MergeCalls: the conference's microphone rules from here on.
+          SetCallMute(call, false);
+        }
       } else {
         if (linphone_call_get_conference(call) != conf) {
           Fail(message, "INVALID_CALL_STATE", "The call is not in this conference.");
@@ -1692,7 +1863,8 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
                                 "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
                                 "ringerDevice", "conferenceMicrophone", "conferenceAudioSummary",
                                 "playback", "userAgent", "registrationRefresh",
-                                "multipleAccounts"}) {
+                                "multipleAccounts", "recordingDirectory", "endedCalls",
+                                "accountOptions", "incomingCallTimeout", "callMicrophone"}) {
       fl_value_append_take(capabilities, fl_value_new_string(feature));
     }
     fl_method_call_respond_success(call, capabilities, nullptr);
@@ -1728,6 +1900,10 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   else if (method == "setRingerDevice") session->SetRingerDevice(call, args);
   else if (method == "setUserAgent") session->SetUserAgent(call, args);
   else if (method == "refreshRegistration") session->RefreshRegistration(call, args);
+  else if (method == "setRecordingDirectory") session->SetRecordingDirectory(call, args);
+  else if (method == "takeEndedCalls") session->TakeEndedCalls(call);
+  else if (method == "setIncomingCallTimeout") session->SetIncomingCallTimeout(call, args);
+  else if (method == "setCallMicrophoneMuted") session->SetCallMicrophoneMuted(call, args);
   else if (method == "startPlayback") session->StartPlayback(call, args);
   else if (method == "stopPlayback") {
     session->playback.Stop();
@@ -1763,7 +1939,7 @@ void OnMethod(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     } else if (current == nullptr) {
       Fail(call, "NO_CALL", "There is no active call.");
     } else {
-      linphone_call_set_microphone_muted(current, fl_value_get_bool(muted));
+      session->SetCallMute(current, fl_value_get_bool(muted));
       Success(call);
     }
   } else if (method == "startForegroundService" || method == "stopForegroundService" ||

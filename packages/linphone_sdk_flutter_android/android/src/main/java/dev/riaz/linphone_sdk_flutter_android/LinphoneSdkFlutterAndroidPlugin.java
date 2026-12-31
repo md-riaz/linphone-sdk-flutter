@@ -258,12 +258,19 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     String username = requiredString(method, "username", true);
                     String password = requiredString(method, "password", false);
                     String transport = requiredString(method, "transport", true);
+                    // Blank means none, which the engine decides.
+                    Object name = readArgument(method, "displayName");
+                    if (name != null && !(name instanceof String)) {
+                        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Invalid displayName.");
+                    }
+                    String displayName = (String) name;
+                    Long expiry = optionalInteger(method, "expirySeconds");
                     if ("register".equals(method.method)) {
                         dispatch(result, () -> attachedEngine.register(
-                                identity, registrar, username, password, transport));
+                                identity, registrar, username, password, transport, displayName, expiry));
                     } else {
                         dispatchValue(result, () -> attachedEngine.addAccount(
-                                identity, registrar, username, password, transport));
+                                identity, registrar, username, password, transport, displayName, expiry));
                     }
                     break;
                 }
@@ -523,6 +530,28 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     openFullScreenIntentSettings();
                     result.success(null);
                     break;
+                case "setRecordingDirectory": {
+                    String directoryPath = optionalString(method, "directoryPath");
+                    dispatch(result, () -> attachedEngine.setRecordingDirectory(directoryPath));
+                    break;
+                }
+                case "takeEndedCalls":
+                    dispatchValue(result, attachedEngine::takeEndedCalls);
+                    break;
+                case "setIncomingCallTimeout": {
+                    Long seconds = optionalInteger(method, "seconds");
+                    if (seconds == null) {
+                        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Missing seconds.");
+                    }
+                    dispatch(result, () -> attachedEngine.setIncomingCallTimeout(seconds));
+                    break;
+                }
+                case "setCallMicrophoneMuted": {
+                    String id = requiredString(method, "callId", true);
+                    boolean muted = requiredBoolean(method, "muted");
+                    dispatch(result, () -> attachedEngine.setCallMicrophoneMuted(id, muted));
+                    break;
+                }
                 case "shutdown":
                     host().stopService();
                     dispatch(result, attachedEngine::shutdown);

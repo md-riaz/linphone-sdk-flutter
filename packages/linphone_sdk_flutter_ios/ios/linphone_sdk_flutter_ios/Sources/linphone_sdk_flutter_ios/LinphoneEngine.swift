@@ -35,7 +35,7 @@ final class LinphoneEngine {
 
     func register(
         identity: String, registrar: String, username: String, password: String, transport: String,
-        isRegisterAccount: Bool
+        isRegisterAccount: Bool, options: ManagedAccountOptions
     ) throws -> String {
         if isRegisterAccount, accounts.registerAccount != nil {
             throw BridgeFailure("ACCOUNT_EXISTS", "Unregister the current account and wait for completion.")
@@ -60,6 +60,7 @@ final class LinphoneEngine {
 
         let sdk = try ensureCore()
         let params = try sdk.createAccountParams()
+        try options.apply(identity: sipIdentity, params: params)
         try params.setIdentityaddress(newValue: sipIdentity)
         try params.setServeraddress(newValue: proxy)
         params.registerEnabled = true
@@ -145,11 +146,14 @@ final class LinphoneEngine {
         let target = try address(uri)
         let params = try audioParams(sdk, call: nil)
         params.account = entry.account
-        params.recordFile = recordPath
+        let path = controls.recordFile(recordPath)
+        params.recordFile = path
         sdk.micEnabled = true
+        controls.restoreMutes(sdk)
         guard let call = sdk.inviteAddressWithParams(addr: target, params: params) else {
             throw BridgeFailure("SDK_REJECTED", "Liblinphone could not start the call.")
         }
+        controls.armed(call, path)
         return call
     }
 
@@ -167,9 +171,12 @@ final class LinphoneEngine {
             throw BridgeFailure("CALL_NOT_RINGING", "There is no incoming call to answer.")
         }
         let params = try audioParams(sdk, call: call)
-        params.recordFile = recordPath
+        let path = controls.recordFile(recordPath)
+        params.recordFile = path
         sdk.micEnabled = true
+        controls.restoreMutes(sdk)
         try call.acceptWithParams(params: params)
+        controls.armed(call, path)
     }
 
     func hangUp() throws {
@@ -180,6 +187,7 @@ final class LinphoneEngine {
     func mute(_ muted: Bool) throws {
         let (sdk, _) = try requireCall()
         sdk.micEnabled = !muted
+        controls.restoreMutes(sdk)
     }
 
     func currentStates() -> [[String: Any]] {

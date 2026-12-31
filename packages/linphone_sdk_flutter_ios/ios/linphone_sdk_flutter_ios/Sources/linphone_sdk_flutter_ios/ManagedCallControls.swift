@@ -12,6 +12,37 @@ struct ManagedCallFailure: Error {
     }
 }
 
+// The optional settings of register and addAccount.
+struct ManagedAccountOptions {
+    private let displayName: String?
+    private let expires: Int?
+
+    init(_ args: [String: Any]) throws {
+        var name: String?
+        if let value = args["displayName"], !(value is NSNull) {
+            guard let text = value as? String, !text.utf8.contains(0) else {
+                throw ManagedCallFailure("INVALID_ARGUMENT", "Missing or invalid displayName.")
+            }
+            name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        displayName = name?.isEmpty == false ? name : nil
+        var seconds: Int?
+        if let value = args["expirySeconds"], !(value is NSNull) {
+            guard let number = value as? Int, number >= 1, number <= Int(Int32.max) else {
+                throw ManagedCallFailure("INVALID_ARGUMENT", "Missing or invalid expirySeconds.")
+            }
+            seconds = number
+        }
+        expires = seconds
+    }
+
+    // Call before the params take the identity: they keep a copy of it.
+    func apply(identity: Address, params: AccountParams) throws {
+        if let displayName { try identity.setDisplayname(newValue: displayName) }
+        if let expires { params.expires = expires }
+    }
+}
+
 // Counts audio faults that the SDK reports only as log text. Keeps numbers, never text.
 //
 // It adds a bctoolbox handler of its own: setting a LoggingService callback in 5.5.49
@@ -266,7 +297,8 @@ final class ManagedCallControls {
         "getCallStatistics", "getAudioCodecs", "setAudioCodecs", "setNatPolicy", "setMicrophoneGain",
         "setRingtone", "setRingerDevice", "setConferenceMicrophoneMuted", "getConferenceAudioSummary",
         "startPlayback", "stopPlayback", "isPlaybackActive", "setUserAgent", "refreshRegistration",
-        "getAccounts",
+        "getAccounts", "setRecordingDirectory", "takeEndedCalls", "setIncomingCallTimeout",
+        "setCallMicrophoneMuted",
         // Android only. handle() answers UNSUPPORTED.
         "startForegroundService", "stopForegroundService", "isForegroundServiceRunning",
         "requestNotificationPermission", "canUseFullScreenIntent", "openFullScreenIntentSettings",
@@ -276,7 +308,7 @@ final class ManagedCallControls {
     static let coreStarters: Set<String> = {
         var names: Set<String> = [
             "getAudioCodecs", "setAudioCodecs", "setNatPolicy", "setMicrophoneGain", "setRingtone",
-            "startPlayback", "setUserAgent",
+            "startPlayback", "setUserAgent", "setIncomingCallTimeout",
         ]
         #if os(macOS)
         names.insert("setRingerDevice")
@@ -350,8 +382,19 @@ final class ManagedCallControls {
     let accounts = ManagedAccounts()
     private var ids: [OpaquePointer: String] = [:]
     private var deferredDeclines: Set<OpaquePointer> = []
+    // Those that could not be declined. The app hears of them, so their end is listed.
+    private var failedDeclines: Set<OpaquePointer> = []
     private var recordingPaths: [String: String] = [:]
     private var recordingCalls: Set<String> = []
+    // Calls for which a recording was started, also one that has stopped.
+    private var recordedCalls: Set<String> = []
+    // Set by the app until shutdown. Every call without its own path is armed in it.
+    var recordingDirectory: String?
+    // Oldest first, until the app takes them.
+    private var endedCalls: [[String: Any]] = []
+    // Calls that the app muted one by one. The SDK's own flag is not enough: it reads
+    // as unmuted while a call has no audio stream, and conferences change it.
+    private var mutedCalls: Set<String> = []
     private var conference: (id: String, value: Conference)?
     private var reportedConference: ConferenceSnapshot?
     // Set only while the mixer of the current conference records.
@@ -409,8 +452,13 @@ final class ManagedCallControls {
         deviceEventPending = false
         ids.removeAll()
         deferredDeclines.removeAll()
+        failedDeclines.removeAll()
         recordingPaths.removeAll()
         recordingCalls.removeAll()
+        recordedCalls.removeAll()
+        recordingDirectory = nil
+        endedCalls.removeAll()
+        mutedCalls.removeAll()
         conference = nil
         reportedConference = nil
         conferenceRecordingPath = nil
@@ -431,6 +479,7 @@ final class ManagedCallControls {
                         try call.decline(reason: .Busy)
                     } catch {
                         // The call is now visible, so it ends playback like any other.
+                        self.failedDeclines.insert(pointer)
                         self.stopPlayback()
                         self.onEvent?(self.callEvent(id: id, state: "DndDeclineFailed", call: call))
                     }
@@ -442,7 +491,16 @@ final class ManagedCallControls {
         if !Self.endingStates.contains(state) {
             stopPlayback()
             // Muting a conference also mutes its calls, and that outlasts the conference.
-            if call.conference == nil, call.microphoneMuted { call.microphoneMuted = false }
+            // Only a mute that the app asked for this call stays.
+            if call.conference == nil {
+                let muted = mutedCalls.contains(id)
+                if call.microphoneMuted != muted { call.microphoneMuted = muted }
+            }
+        }
+        // Listed before the event, so that the app can take it from its handler.
+        if [.End, .Error].contains(state),
+           !deferredDeclines.contains(pointer) || failedDeclines.contains(pointer) {
+            addEndedCall(call, id: id, state: state)
         }
         if Self.endingStates.contains(state) {
             if recordingCalls.remove(id) != nil {
@@ -457,11 +515,14 @@ final class ManagedCallControls {
                 }
             }
             recordingPaths.removeValue(forKey: id)
+            recordedCalls.remove(id)
+            mutedCalls.remove(id)
         }
         onEvent?(callEvent(id: id, state: String(describing: state), call: call))
         if state == .Released {
             ids.removeValue(forKey: pointer)
             deferredDeclines.remove(pointer)
+            failedDeclines.remove(pointer)
         }
         if conference != nil {
             // Another call can take the audio and leave the mixer. The SDK updates
@@ -470,6 +531,63 @@ final class ManagedCallControls {
             DispatchQueue.main.async { [weak self, weak sdk] in
                 guard let self, let sdk, self.eventGeneration == token else { return }
                 self.syncConference(sdk)
+            }
+        }
+    }
+
+    private func addEndedCall(_ call: Call, id: String, state: Call.State) {
+        var entry = addressing(call)
+        entry["id"] = id
+        entry["direction"] = call.dir == .Incoming ? "incoming" : "outgoing"
+        entry["accountId"] = accountId(for: call)
+        // The SDK completes the call log before it reports End or Error.
+        let log = call.callLog
+        entry["startedAtMs"] = Int(log?.startDate ?? time(nil)) * 1000
+        entry["durationMs"] = (log?.duration ?? 0) * 1000
+        let values = details(call, state: state)
+        entry["outcome"] = values["outcome"]
+        entry["result"] = values["result"]
+        if recordedCalls.contains(id) { entry["recordFilePath"] = recordingPaths[id] }
+        endedCalls.append(entry)
+        if endedCalls.count > 100 { endedCalls.removeFirst() }
+    }
+
+    // The path for a call's params: the app's own, or a new one in the recording
+    // directory. An unusable directory leaves the call unarmed.
+    func recordFile(_ explicit: String?) -> String? {
+        if let explicit { return explicit }
+        guard let directory = recordingDirectory, isDirectory(directory) else { return nil }
+        return try? recordingPath(directory + "/call-\(UUID().uuidString).wav")
+    }
+
+    // The call that was dialed or answered with this path.
+    func armed(_ call: Call, _ path: String?) {
+        guard let id = try? identify(call) else { return }
+        recordingPaths[id] = path
+    }
+
+    // Call after the Core microphone or gain changes. The SDK then writes each call's
+    // flag back, as unmuted without a stream, and a new gain reopens a muted stream.
+    func restoreMutes(_ sdk: Core) {
+        for call in liveCalls(sdk) where call.conference == nil {
+            if let pointer = call.getCobject, let id = ids[pointer], mutedCalls.contains(id) {
+                call.microphoneMuted = true
+            }
+        }
+    }
+
+    // In a conference its microphone rules, so merging clears a call's own mute.
+    // Returns what undoes this if the merge fails.
+    private func releaseMutes(_ calls: [Call]) throws -> () -> Void {
+        let muted = try calls.map { (id: try identify($0), call: $0) }.filter { mutedCalls.contains($0.id) }
+        for leg in muted {
+            mutedCalls.remove(leg.id)
+            leg.call.microphoneMuted = false
+        }
+        return {
+            for leg in muted where leg.call.conference == nil {
+                self.mutedCalls.insert(leg.id)
+                leg.call.microphoneMuted = true
             }
         }
     }
@@ -566,7 +684,8 @@ final class ManagedCallControls {
                 "conferencePresence", "conferenceRecording", "conferenceStatistics", "callDetails",
                 "callStatistics", "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
                 "conferenceMicrophone", "conferenceAudioSummary", "playback", "userAgent",
-                "registrationRefresh", "multipleAccounts",
+                "registrationRefresh", "multipleAccounts", "recordingDirectory", "endedCalls",
+                "accountOptions", "incomingCallTimeout", "callMicrophone",
             ]
             #if os(macOS)
             capabilities.append("ringerDevice")
@@ -581,6 +700,14 @@ final class ManagedCallControls {
                 snapshot["conferenceId"] = conferenceId(for: call)
                 snapshot["accountId"] = accountId(for: call)
                 snapshot["details"] = details(call, state: call.state)
+                let id = try identify(call)
+                snapshot["recordFilePath"] = recordingPaths[id]
+                snapshot["microphoneMuted"] = mutedCalls.contains(id)
+                if let log = call.callLog {
+                    snapshot["startedAtMs"] = Int(log.startDate) * 1000
+                    // Before the answer the SDK's duration counts the ringing.
+                    snapshot["durationMs"] = log.status == .Success ? call.duration * 1000 : 0
+                }
                 return snapshot
             }
         case "setDoNotDisturb":
@@ -589,19 +716,14 @@ final class ManagedCallControls {
             if let sdk { applyDnd(sdk) }
         case "dialCall":
             let path = try optionalRecordingPath(args)
-            let call = try dial(string(args, "uri"), path, optionalString(args, "accountId"))
-            let id = try identify(call)
-            recordingPaths[id] = path
-            return id
+            return try identify(dial(string(args, "uri"), path, optionalString(args, "accountId")))
         case "answerCall":
             let id = try string(args, "callId")
             let call = try requireCall(id, sdk)
             guard Self.incomingStates.contains(call.state) else {
                 throw ManagedCallFailure("CALL_NOT_RINGING", "There is no ringing call with that id.")
             }
-            let path = try optionalRecordingPath(args)
-            try answer(call, path)
-            recordingPaths[id] = path
+            try answer(call, optionalRecordingPath(args))
         case "rejectCall":
             let call = try requireCall(string(args, "callId"), sdk)
             guard Self.incomingStates.contains(call.state) else {
@@ -653,6 +775,7 @@ final class ManagedCallControls {
                 throw ManagedCallFailure("RECORDING_FAILED", "Liblinphone did not start the recorder.")
             }
             recordingCalls.insert(id)
+            recordedCalls.insert(id)
             onEvent?(["kind": "recording", "state": "Started", "callId": id])
         case "stopRecording":
             let id = try string(args, "callId")
@@ -721,7 +844,9 @@ final class ManagedCallControls {
             let id = UUID().uuidString
             conference = (id, value)
             let audio = ConferenceAudio(id: id)
+            let remute = try releaseMutes(calls)
             guard merge(calls, into: value) else {
+                remute()
                 // Keep the ID of a mixer that still has calls visible to the app.
                 if let snapshot = conferenceSnapshot(sdk), !snapshot.callIds.isEmpty {
                     trackConferenceAudio(audio, sdk)
@@ -738,7 +863,13 @@ final class ManagedCallControls {
             let call = try mergeableCall(string(args, "callId"), sdk)
             try requireDistinctRemote(call, from: conferenceCalls(sdk)[...])
             try requireCurrentCallNotRecording(sdk)
-            try withMixerEchoCanceller(target) { try target.addParticipant(call: call) }
+            let remute = try releaseMutes([call])
+            do {
+                try withMixerEchoCanceller(target) { try target.addParticipant(call: call) }
+            } catch {
+                remute()
+                throw error
+            }
             // The SDK joins the local user for a running leg but not for a held
             // one. The snapshot shows it when another call blocks the audio.
             _ = join(target)
@@ -847,6 +978,7 @@ final class ManagedCallControls {
             sdk.micGainDb = Float(decibels)
             // A new gain unmutes the current call's stream, so mute it again.
             if !sdk.micEnabled { sdk.micEnabled = false }
+            restoreMutes(sdk)
         case "setRingtone":
             try setRingtone(args, requireCore(sdk))
         case "setUserAgent":
@@ -870,6 +1002,25 @@ final class ManagedCallControls {
                 value["result"] = sipResult(entry.account.errorInfo)
                 return value
             }
+        case "setRecordingDirectory":
+            recordingDirectory = try directory(args)
+        case "takeEndedCalls":
+            defer { endedCalls.removeAll() }
+            return endedCalls
+        case "setIncomingCallTimeout":
+            guard let seconds = args["seconds"] as? Int, seconds >= 1, seconds <= Int(Int32.max) else {
+                throw invalid("seconds")
+            }
+            try requireCore(sdk).incTimeout = seconds
+        case "setCallMicrophoneMuted":
+            let id = try string(args, "callId")
+            guard let muted = args["muted"] as? Bool else { throw invalid("muted") }
+            let call = try requireCall(id, sdk)
+            guard call.conference == nil else {
+                throw ManagedCallFailure("CALL_STATE", "Use the conference microphone for this call.")
+            }
+            if muted { mutedCalls.insert(id) } else { mutedCalls.remove(id) }
+            call.microphoneMuted = muted
         default:
             throw ManagedCallFailure("UNSUPPORTED", "Unsupported managed SDK operation.")
         }
@@ -1334,6 +1485,22 @@ final class ManagedCallControls {
     private func optionalRecordingPath(_ args: [String: Any]) throws -> String? {
         if args["recordFilePath"] == nil || args["recordFilePath"] is NSNull { return nil }
         return try recordingPath(string(args, "recordFilePath"))
+    }
+
+    // The SDK's writer looks for the first ".wav" in the whole path.
+    private func directory(_ args: [String: Any]) throws -> String? {
+        guard let raw = try optionalString(args, "directoryPath") else { return nil }
+        let path = URL(fileURLWithPath: raw).standardizedFileURL.path
+        guard raw.hasPrefix("/"), !path.contains(".wav"), isDirectory(path),
+              FileManager.default.isWritableFile(atPath: path) else {
+            throw ManagedCallFailure("RECORDING_PATH", "Choose an existing, writable absolute directory.")
+        }
+        return path
+    }
+
+    private func isDirectory(_ path: String) -> Bool {
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
     }
 
     private func recordingPath(_ raw: String) throws -> String {
