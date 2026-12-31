@@ -1,3 +1,13 @@
+## 5.5.49-rc.6
+
+Pre-release candidate pinned to Liblinphone 5.5.49.
+
+- Add the methods, types and capabilities for the recording directory, ended
+  calls, account options, the incoming call timeout and per-call mute.
+- **Migration:** `register` and `addAccount` have the optional parameters
+  `displayName` and `registrationExpiry`, which platform implementations must
+  accept.
+
 ## 5.5.49-rc.5
 
 Pre-release candidate pinned to Liblinphone 5.5.49.
