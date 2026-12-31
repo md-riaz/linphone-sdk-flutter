@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Local mixer rules shared by the Linux and Windows adapters. Keep both copies
@@ -51,22 +52,65 @@ inline std::vector<LinphoneCall*> ConferenceCalls(LinphoneCore* core,
   return calls;
 }
 
-// Membership and the joined flag change without a conference state change, so
-// adapters compare whole snapshots to decide when to report one.
+// Membership, the joined flag and the local microphone change without a
+// conference state change, so adapters compare whole snapshots to decide when to
+// report one. Without a mixer the microphone counts as not muted.
 struct LocalConferenceSnapshot {
   LinphoneConferenceState state = LinphoneConferenceStateNone;
   bool joined = false;
+  bool microphone_muted = false;
   std::vector<LinphoneCall*> calls;
 
   bool operator==(const LocalConferenceSnapshot& other) const {
-    return state == other.state && joined == other.joined && calls == other.calls;
+    return state == other.state && joined == other.joined &&
+           microphone_muted == other.microphone_muted && calls == other.calls;
   }
 };
 
 inline LocalConferenceSnapshot ReadLocalConference(LinphoneCore* core,
                                                    const LinphoneConference* conference) {
-  return {linphone_conference_get_state(conference), linphone_conference_is_in(conference) != 0,
+  const auto state = linphone_conference_get_state(conference);
+  return {state, linphone_conference_is_in(conference) != 0,
+          state == LinphoneConferenceStateCreated &&
+              linphone_conference_get_microphone_muted(conference) != 0,
           ConferenceCalls(core, conference)};
+}
+
+// The SDK copies the conference's mute setting to every member call. There it
+// silences the mixed audio for that peer, and it stays when the call leaves. So
+// keep one of these around each SDK call that applies the setting.
+class LegMicrophoneScope {
+ public:
+  LegMicrophoneScope(LinphoneCore* core, const LinphoneConference* conference) {
+    for (auto* call : ConferenceCalls(core, conference)) {
+      legs_.emplace_back(call, linphone_call_get_microphone_muted(call));
+    }
+  }
+  ~LegMicrophoneScope() {
+    for (const auto& [call, muted] : legs_) linphone_call_set_microphone_muted(call, muted);
+  }
+  LegMicrophoneScope(const LegMicrophoneScope&) = delete;
+  LegMicrophoneScope& operator=(const LegMicrophoneScope&) = delete;
+
+ private:
+  std::vector<std::pair<LinphoneCall*, bool_t>> legs_;
+};
+
+// The Core microphone switch applies the conference's mute setting again, so
+// use this instead of linphone_core_enable_mic(). `conference` may be null.
+inline void SetCoreMicrophoneEnabled(LinphoneCore* core, const LinphoneConference* conference,
+                                     bool enabled) {
+  std::optional<LegMicrophoneScope> legs;
+  if (conference) legs.emplace(core, conference);
+  linphone_core_enable_mic(core, enabled ? TRUE : FALSE);
+}
+
+// Mutes only the local user. The mixer keeps the setting while they are away,
+// and a new conference starts with a new mixer.
+inline bool SetMixerMicrophoneMuted(LinphoneConference* conference, bool muted) {
+  const LegMicrophoneScope legs(linphone_conference_get_core(conference), conference);
+  linphone_conference_set_microphone_muted(conference, muted ? TRUE : FALSE);
+  return (linphone_conference_get_microphone_muted(conference) != 0) == muted;
 }
 
 inline bool ConferenceHasRemote(LinphoneCore* core, const LinphoneConference* conference,
