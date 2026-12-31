@@ -1,17 +1,30 @@
 package dev.riaz.linphone_sdk_flutter_android;
 
+import android.os.Handler;
+
 import org.linphone.core.Account;
 import org.linphone.core.Address;
 import org.linphone.core.AudioDevice;
 import org.linphone.core.Call;
+import org.linphone.core.CallLog;
 import org.linphone.core.CallParams;
 import org.linphone.core.CallStats;
 import org.linphone.core.Conference;
 import org.linphone.core.ConferenceParams;
+import org.linphone.core.Config;
 import org.linphone.core.Core;
 import org.linphone.core.CoreListenerStub;
+import org.linphone.core.ErrorInfo;
+import org.linphone.core.GlobalState;
+import org.linphone.core.LogLevel;
+import org.linphone.core.LoggingService;
+import org.linphone.core.MediaDirection;
+import org.linphone.core.NatPolicy;
 import org.linphone.core.PayloadType;
+import org.linphone.core.Player;
+import org.linphone.core.PlayerListener;
 import org.linphone.core.Reason;
+import org.linphone.core.RegistrationState;
 
 import java.io.File;
 import java.io.IOException;
@@ -24,6 +37,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,9 +49,12 @@ public final class VerifyManagedSipEngine {
     private final List<Map<String, Object>> snapshots = new ArrayList<>();
     private final List<Call> members = new ArrayList<>();
     private final List<Call> stuck = new ArrayList<>();
-    private final LinphoneSipEngine engine = new LinphoneSipEngine(null, null,
-            (kind, state, id, uri, name, conference) -> {
+    private final Handler worker = new Handler();
+    private Map<String, Object> lastDetails;
+    private final LinphoneSipEngine engine = new LinphoneSipEngine(null, worker,
+            (kind, state, id, uri, name, conference, details) -> {
                 events.add(kind + ":" + state + ":" + id);
+                lastDetails = details;
                 if (conference != null) snapshots.add(conference);
             });
     private final FakeCall first = new FakeCall(11L, Call.State.StreamsRunning);
@@ -64,13 +81,42 @@ public final class VerifyManagedSipEngine {
     private int mixerStops;
     private String echoFilter = "MSSpeexEC";
     private boolean webRtcAvailable;
+    private boolean mixerMuted;
+    private boolean micEnabled = true;
+    private float micGain;
+    private String ring;
+    private String userAgent;
+    private String nat;
+    private final List<PayloadType> codecs = new ArrayList<>(List.of(
+            codec("opus", 48000, 2, true), codec("PCMU", 8000, 1, true), codec("G722", 8000, 1, false)));
+    private FakePlayer lastPlayer;
+    private boolean coreListening = true;
+    private boolean coreStopped;
+    private boolean logListening = true;
+    private int logLevels = LogLevel.Warning.toInt() | LogLevel.Error.toInt();
+    private int refreshes;
+    private ErrorInfo accountError;
+    private final LoggingService logs = proxy(LoggingService.class, (o, m, a) -> {
+        switch (m.getName()) {
+            case "getLogLevelMask": return logLevels;
+            case "removeListener": logListening = false; return null;
+            default: throw new AssertionError("Unexpected LoggingService: " + m);
+        }
+    });
     private final ConferenceParams conferenceParams = proxy(ConferenceParams.class, (o, m, a) -> {
         if ("setOneParticipantConferenceEnabled".equals(m.getName())) oneParticipantEnabled = (Boolean) a[0];
         return null;
     });
     private final Conference mixer = proxy(Conference.class, this::conference);
     private final Core core = proxy(Core.class, this::core);
-    private Account account = proxy(Account.class, (self, method, args) -> null);
+    private Account account = proxy(Account.class, (self, method, args) -> {
+        switch (method.getName()) {
+            case "getNativePointer": return 7L;
+            case "refreshRegister": refreshes++; return null;
+            case "getErrorInfo": return accountError;
+            default: return null;
+        }
+    });
 
     public static void main(String[] args) throws Exception {
         new VerifyManagedSipEngine().verify();
@@ -79,8 +125,9 @@ public final class VerifyManagedSipEngine {
 
     private void verify() throws Exception {
         field("core").set(engine, core);
-        String firstId = engine.getCalls().get(0).get("id");
-        String secondId = engine.getCalls().get(1).get("id");
+        field("loggingService").set(engine, logs);
+        String firstId = (String) engine.getCalls().get(0).get("id");
+        String secondId = (String) engine.getCalls().get(1).get("id");
         check(!firstId.equals(secondId) && firstId.equals(engine.getCalls().get(0).get("id")),
                 "stable call IDs");
         engine.sendDtmf(firstId, "#");
@@ -93,8 +140,12 @@ public final class VerifyManagedSipEngine {
         expectFailure("INVALID_ARGUMENT", () -> engine.createConference(List.of(firstId, firstId)));
 
         verifyConference(firstId, secondId);
-        verifyConferenceRecording(firstId, secondId);
         verifyConferenceStatistics(firstId, secondId);
+        verifyConferenceMicrophone(firstId, secondId);
+        verifyConferenceAudioSummary(firstId, secondId);
+        verifyCallDetails(firstId);
+        verifySettings();
+        verifyRingtoneAndPlayback();
 
         engine.setDoNotDisturb(true);
         check(ringingDisabled, "DND disables ringing only on managed Core");
@@ -126,13 +177,15 @@ public final class VerifyManagedSipEngine {
             Files.deleteIfExists(file);
             Files.deleteIfExists(folder);
         }
+        // Last, because it shuts the engine down.
+        verifyConferenceRecording(firstId, secondId);
     }
 
     private void verifyConference(String firstId, String secondId) throws Exception {
         CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
         String thirdId = null;
-        for (Map<String, String> info : engine.getCalls()) {
-            if ("Paused".equals(info.get("state")) && !secondId.equals(info.get("id"))) thirdId = info.get("id");
+        for (Map<String, Object> info : engine.getCalls()) {
+            if ("Paused".equals(info.get("state")) && !secondId.equals(info.get("id"))) thirdId = (String) info.get("id");
         }
         check(thirdId != null, "held third call");
         String addedId = thirdId;
@@ -339,7 +392,7 @@ public final class VerifyManagedSipEngine {
             check(mixerStops == stops && mixerPath != null, "membership changes do not interrupt");
 
             List<String> replayed = new ArrayList<>();
-            engine.replayState((kind, state, eventId, uri, name, conference) ->
+            engine.replayState((kind, state, eventId, uri, name, conference, details) ->
                     replayed.add(kind + ":" + state + ":" + eventId));
             check(replayed.contains("conferenceRecording:Started:" + id), "replayed recording");
 
@@ -348,7 +401,7 @@ public final class VerifyManagedSipEngine {
                     .equals("conferenceRecording:Stopped:" + id), "finalized mixed WAV");
             expectFailure("NO_RECORDING", () -> engine.stopConferenceRecording(id));
             replayed.clear();
-            engine.replayState((kind, state, eventId, uri, name, conference) -> replayed.add(kind));
+            engine.replayState((kind, state, eventId, uri, name, conference, details) -> replayed.add(kind));
             check(!replayed.contains("conferenceRecording"), "no replay after stop");
             Files.delete(file);
 
@@ -393,18 +446,17 @@ public final class VerifyManagedSipEngine {
             String last = engine.createConference(List.of(firstId, secondId));
             engine.startConferenceRecording(last, file.toString());
             before = events.size();
-            // The fixture has no Looper: close() finalizes first, then stops at the null Handler.
-            try {
-                engine.shutdown();
-                throw new AssertionError("Expected the missing Handler");
-            } catch (NullPointerException expected) {
-                // Nothing after finalization is under test here.
-            }
+            check(engine.getConferenceAudioSummary() != null, "summary before shutdown");
+            startFakePlayback(file);
+            engine.shutdown();
+            check(coreStopped && !coreListening && !logListening, "shutdown removes both SDK listeners");
+            check(!engine.isPlaybackActive() && engine.getConferenceAudioSummary() == null
+                    && worker.runDelayed() == 0, "shutdown ends playback, summary and sampling");
             check(events.get(before).equals("conferenceRecording:Stopped:" + last) && mixerPath == null
                     && events.stream().filter(("conferenceRecording:Stopped:" + last)::equals).count() == 1,
                     "shutdown finalizes once: " + events);
-            members.clear();
-            terminated(listener);
+            expectFailure("NOT_REGISTERED", engine::refreshRegistration);
+            expectFailure("NO_CALL", () -> engine.getCallStatistics(firstId));
         } finally {
             Files.deleteIfExists(file);
             Files.deleteIfExists(folder);
@@ -507,9 +559,361 @@ public final class VerifyManagedSipEngine {
 
     private static AudioDevice device(AudioDevice.Type type) {
         return proxy(AudioDevice.class, (o, m, a) -> {
-            if ("getType".equals(m.getName())) return type;
+            switch (m.getName()) {
+                case "getType": return type;
+                case "getId": return "dev-" + type.name();
+                case "getDeviceName": return "device";
+                case "hasCapability": return true;
+                default: break;
+            }
             throw new AssertionError("Unexpected AudioDevice: " + m);
         });
+    }
+
+    private void verifyConferenceMicrophone(String firstId, String secondId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        expectFailure("NO_CONFERENCE", () -> engine.setConferenceMicrophoneMuted("stale", true));
+        String id = engine.createConference(List.of(firstId, secondId));
+        check(Boolean.FALSE.equals(engine.getConference().get("microphoneMuted")), "microphone starts open");
+        mixerState = Conference.State.CreationPending;
+        expectFailure("INVALID_CONFERENCE_STATE", () -> engine.setConferenceMicrophoneMuted(id, true));
+        mixerState = Conference.State.Created;
+
+        int before = events.size();
+        engine.setConferenceMicrophoneMuted(id, true);
+        engine.setConferenceMicrophoneMuted(id, true);
+        check(mixerMuted && events.size() == before + 1
+                && Boolean.TRUE.equals(lastSnapshot().get("microphoneMuted")), "a change is reported once");
+        check(!first.muted && !second.muted, "no leg stays muted for a later standalone call");
+        engine.leaveConference(id);
+        engine.rejoinConference(id);
+        check(Boolean.TRUE.equals(engine.getConference().get("microphoneMuted")), "mute survives leave and rejoin");
+
+        // The Core switch and the gain both make the SDK mute the legs again.
+        engine.mute(true);
+        check(!micEnabled && !first.muted, "the Core switch does not mute a leg for good");
+        engine.setMicrophoneGain(3);
+        check(!micEnabled && mixerMuted && !first.muted && micGain == 3f, "gain keeps every mute");
+        engine.mute(false);
+        engine.endConference(id);
+        terminated(listener);
+        String next = engine.createConference(List.of(firstId, secondId));
+        check(Boolean.FALSE.equals(engine.getConference().get("microphoneMuted")), "a new conference is not muted");
+        engine.endConference(next);
+        terminated(listener);
+    }
+
+    private void verifyConferenceAudioSummary(String firstId, String secondId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        ConferenceAudioSummary.Faults log =
+                (ConferenceAudioSummary.Faults) field("audioFaults").get(engine);
+        log.onLogMessageWritten(null, "x", LogLevel.Warning, "Too much data in channel 1, 90 ms in excess dropped");
+        String id = engine.createConference(List.of(firstId, secondId));
+        Map<String, Object> summary = engine.getConferenceAudioSummary();
+        check(id.equals(summary.get("conferenceId")) && summary.get("legCount").equals(2)
+                && summary.get("mixerCuts").equals(0) && !summary.containsKey("worstLossPercent"),
+                "counts start with the conference: " + summary);
+
+        first.stats = leg(2f, 40f, 0.1f);
+        second.stats = leg(5f, 60f, 0f);
+        check(worker.runDelayed() == 1, "one sampling task");
+        first.stats = leg(1f, 90f, 0.05f);
+        second.stats = null;
+        check(worker.runDelayed() == 1, "sampling repeats");
+        // The texts of audiomixer.c, jitterctl.c and msticker.c in the pinned SDK.
+        log.onLogMessageWritten(null, "x", LogLevel.Warning, "Too much data in channel 2, 480 ms in excess dropped");
+        log.onLogMessageWritten(null, "x", LogLevel.Warning, "Too much data in channel 12, 20 ms in excess dropped");
+        log.onLogMessageWritten(null, "x", LogLevel.Error,
+                "Jitter buffer stays unconverged for one second, reset it.");
+        log.onLogMessageWritten(null, "x", LogLevel.Warning, "Audio MSTicker: We are late of 130 miliseconds.");
+        log.onLogMessageWritten(null, "x", LogLevel.Warning, "Audio MSTicker: We are late of 70 miliseconds.");
+        for (String other : new String[]{"Too much data in channel 1, many", "We are late of ", "", "text 99"}) {
+            log.onLogMessageWritten(null, "x", LogLevel.Warning, other);
+        }
+        log.onLogMessageWritten(null, "x", LogLevel.Message, "Too much data in channel 1, 5 ms");
+        log.onLogMessageWritten(null, null, LogLevel.Error, null);
+        engine.removeConferenceCall(id, secondId);
+        engine.endConference(id);
+        listener.onConferenceStateChanged(core, mixer, Conference.State.TerminationPending);
+        summary = engine.getConferenceAudioSummary();
+        log.onLogMessageWritten(null, "x", LogLevel.Warning, "Too much data in channel 2, 10 ms in excess dropped");
+        terminated(listener);
+        Thread.sleep(2);
+        check(summary.equals(engine.getConferenceAudioSummary()), "the summary is frozen at the end");
+        Map<String, Object> expected = new HashMap<>(Map.of("conferenceId", id, "legCount", 2,
+                "worstLossPercent", 5.0, "worstLatePercent", 0.0, "worstRemoteLossPercent", 4.0,
+                "worstRoundTripMs", 100.0, "worstJitterBufferMs", 90.0));
+        expected.putAll(Map.of("mixerCuts", 2, "mixerCutMs", 500L, "jitterBufferResets", 1,
+                "worstTickerDelayMs", 130, "durationMs", summary.get("durationMs")));
+        check(expected.equals(summary), "summary: " + summary);
+        check(worker.runDelayed() == 1 && worker.runDelayed() == 0, "sampling stops with the conference");
+
+        rejectedAdd = second.call;
+        expectFailure("SDK_REJECTED", () -> engine.createConference(List.of(firstId, secondId)));
+        terminated(listener);
+        rejectedAdd = null;
+        check(id.equals(engine.getConferenceAudioSummary().get("conferenceId")), "a failed creation is not reported");
+
+        // The app can hide the messages; then their counts are unknown, not zero.
+        first.stats = null;
+        String hidden = engine.createConference(List.of(firstId, secondId));
+        check(engine.getConferenceAudioSummary().containsKey("mixerCuts"), "readable log");
+        logLevels = LogLevel.Error.toInt();
+        worker.runDelayed();
+        logLevels |= LogLevel.Warning.toInt();
+        summary = engine.getConferenceAudioSummary();
+        for (String key : new String[]{"mixerCuts", "mixerCutMs", "jitterBufferResets", "worstTickerDelayMs"}) {
+            check(!summary.containsKey(key), key + " is left out");
+        }
+        engine.endConference(hidden);
+        terminated(listener);
+        worker.runDelayed();
+    }
+
+    private static CallStats leg(float loss, float jitterBuffer, float roundTrip) {
+        return stats(Map.ofEntries(Map.entry("getRtpPacketSent", 0L), Map.entry("getRtpPacketRecv", 9L),
+                Map.entry("getRtpCumPacketLoss", 0), Map.entry("getLatePacketsCumulativeNumber", 0L),
+                Map.entry("getLocalLossRate", loss), Map.entry("getLocalLateRate", 0f),
+                Map.entry("getReceiverLossRate", 4f), Map.entry("getRoundTripDelay", roundTrip),
+                Map.entry("getJitterBufferSizeMs", jitterBuffer), Map.entry("getDownloadBandwidth", 0f)));
+    }
+
+    private void verifyCallDetails(String firstId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        first.state = Call.State.StreamsRunning;
+        check(detailsOf(firstId).equals(Map.of("inputDeviceId", "dev-Microphone",
+                "outputDeviceId", "dev-Speaker")), "no negotiated media: " + detailsOf(firstId));
+        first.remoteDirection = MediaDirection.SendRecv;
+        check(Boolean.FALSE.equals(detailsOf(firstId).get("remoteHeld")), "running");
+        for (MediaDirection held : new MediaDirection[]{MediaDirection.SendOnly, MediaDirection.Inactive}) {
+            first.remoteDirection = held;
+            check(Boolean.TRUE.equals(detailsOf(firstId).get("remoteHeld")), "remote " + held);
+        }
+        first.remoteDirection = MediaDirection.RecvOnly;
+        first.state = Call.State.Paused;
+        check(Boolean.FALSE.equals(detailsOf(firstId).get("remoteHeld")), "a local hold is not a remote hold");
+        first.state = Call.State.PausedByRemote;
+        check(Boolean.TRUE.equals(detailsOf(firstId).get("remoteHeld")), "PausedByRemote");
+        incoming.remoteDirection = MediaDirection.SendOnly;
+        for (Map<String, Object> info : engine.getCalls()) {
+            if ("IncomingReceived".equals(info.get("state"))) {
+                check(!((Map<?, ?>) info.get("details")).containsKey("remoteHeld"), "an offer is not negotiated");
+            }
+        }
+        first.state = Call.State.StreamsRunning;
+        first.remoteDirection = MediaDirection.SendRecv;
+
+        first.transfer = Call.State.OutgoingProgress;
+        listener.onTransferStateChanged(core, first.call, Call.State.OutgoingProgress);
+        check(lastEvent().equals("call:StreamsRunning:" + firstId)
+                && "OutgoingProgress".equals(lastDetails.get("transferState")), "transfer event");
+        first.transfer = Call.State.Idle;
+
+        int before = events.size();
+        @SuppressWarnings("unchecked")
+        Set<Long> hidden = (Set<Long>) field("dndCalls").get(engine);
+        hidden.add(incoming.pointer);
+        listener.onAudioDeviceChanged(core, device(AudioDevice.Type.Speaker));
+        check(events.size() == before + 3, "a device change reports each visible live call");
+        listener.onTransferStateChanged(core, incoming.call, Call.State.Connected);
+        check(events.size() == before + 3, "a do-not-disturb call stays hidden");
+        hidden.clear();
+        listener.onAudioDevicesListUpdated(core);
+        check(lastEvent().equals("audioDevices:Changed:null"), "device list event");
+        check("Speaker".equals(engine.getAudioDevices().get(0).get("type")), "device type");
+
+        // The fake fails when the phrase or the warnings are read.
+        first.error = error(603, Reason.Declined, 30);
+        first.state = Call.State.End;
+        listener.onCallStateChanged(core, first.call, Call.State.End, "private text");
+        check(lastDetails.equals(Map.of("outcome", "DeclinedElsewhere", "result", Map.of("sipCode", 603,
+                "reason", "Declined", "retryAfterSeconds", 30))), "result: " + lastDetails);
+        first.error = error(0, Reason.None, 0);
+        listener.onCallStateChanged(core, first.call, Call.State.Error, "");
+        check(!lastDetails.containsKey("result"), "an empty result is left out");
+        first.error = null;
+        first.state = Call.State.StreamsRunning;
+
+        field("account").set(engine, account);
+        accountError = error(503, Reason.ServerTimeout, 0);
+        listener.onAccountRegistrationStateChanged(core, account, RegistrationState.Failed, "private text");
+        check(lastEvent().equals("registration:Failed:null") && lastDetails.equals(
+                Map.of("sipCode", 503, "reason", "ServerTimeout")), "registration result");
+        engine.refreshRegistration();
+        check(refreshes == 1, "refresh");
+        field("account").set(engine, null);
+        expectFailure("NOT_REGISTERED", engine::refreshRegistration);
+
+        check(firstId.equals(engine.getCallStatistics(firstId).get("callId")), "standalone statistics");
+        expectFailure("NO_CALL", () -> engine.getCallStatistics("stale"));
+        String incomingId = null;
+        for (Map<String, Object> info : engine.getCalls()) {
+            if ("IncomingReceived".equals(info.get("state"))) incomingId = (String) info.get("id");
+        }
+        String ringingId = incomingId;
+        expectFailure("INVALID_ARGUMENT", () -> engine.rejectCall(ringingId, "later"));
+        check(incoming.reason == null, "an unknown reason rejects nothing");
+        engine.rejectCall(ringingId, "busy");
+        check(incoming.reason == Reason.Busy, "busy");
+        incoming.state = Call.State.IncomingReceived;
+        engine.rejectCall(ringingId, null);
+        check(incoming.reason == Reason.Declined, "declined is the default");
+        incoming.state = Call.State.IncomingReceived;
+        incoming.reason = null;
+    }
+
+    private Map<?, ?> detailsOf(String id) {
+        for (Map<String, Object> info : engine.getCalls()) {
+            if (id.equals(info.get("id"))) return (Map<?, ?>) info.get("details");
+        }
+        throw new AssertionError("No call " + id);
+    }
+
+    private static ErrorInfo error(int code, Reason reason, int retryAfter) {
+        return proxy(ErrorInfo.class, (o, m, a) -> {
+            switch (m.getName()) {
+                case "getProtocolCode": return code;
+                case "getReason": return reason;
+                case "getRetryAfter": return retryAfter;
+                default: throw new AssertionError("Unexpected ErrorInfo: " + m);
+            }
+        });
+    }
+
+    private void verifySettings() throws Exception {
+        Map<String, String> config = new HashMap<>();
+        Method configure = LinphoneSipEngine.class.getDeclaredMethod("configureMedia", Config.class);
+        configure.setAccessible(true);
+        configure.invoke(null, proxy(Config.class, (o, m, a) -> config.put(a[0] + "/" + a[1], (String) a[2])));
+        check("basic".equals(config.get("rtp/jitter_buffer_algorithm"))
+                && "local".equals(config.get("misc/conference_type")), "Core configuration");
+
+        for (String capability : new String[]{"callDetails", "callStatistics", "audioCodecs", "natPolicy",
+                "microphoneGain", "ringtone", "conferenceMicrophone", "conferenceAudioSummary", "playback",
+                "userAgent", "registrationRefresh"}) {
+            check(engine.getManagedCapabilities().contains(capability), capability);
+        }
+        check(!engine.getManagedCapabilities().contains("ringerDevice"), "a phone picks its ringer");
+        expectFailure("UNSUPPORTED", engine::setRingerDevice);
+
+        check(engine.getAudioCodecs().get(0).equals(Map.of("id", "opus/48000/2", "name", "opus",
+                "clockRateHz", 48000, "channels", 2, "enabled", true)), "codec row");
+        String before = codecOrder();
+        for (List<String> invalid : List.of(List.<String>of(), List.of("PCMU/8000/1", "PCMU/8000/1"),
+                List.of("PCMU/8000/1", "none/1/1"))) {
+            expectFailure("INVALID_ARGUMENT", () -> engine.setAudioCodecs(invalid));
+        }
+        check(before.equals(codecOrder()), "an invalid list changes nothing");
+        engine.setAudioCodecs(List.of("G722/8000/1", "opus/48000/2"));
+        check("G722+opus+PCMU-".equals(codecOrder()), "codec order: " + codecOrder());
+
+        engine.setNatPolicy("stun.example.test:3478", true);
+        check("ICE=true STUN=true TURN=false UPnP=false stun.example.test:3478".equals(nat), nat);
+        engine.setNatPolicy(null, false);
+        check("ICE=false STUN=false TURN=false UPnP=false null".equals(nat), nat);
+        expectFailure("INVALID_ARGUMENT", () -> engine.setNatPolicy("stun host", true));
+
+        engine.setMicrophoneGain(-1.5);
+        check(micGain == -1.5f, "gain");
+        for (double invalid : new double[]{Double.NaN, Double.POSITIVE_INFINITY, 1e300}) {
+            expectFailure("INVALID_ARGUMENT", () -> engine.setMicrophoneGain(invalid));
+        }
+
+        engine.setUserAgent("LabPhone", "1.0+2");
+        check("LabPhone/1.0+2".equals(userAgent), "user agent");
+        for (String invalid : new String[]{"", "a b", "a\r\nX: 1", "a\u00a0b", "\u0000"}) {
+            expectFailure("INVALID_ARGUMENT", () -> engine.setUserAgent("LabPhone", invalid));
+            expectFailure("INVALID_ARGUMENT", () -> engine.setUserAgent(invalid, "1"));
+        }
+        check("LabPhone/1.0+2".equals(userAgent), "an invalid user agent changes nothing");
+    }
+
+    private String codecOrder() {
+        StringBuilder order = new StringBuilder();
+        for (Map<String, Object> codec : engine.getAudioCodecs()) {
+            order.append(codec.get("name")).append(Boolean.TRUE.equals(codec.get("enabled")) ? '+' : '-');
+        }
+        return order.toString();
+    }
+
+    private void verifyRingtoneAndPlayback() throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        Path folder = Files.createTempDirectory("linphone-play-");
+        Path file = folder.resolve("a.WAV");
+        try {
+            writeWav(file.toString());
+            String path = file.toString();
+            for (String invalid : new String[]{"a.WAV", "wav", folder.toString(), path + ".wav"}) {
+                expectFailure("INVALID_RINGTONE", () -> engine.setRingtone(invalid));
+                expectFailure("PLAYBACK_FILE_ERROR", () -> engine.startPlayback(invalid, 0, null));
+            }
+            engine.setDoNotDisturb(true);
+            engine.setRingtone(path);
+            engine.setRingtone(path);
+            check(path.equals(ring) && ringingDisabled, "a ringtone does not end do-not-disturb");
+            engine.setDoNotDisturb(false);
+            check(path.equals(ring) && !ringingDisabled, "the newest ringtone rings again");
+            engine.setRingtone(null);
+            check(ring == null, "system ringtone again");
+
+            expectFailure("CALL_ACTIVE", () -> engine.startPlayback(path, 0, null));
+            check(lastPlayer == null, "no player during a call");
+            Call.State[] states = {first.state, second.state, incoming.state, third.state};
+            for (FakeCall call : new FakeCall[]{first, second, incoming, third}) call.state = Call.State.End;
+            expectFailure("INVALID_ARGUMENT", () -> engine.startPlayback(path, 50, 50L));
+            expectFailure("INVALID_ARGUMENT", () -> engine.startPlayback(path, -1, null));
+            expectFailure("INVALID_ARGUMENT", () -> engine.startPlayback(path, 1000, null));
+            check(lastPlayer.closed && !engine.isPlaybackActive(), "a refused player is closed");
+
+            engine.startPlayback(path, 130, 500L);
+            FakePlayer playing = lastPlayer;
+            check(playing.position == 120 && playing.started && engine.isPlaybackActive(), "whole samples");
+            expectFailure("INVALID_ARGUMENT", () -> engine.startPlayback(path, 5000, null));
+            check(engine.isPlaybackActive() && !playing.closed, "a refused start keeps the current file");
+            playing.position = 490;
+            check(worker.runDelayed() == 1 && engine.isPlaybackActive(), "not yet at the end");
+            playing.position = 500;
+            check(worker.runDelayed() == 1 && !engine.isPlaybackActive() && playing.closed, "stops at the end");
+
+            engine.startPlayback(path, 0, 99999L);
+            playing = lastPlayer;
+            check(worker.runDelayed() == 0, "the file ends first");
+            PlayerListener oldListener = playing.listener;
+            engine.startPlayback(path, 0, null);
+            check(playing.closed && playing.listener == null && lastPlayer != playing, "a second start replaces");
+            oldListener.onEofReached(playing.player);
+            worker.runPosted();
+            check(engine.isPlaybackActive(), "a late end of the old file is ignored");
+            lastPlayer.listener.onEofReached(lastPlayer.player);
+            check(!lastPlayer.closed, "never closed inside its own callback");
+            worker.runPosted();
+            check(lastPlayer.closed && !engine.isPlaybackActive(), "end of the file");
+            engine.stopPlayback();
+
+            startFakePlayback(file);
+            engine.setDoNotDisturb(true);
+            listener.onCallCreated(core, incoming.call);
+            check(engine.isPlaybackActive(), "a do-not-disturb call is not noticed");
+            listener.onCallCreated(core, first.call);
+            check(!engine.isPlaybackActive(), "an outgoing call stops playback");
+            engine.setDoNotDisturb(false);
+            startFakePlayback(file);
+            listener.onCallCreated(core, incoming.call);
+            check(!engine.isPlaybackActive(), "an incoming call stops playback");
+
+            first.state = states[0];
+            second.state = states[1];
+            incoming.state = states[2];
+            third.state = states[3];
+        } finally {
+            Files.deleteIfExists(file);
+            Files.deleteIfExists(folder);
+        }
+    }
+
+    /** Starts below the file and call checks, which other cases cover. */
+    private void startFakePlayback(Path file) throws ReflectiveOperationException {
+        ((ManagedPlayback) field("playback").get(engine)).start(core, file.toString(), 0, null);
     }
 
     private String lastEvent() {
@@ -553,6 +957,12 @@ public final class VerifyManagedSipEngine {
                 check("MSSpeexEC".equals(echoFilter), "Speex is selected outside mixer joins");
                 return mixerState;
             case "isIn": return joined;
+            case "getMicrophoneMuted": return mixerMuted;
+            case "setMicrophoneMuted":
+                // Liblinphone also mutes every leg.
+                mixerMuted = (Boolean) a[0];
+                for (FakeCall leg : legs()) leg.muted = mixerMuted;
+                return null;
             case "getInputAudioDevice": return joined ? device(AudioDevice.Type.Microphone) : null;
             case "getOutputAudioDevice": return joined ? device(AudioDevice.Type.Speaker) : null;
             case "enter":
@@ -612,11 +1022,105 @@ public final class VerifyManagedSipEngine {
                 created++;
                 members.clear();
                 joined = false;
+                mixerMuted = false;
                 mixerState = Conference.State.Created;
                 return mixer;
+            case "isMicEnabled": return micEnabled;
+            case "setMicEnabled":
+                micEnabled = (Boolean) a[0];
+                for (FakeCall leg : legs()) leg.muted = mixerMuted;
+                return null;
+            case "setMicGainDb": micGain = (Float) a[0]; return null;
+            case "getRing": return ring;
+            case "setRing": ring = (String) a[0]; return null;
+            case "setUserAgent": userAgent = a[0] + "/" + a[1]; return null;
+            case "createNatPolicy": return natPolicy(new HashMap<>());
+            case "setNatPolicy": nat = a[0].toString(); return null;
+            case "getAudioPayloadTypes": return codecs.toArray(new PayloadType[0]);
+            case "setAudioPayloadTypes": {
+                List<PayloadType> rest = new ArrayList<>(codecs);
+                List<PayloadType> chosen = Arrays.asList((PayloadType[]) a[0]);
+                rest.removeAll(chosen);
+                codecs.clear();
+                codecs.addAll(chosen);
+                codecs.addAll(rest);
+                return null;
+            }
+            case "getDefaultOutputAudioDevice": return device(AudioDevice.Type.Speaker);
+            case "getExtendedAudioDevices": return new AudioDevice[]{device(AudioDevice.Type.Speaker)};
+            case "createLocalPlayer":
+                check("dev-Speaker".equals(a[0]), "playback uses the selected speaker");
+                lastPlayer = new FakePlayer();
+                return lastPlayer.player;
+            case "removeListener": coreListening = false; return null;
+            case "getGlobalState": return coreStopped ? GlobalState.Off : GlobalState.On;
+            case "stop":
+                check(logListening, "the log listener outlives the media threads");
+                coreStopped = true;
+                return null;
             case "disableCallRinging": ringingDisabled = (Boolean) a[0]; return null;
             default: throw new AssertionError("Unexpected Core: " + m);
         }
+    }
+
+    private List<FakeCall> legs() {
+        List<FakeCall> legs = new ArrayList<>();
+        for (FakeCall call : new FakeCall[]{first, second, incoming, third}) {
+            if (members.contains(call.call)) legs.add(call);
+        }
+        return legs;
+    }
+
+    private static NatPolicy natPolicy(Map<String, Object> set) {
+        return proxy(NatPolicy.class, (o, m, a) -> {
+            if ("toString".equals(m.getName())) {
+                return "ICE=" + set.get("setIceEnabled") + " STUN=" + set.get("setStunEnabled")
+                        + " TURN=" + set.get("setTurnEnabled") + " UPnP=" + set.get("setUpnpEnabled")
+                        + " " + set.get("setStunServer");
+            }
+            if (!m.getName().startsWith("set")) throw new AssertionError("Unexpected NatPolicy: " + m);
+            set.put(m.getName(), a[0]);
+            return null;
+        });
+    }
+
+    private static PayloadType codec(String name, int rate, int channels, boolean initial) {
+        boolean[] enabled = {initial};
+        return proxy(PayloadType.class, (o, m, a) -> {
+            switch (m.getName()) {
+                case "getMimeType": return name;
+                case "getClockRate": return rate;
+                case "getChannels": return channels;
+                case "enabled": return enabled[0];
+                case "enable": enabled[0] = (Boolean) a[0]; return 0;
+                case "equals": return o == a[0];
+                case "hashCode": return name.hashCode();
+                default: throw new AssertionError("Unexpected PayloadType: " + m);
+            }
+        });
+    }
+
+    private static final class FakePlayer {
+        PlayerListener listener;
+        boolean started;
+        boolean closed;
+        int position;
+        final Player player = proxy(Player.class, (o, m, a) -> {
+            switch (m.getName()) {
+                case "open": return 0;
+                case "getDuration": return 1000;
+                case "getCurrentPosition": return position;
+                case "seek": position = (Integer) a[0]; return 0;
+                case "start": started = true; return 0;
+                case "close": closed = true; return null;
+                case "addListener": listener = (PlayerListener) a[0]; return null;
+                case "removeListener":
+                    check(listener == a[0], "the added listener");
+                    listener = null;
+                    return null;
+                default: throw new AssertionError("Unexpected Player: " + m);
+            }
+        });
     }
 
     private static PayloadType payload(String codec) {
@@ -639,10 +1143,16 @@ public final class VerifyManagedSipEngine {
         boolean recording;
         String codec;
         CallStats stats;
+        boolean muted;
+        MediaDirection remoteDirection;
+        Call.State transfer = Call.State.Idle;
+        ErrorInfo error;
         final CallParams params = proxy(CallParams.class, (o, m, a) -> {
             if ("getRecordFile".equals(m.getName())) return recordPath;
             if ("isRecording".equals(m.getName())) return recording;
             if ("getUsedAudioPayloadType".equals(m.getName())) return payload(codec);
+            if ("isAudioEnabled".equals(m.getName())) return true;
+            if ("getAudioDirection".equals(m.getName())) return remoteDirection;
             throw new AssertionError("Unexpected CallParams: " + m);
         });
         final Call call = proxy(Call.class, (o, m, a) -> invoke(o, m, a));
@@ -658,6 +1168,17 @@ public final class VerifyManagedSipEngine {
                 case "getRemoteAddress": return remote;
                 case "getConference": return members.contains(call) ? mixer : null;
                 case "getAudioStats": return stats;
+                case "getMicrophoneMuted": return muted;
+                case "setMicrophoneMuted": muted = (Boolean) a[0]; return null;
+                case "getRemoteParams": return remoteDirection == null ? null : params;
+                case "getTransferState": return transfer;
+                case "getErrorInfo": return error;
+                case "getCallLog": return proxy(CallLog.class, (p, method, args) -> {
+                    if ("getStatus".equals(method.getName())) return Call.Status.DeclinedElsewhere;
+                    throw new AssertionError("Unexpected CallLog: " + method);
+                });
+                case "getInputAudioDevice": return device(AudioDevice.Type.Microphone);
+                case "getOutputAudioDevice": return device(AudioDevice.Type.Speaker);
                 case "getCurrentParams":
                 case "getParams": return params;
                 case "pause": state = Call.State.Paused; return 0;

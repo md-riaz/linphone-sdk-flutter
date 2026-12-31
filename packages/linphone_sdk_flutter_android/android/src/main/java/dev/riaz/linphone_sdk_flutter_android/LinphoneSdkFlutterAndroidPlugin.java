@@ -51,8 +51,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
         Handler attachedWorker = new Handler(thread.getLooper());
         worker = attachedWorker;
         engine = new LinphoneSipEngine(context, attachedWorker,
-                (kind, state, id, uri, name, conference) ->
-                        queueEvent(attachedWorker, kind, state, id, uri, name, conference));
+                (kind, state, id, uri, name, conference, details) ->
+                        queueEvent(attachedWorker, kind, state, id, uri, name, conference, details));
         publicSdk = new AndroidPublicSdkChannel(context, binding.getBinaryMessenger(),
                 attachedWorker, main, this::completePublicPermissionRequest);
         methods = new MethodChannel(binding.getBinaryMessenger(), METHODS);
@@ -138,8 +138,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
             if (generation != listenerGeneration) return;
             try {
                 attachedEngine.replayState(
-                        (kind, state, id, uri, name, conference) -> main.post(
-                                () -> publish(generation, kind, state, id, uri, name, conference)));
+                        (kind, state, id, uri, name, conference, details) -> main.post(
+                                () -> publish(generation, kind, state, id, uri, name, conference, details)));
             } catch (RuntimeException | LinkageError failure) {
                 main.post(() -> {
                     if (generation == listenerGeneration && sink != null) {
@@ -157,18 +157,18 @@ public final class LinphoneSdkFlutterAndroidPlugin
 
     private void queueEvent(Handler origin, String kind, String state, String id,
                             String remoteUri, String remoteDisplayName,
-                            Map<String, Object> conference) {
+                            Map<String, Object> conference, Map<String, Object> details) {
         long generation = listenerGeneration;
         main.post(() -> {
             if (worker == origin) {
-                publish(generation, kind, state, id, remoteUri, remoteDisplayName, conference);
+                publish(generation, kind, state, id, remoteUri, remoteDisplayName, conference, details);
             }
         });
     }
 
     private void publish(long generation, String kind, String state, String id,
                          String remoteUri, String remoteDisplayName,
-                         Map<String, Object> conference) {
+                         Map<String, Object> conference, Map<String, Object> details) {
         if (sink == null || generation != listenerGeneration) return;
         Map<String, Object> event = new HashMap<>();
         boolean conferenceRecording = "conferenceRecording".equals(kind);
@@ -180,6 +180,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
         if (remoteUri != null) event.put("remoteUri", remoteUri);
         if (remoteDisplayName != null) event.put("remoteDisplayName", remoteDisplayName);
         if (conference != null) event.put("conference", conference);
+        if (details != null) event.put("registration".equals(kind) ? "result" : "details", details);
         sink.success(event);
     }
 
@@ -231,11 +232,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     dispatch(result, attachedEngine::hangUp);
                     break;
                 case "mute": {
-                    Object muted = readArgument(method, "muted");
-                    if (!(muted instanceof Boolean)) {
-                        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "muted must be a boolean.");
-                    }
-                    dispatch(result, () -> attachedEngine.mute((Boolean) muted));
+                    boolean muted = requiredBoolean(method, "muted");
+                    dispatch(result, () -> attachedEngine.mute(muted));
                     break;
                 }
                 case "getManagedCapabilities":
@@ -258,7 +256,12 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     dispatch(result, () -> attachedEngine.answerCall(id, filePath));
                     break;
                 }
-                case "rejectCall":
+                case "rejectCall": {
+                    String id = requiredString(method, "callId", true);
+                    String reason = optionalString(method, "reason");
+                    dispatch(result, () -> attachedEngine.rejectCall(id, reason));
+                    break;
+                }
                 case "hangUpCall":
                 case "holdCall":
                 case "resumeCall":
@@ -266,7 +269,6 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     String id = requiredString(method, "callId", true);
                     dispatch(result, () -> {
                         switch (method.method) {
-                            case "rejectCall": attachedEngine.rejectCall(id); break;
                             case "hangUpCall": attachedEngine.hangUpCall(id); break;
                             case "holdCall": attachedEngine.holdCall(id); break;
                             case "resumeCall": attachedEngine.resumeCall(id); break;
@@ -295,11 +297,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     break;
                 }
                 case "setDoNotDisturb": {
-                    Object enabled = readArgument(method, "enabled");
-                    if (!(enabled instanceof Boolean)) {
-                        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "enabled must be a boolean.");
-                    }
-                    dispatch(result, () -> attachedEngine.setDoNotDisturb((Boolean) enabled));
+                    boolean enabled = requiredBoolean(method, "enabled");
+                    dispatch(result, () -> attachedEngine.setDoNotDisturb(enabled));
                     break;
                 }
                 case "startRecording": {
@@ -325,7 +324,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     break;
                 }
                 case "createConference": {
-                    List<String> ids = requiredStringList(method, "callIds");
+                    List<String> ids = requiredStringList(method, "callIds", 8);
                     dispatchValue(result, () -> attachedEngine.createConference(ids));
                     break;
                 }
@@ -369,6 +368,73 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     dispatch(result, () -> attachedEngine.setAudioDevices(inputId, outputId));
                     break;
                 }
+                case "getCallStatistics": {
+                    String id = requiredString(method, "callId", true);
+                    dispatchValue(result, () -> attachedEngine.getCallStatistics(id));
+                    break;
+                }
+                case "getAudioCodecs":
+                    dispatchValue(result, attachedEngine::getAudioCodecs);
+                    break;
+                case "setAudioCodecs": {
+                    List<String> ids = requiredStringList(method, "codecIds", 256);
+                    dispatch(result, () -> attachedEngine.setAudioCodecs(ids));
+                    break;
+                }
+                case "setNatPolicy": {
+                    String stunServer = optionalString(method, "stunServer");
+                    boolean iceEnabled = requiredBoolean(method, "iceEnabled");
+                    dispatch(result, () -> attachedEngine.setNatPolicy(stunServer, iceEnabled));
+                    break;
+                }
+                case "setMicrophoneGain": {
+                    Object decibels = readArgument(method, "decibels");
+                    if (!(decibels instanceof Number)) {
+                        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "decibels must be a number.");
+                    }
+                    dispatch(result, () -> attachedEngine.setMicrophoneGain(((Number) decibels).doubleValue()));
+                    break;
+                }
+                case "setRingtone": {
+                    String filePath = optionalString(method, "filePath");
+                    dispatch(result, () -> attachedEngine.setRingtone(filePath));
+                    break;
+                }
+                case "setRingerDevice":
+                    dispatch(result, attachedEngine::setRingerDevice);
+                    break;
+                case "setConferenceMicrophoneMuted": {
+                    String conferenceId = requiredString(method, "conferenceId", true);
+                    boolean muted = requiredBoolean(method, "muted");
+                    dispatch(result, () -> attachedEngine.setConferenceMicrophoneMuted(conferenceId, muted));
+                    break;
+                }
+                case "getConferenceAudioSummary":
+                    dispatchValue(result, attachedEngine::getConferenceAudioSummary);
+                    break;
+                case "startPlayback": {
+                    String filePath = requiredString(method, "filePath", false);
+                    Long startMs = optionalInteger(method, "startMs");
+                    Long endMs = optionalInteger(method, "endMs");
+                    dispatch(result, () -> attachedEngine.startPlayback(
+                            filePath, startMs == null ? 0L : startMs, endMs));
+                    break;
+                }
+                case "stopPlayback":
+                    dispatch(result, attachedEngine::stopPlayback);
+                    break;
+                case "isPlaybackActive":
+                    dispatchValue(result, attachedEngine::isPlaybackActive);
+                    break;
+                case "setUserAgent": {
+                    String name = requiredString(method, "name", false);
+                    String version = requiredString(method, "version", false);
+                    dispatch(result, () -> attachedEngine.setUserAgent(name, version));
+                    break;
+                }
+                case "refreshRegistration":
+                    dispatch(result, attachedEngine::refreshRegistration);
+                    break;
                 case "shutdown":
                     dispatch(result, attachedEngine::shutdown);
                     break;
@@ -467,10 +533,24 @@ public final class LinphoneSdkFlutterAndroidPlugin
         throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Invalid " + name + ".");
     }
 
-    private static List<String> requiredStringList(MethodCall method, String name) {
+    private static boolean requiredBoolean(MethodCall method, String name) {
         Object argument = readArgument(method, name);
-        if (!(argument instanceof List) || ((List<?>) argument).size() > 8) {
-            throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Choose up to eight call IDs.");
+        if (argument instanceof Boolean) return (Boolean) argument;
+        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", name + " must be a boolean.");
+    }
+
+    // Dart integers arrive as Integer or Long, depending on their size.
+    private static Long optionalInteger(MethodCall method, String name) {
+        Object argument = readArgument(method, name);
+        if (argument == null) return null;
+        if (argument instanceof Integer || argument instanceof Long) return ((Number) argument).longValue();
+        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", name + " must be an integer.");
+    }
+
+    private static List<String> requiredStringList(MethodCall method, String name, int limit) {
+        Object argument = readArgument(method, name);
+        if (!(argument instanceof List) || ((List<?>) argument).size() > limit) {
+            throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Choose up to " + limit + " IDs.");
         }
         List<String> result = new ArrayList<>();
         for (Object item : (List<?>) argument) {
