@@ -35,6 +35,16 @@ class SettingsPage extends StatelessWidget {
         _Section(
           title: 'Calls',
           children: [
+            if (controller.supports(SipCapability.foregroundService))
+              SwitchListTile(
+                secondary: const Icon(Icons.notifications_active_outlined),
+                title: const Text('Keep running in the background'),
+                subtitle: const Text(
+                  'Receive calls while the app is closed, with a notification',
+                ),
+                value: controller.keepRunning,
+                onChanged: controller.busy ? null : controller.setKeepRunning,
+              ),
             if (controller.supports(SipCapability.doNotDisturb))
               SwitchListTile(
                 secondary: const Icon(Icons.do_not_disturb_on_outlined),

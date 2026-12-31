@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Override any of these in the app by declaring a string with the same name. -->
+<resources>
+    <string name="linphone_sdk_flutter_service_channel">Background calling</string>
+    <string name="linphone_sdk_flutter_incoming_channel">Incoming calls</string>
+    <string name="linphone_sdk_flutter_service_title">Calling is active</string>
+    <string name="linphone_sdk_flutter_service_text">Running in the background</string>
+    <string name="linphone_sdk_flutter_incoming_title">Incoming call</string>
+    <string name="linphone_sdk_flutter_active_title">Call in progress</string>
+    <string name="linphone_sdk_flutter_unknown_caller">Unknown caller</string>
+    <string name="linphone_sdk_flutter_answer">Answer</string>
+    <string name="linphone_sdk_flutter_decline">Decline</string>
+    <string name="linphone_sdk_flutter_hang_up">Hang up</string>
+</resources>

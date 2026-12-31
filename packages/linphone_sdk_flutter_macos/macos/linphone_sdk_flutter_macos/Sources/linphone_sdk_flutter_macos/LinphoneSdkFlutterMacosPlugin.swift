@@ -336,21 +336,32 @@ private final class SipEngine {
             forget(entry, from: core)
             onEvent?(event)
         default:
-            // Keep AuthInfo available for a registrar's challenge to the unregister request.
-            guard let params = entry.account.params?.clone() else {
+            guard stopRegistering(entry) else {
                 throw SipFailure("SDK_ERROR", "Unable to prepare SIP unregistration.")
             }
             entry.removing = true
             entry.removalDeadline = Self.deadline(afterSeconds: 5)
             accounts.keepDefault(core)
-            params.registerEnabled = false
-            entry.account.params = params
         }
     }
 
+    // SDK 5.5.49 sends nothing while a REGISTER is unanswered and does not try again,
+    // so until the state is Ok this leaves the account as it is, to be called again.
+    // The account stays in the Core, with its AuthInfo for the registrar's challenge.
+    private func stopRegistering(_ entry: ManagedAccount) -> Bool {
+        guard entry.account.state == .Ok, entry.account.params?.registerEnabled == true else {
+            return true
+        }
+        guard let params = entry.account.params?.clone() else { return false }
+        params.registerEnabled = false
+        entry.account.params = params
+        return true
+    }
+
     private func forget(_ entry: ManagedAccount, from core: Core) {
-        core.removeAccount(account: entry.account)
+        // Unlisted first: the SDK reports another state while it removes the account.
         accounts.forget(entry, from: core)
+        core.removeAccount(account: entry.account)
     }
 
     func dial(_ uri: String) throws {
@@ -513,6 +524,7 @@ private final class SipEngine {
 
         for entry in accounts.all {
             guard let deadline = entry.removalDeadline else { continue }
+            _ = stopRegistering(entry)
             let state = entry.account.state
             if time >= deadline || state == .Cleared || state == .Failed {
                 if time >= deadline && state != .Cleared {

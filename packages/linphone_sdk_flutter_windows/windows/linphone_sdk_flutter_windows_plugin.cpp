@@ -476,6 +476,10 @@ class Plugin final : public flutter::Plugin {
     while (auto* entry = plugin->accounts_.FindIf([now](const SipAccountEntry& account) {
              return account.remove_at && now >= *account.remove_at;
            })) {
+      // The server did not answer in time.
+      if (entry->last_event_due) {
+        plugin->EmitRegistration(*entry, LinphoneRegistrationFailed);
+      }
       plugin->accounts_.Remove(plugin->core_, entry->account);
     }
   }
@@ -490,6 +494,7 @@ class Plugin final : public flutter::Plugin {
     if (entry->remove_at && (state == LinphoneRegistrationCleared ||
                              state == LinphoneRegistrationFailed)) {
       entry->remove_at = NowUs();
+      entry->last_event_due = false;
     }
   }
 
@@ -1220,20 +1225,25 @@ class Plugin final : public flutter::Plugin {
     else result.Success(EncodableValue(id));
   }
 
-  // Removes the account at once, or starts to unregister it. Returns false
-  // after it has answered with an error.
-  bool Retire(SipAccountEntry& entry, MethodResult& result) {
+  // Removes the account at once, or starts to unregister it. removeAccount asks
+  // for a last event. Returns false after it has answered with an error.
+  bool Retire(SipAccountEntry& entry, MethodResult& result, bool last_event) {
     if (entry.remove_at) return true;
     const auto state = linphone_account_get_state(entry.account);
     if (state == LinphoneRegistrationNone ||
         state == LinphoneRegistrationCleared ||
         state == LinphoneRegistrationFailed) {
+      if (last_event) {
+        EmitRegistration(entry, state == LinphoneRegistrationCleared
+                                    ? state : LinphoneRegistrationNone);
+      }
       accounts_.Remove(core_, entry.account);
       return true;
     }
     // Retain auth until the native unregister operation reaches a final state
     // or the local timeout expires. Do not synthesize a successful Cleared.
     entry.remove_at = NowUs() + kUnregisterTimeoutUs;
+    entry.last_event_due = last_event;
     // With a REGISTER unanswered, Tick does this after the answer.
     if (!entry.StopRegistering()) {
       entry.remove_at.reset();
@@ -1244,18 +1254,26 @@ class Plugin final : public flutter::Plugin {
   }
 
   void Unregister(MethodResult& result) {
-    if (CurrentCall()) {
-      result.Error("CALL_ACTIVE", "End the current call before unregistering.");
-      return;
-    }
     auto* entry = accounts_.Registered();
-    if (!entry || Retire(*entry, result)) result.Success();
+    // Calls of the other accounts stay.
+    for (auto* call : ActiveCalls()) {
+      const auto* id = AccountId(call);
+      if (!id || (entry && *id == entry->id)) {
+        result.Error("CALL_ACTIVE", "End the current call before unregistering.");
+        return;
+      }
+    }
+    if (!entry || Retire(*entry, result, false)) result.Success();
   }
 
   void RemoveAccount(const flutter::MethodCall<EncodableValue>& args,
                      MethodResult& result) {
     auto* entry = RequireAccount(args, result);
     if (!entry) return;
+    if (entry->remove_at) {
+      result.Success();
+      return;
+    }
     for (auto* call : ActiveCalls()) {
       const auto* id = AccountId(call);
       if (id && *id == entry->id) {
@@ -1263,7 +1281,7 @@ class Plugin final : public flutter::Plugin {
         return;
       }
     }
-    if (Retire(*entry, result)) result.Success();
+    if (Retire(*entry, result, true)) result.Success();
   }
 
   CallParams AudioParams(LinphoneCall* call) {
@@ -1298,11 +1316,13 @@ class Plugin final : public flutter::Plugin {
     if (HasArgument(call, "accountId")) {
       account = RequireAccount(call, result);
       if (!account) return;
-    } else if (accounts_.entries.size() > 1) {
-      result.Error("ACCOUNT_REQUIRED", "Choose the account to call from.");
-      return;
-    } else if (!accounts_.entries.empty()) {
-      account = &accounts_.entries.front();
+    } else {
+      bool several = false;
+      account = accounts_.Only(&several);
+      if (several) {
+        result.Error("ACCOUNT_REQUIRED", "Choose the account to call from.");
+        return;
+      }
     }
     if (!account || account->remove_at ||
         linphone_account_get_state(account->account) != LinphoneRegistrationOk) {

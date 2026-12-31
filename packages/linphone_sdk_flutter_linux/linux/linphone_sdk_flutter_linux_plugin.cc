@@ -611,6 +611,7 @@ struct Session {
     if (entry->remove_at &&
         (state == LinphoneRegistrationCleared || state == LinphoneRegistrationFailed)) {
       entry->remove_at = g_get_monotonic_time();
+      entry->last_event_due = false;
     }
   }
 
@@ -723,6 +724,8 @@ struct Session {
     while (auto* entry = self->accounts.FindIf([now](const SipAccountEntry& account) {
              return account.remove_at && now >= *account.remove_at;
            })) {
+      // The server did not answer in time.
+      if (entry->last_event_due) self->EmitRegistration(*entry, LinphoneRegistrationFailed);
       self->accounts.Remove(self->core, entry->account);
     }
     return G_SOURCE_CONTINUE;
@@ -921,17 +924,22 @@ struct Session {
     fl_method_call_respond_success(call, result, nullptr);
   }
 
-  // Removes the account at once, or starts to unregister it. Returns false
-  // after it has answered with an error.
-  bool Retire(FlMethodCall* call, SipAccountEntry& entry) {
+  // Removes the account at once, or starts to unregister it. removeAccount asks
+  // for a last event. Returns false after it has answered with an error.
+  bool Retire(FlMethodCall* call, SipAccountEntry& entry, bool last_event) {
     if (entry.remove_at) return true;
     const auto current = linphone_account_get_state(entry.account);
     if (current == LinphoneRegistrationNone || current == LinphoneRegistrationCleared ||
         current == LinphoneRegistrationFailed) {
+      if (last_event) {
+        EmitRegistration(entry, current == LinphoneRegistrationCleared
+                                    ? current : LinphoneRegistrationNone);
+      }
       accounts.Remove(core, entry.account);
       return true;
     }
     entry.remove_at = g_get_monotonic_time() + kUnregisterTimeoutUs;
+    entry.last_event_due = last_event;
     // With a REGISTER unanswered, Tick does this after the answer.
     if (!entry.StopRegistering()) {
       entry.remove_at.reset();
@@ -942,12 +950,16 @@ struct Session {
   }
 
   void Unregister(FlMethodCall* call) {
-    if (ActiveCall() != nullptr) {
-      Fail(call, "CALL_ACTIVE", "End the current call first.");
-      return;
-    }
     auto* entry = accounts.Registered();
-    if (entry == nullptr || Retire(call, *entry)) Success(call);
+    // Calls of the other accounts stay.
+    for (auto* live : LiveCalls()) {
+      const auto* id = AccountId(live);
+      if (!id || (entry && *id == entry->id)) {
+        Fail(call, "CALL_ACTIVE", "End the current call first.");
+        return;
+      }
+    }
+    if (entry == nullptr || Retire(call, *entry, false)) Success(call);
   }
 
   // The account named by the accountId argument. Answers with an error.
@@ -969,11 +981,15 @@ struct Session {
   void RemoveAccount(FlMethodCall* call, FlValue* args) {
     auto* entry = RequireAccount(call, args);
     if (entry == nullptr) return;
+    if (entry->remove_at) {
+      Success(call);
+      return;
+    }
     if (HasCall(entry->id)) {
       Fail(call, "ACCOUNT_IN_USE", "End the calls of this account first.");
       return;
     }
-    if (Retire(call, *entry)) Success(call);
+    if (Retire(call, *entry, true)) Success(call);
   }
 
   void GetAccounts(FlMethodCall* message) {
@@ -1174,11 +1190,13 @@ struct Session {
     if (Given(Argument(args, "accountId"))) {
       account = RequireAccount(call, args);
       if (account == nullptr) return;
-    } else if (accounts.entries.size() > 1) {
-      Fail(call, "ACCOUNT_REQUIRED", "Choose the account to call from.");
-      return;
-    } else if (!accounts.entries.empty()) {
-      account = &accounts.entries.front();
+    } else {
+      bool several = false;
+      account = accounts.Only(&several);
+      if (several) {
+        Fail(call, "ACCOUNT_REQUIRED", "Choose the account to call from.");
+        return;
+      }
     }
     if (account == nullptr || account->remove_at ||
         linphone_account_get_state(account->account) != LinphoneRegistrationOk) {

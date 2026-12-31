@@ -19,19 +19,23 @@ endorsed by Belledonne Communications.
 
 ## Features
 
-- SIP registration for one account over UDP, TCP or TLS (TLS is the default)
+- SIP registration over UDP, TCP or TLS (TLS is the default), with several
+  accounts at once
 - Outgoing and incoming audio calls, up to eight at a time
 - Hold, resume, reject, microphone mute and DTMF
 - Blind and attended transfer
 - Local audio conference mixed on the device, which the local user can leave
   and rejoin
 - WAV recording of individual calls and of the local conference mix
-- Audio statistics of the local conference, read on request
-- Audio input and output selection
+- Audio statistics of calls and of the local conference, read on request
+- Audio input and output selection, microphone gain, codec order, STUN and ICE
+- Ringtone choice and WAV playback
 - Do not disturb for new incoming calls
 - Typed registration, call, conference and recording events
+- Optional Android foreground service that keeps accounts and calls while the app
+  is closed, with incoming-call notifications
 
-All five adapters implement these features. `getManagedCapabilities()` reports
+All five adapters implement these features, except the Android service. `getManagedCapabilities()` reports
 which feature groups the running adapter provides. A reported capability means
 the code is present, not that it was verified on a device.
 
@@ -40,14 +44,16 @@ the code is present, not that it was verified on a device.
 | Platform | Minimum | Native SDK source | Verified so far |
 |---|---|---|---|
 | Android | API 24 | Maven, downloaded by Gradle | APK built; never run on a device |
-| iOS | 15.0 | Swift Package Manager | Static checks only; never built with Xcode |
-| macOS | 13.0 | Swift Package Manager | Static checks only; never built with Xcode |
-| Windows | x64 desktop | Official archive, downloaded by CMake | Adapter cross-compiled; no MSVC build |
+| iOS | 15.0 | Swift Package Manager | Example built with Xcode, unsigned; never run on a device |
+| macOS | 13.0 | Swift Package Manager | Example built with Xcode; never run on a Mac |
+| Windows | x64 desktop | Official archive, downloaded by CMake | Example built with MSVC; conference over RDP, no physical audio devices |
 | Linux | x64 (tested architecture) | You build and install it | Loopback SIP calls with virtual audio |
 
-The plugin requires Flutter 3.50 and Dart 3.14 or newer. On Linux, stock Flutter
-3.50.3 aborts when a managed call is dialled unless the app applies a
-[documented runner workaround](docs/GETTING-STARTED.md#linux-flutter-350x-dial-crash).
+The plugin requires Flutter 3.50 and Dart 3.14 or newer. On Linux with
+Flutter 3.50.x, releases up to `5.5.49-rc.4` abort when a managed call is dialled
+unless the app applies a
+[documented runner workaround](docs/GETTING-STARTED.md#linux-flutter-350x-dial-crash);
+later ones contain it.
 Web and Windows UWP are not supported. The [validation record](docs/VALIDATION.md)
 lists the checks and their evidence.
 

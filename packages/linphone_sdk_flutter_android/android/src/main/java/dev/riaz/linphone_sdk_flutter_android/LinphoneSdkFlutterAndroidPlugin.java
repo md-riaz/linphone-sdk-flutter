@@ -1,11 +1,16 @@
 package dev.riaz.linphone_sdk_flutter_android;
 
 import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.provider.Settings;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -24,7 +29,8 @@ import io.flutter.plugin.common.PluginRegistry;
 /** Flutter channel and Android permission adapter for the Liblinphone engine. */
 public final class LinphoneSdkFlutterAndroidPlugin
         implements FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler,
-                   EventChannel.StreamHandler, PluginRegistry.RequestPermissionsResultListener {
+                   EventChannel.StreamHandler, PluginRegistry.RequestPermissionsResultListener,
+                   PluginRegistry.NewIntentListener, SipHost.Client {
     private static final String METHODS = "linphone_sdk_flutter/methods";
     private static final String EVENTS = "linphone_sdk_flutter/events";
     private static final int SDK_PERMISSION_REQUEST = 57081;
@@ -38,9 +44,11 @@ public final class LinphoneSdkFlutterAndroidPlugin
     private EventChannel.EventSink sink;
     private MethodChannel.Result permissionResult;
     private String pendingPermission;
+    // The thread of the expert SDK channel. The managed engine has its own.
     private Handler worker;
     private HandlerThread thread;
-    private LinphoneSipEngine engine;
+    // Null until the managed API is used.
+    private SipHost host;
     private AndroidPublicSdkChannel publicSdk;
     private volatile long listenerGeneration;
 
@@ -50,9 +58,6 @@ public final class LinphoneSdkFlutterAndroidPlugin
         thread.start();
         Handler attachedWorker = new Handler(thread.getLooper());
         worker = attachedWorker;
-        engine = new LinphoneSipEngine(context, attachedWorker,
-                (kind, state, id, uri, name, conference, details, accountId) -> queueEvent(
-                        attachedWorker, kind, state, id, uri, name, conference, details, accountId));
         publicSdk = new AndroidPublicSdkChannel(context, binding.getBinaryMessenger(),
                 attachedWorker, main, this::completePublicPermissionRequest);
         methods = new MethodChannel(binding.getBinaryMessenger(), METHODS);
@@ -69,32 +74,45 @@ public final class LinphoneSdkFlutterAndroidPlugin
         detachActivity();
 
         HandlerThread closingThread = thread;
-        LinphoneSipEngine closingEngine = engine;
         AndroidPublicSdkChannel closingPublicSdk = publicSdk;
         closingPublicSdk.detach();
         worker.post(() -> {
             try {
-                try {
-                    closingPublicSdk.disposeOnWorker();
-                } finally {
-                    closingEngine.close();
-                }
+                closingPublicSdk.disposeOnWorker();
             } catch (RuntimeException | LinkageError failure) {
                 // The Flutter engine has detached; there is no caller to signal.
             } finally {
                 closingThread.quitSafely();
             }
         });
+        if (host != null) host.detach();
         context = null;
         worker = null;
         thread = null;
-        engine = null;
+        host = null;
         publicSdk = null;
+    }
+
+    // The host of this Flutter engine. An engine takes over what the service
+    // kept when it first uses the managed API, so that engines which never use
+    // it, such as those of background isolates, do not.
+    private SipHost host() {
+        SipHost before = host;
+        host = SipHost.use(context, before, this);
+        // onListen replays the first host itself.
+        if (before != null && before != host && sink != null) replay(host, listenerGeneration);
+        return host;
+    }
+
+    @Override public void onKeptHostFree() {
+        host();
     }
 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
         activity = binding;
         binding.addRequestPermissionsResultListener(this);
+        binding.addOnNewIntentListener(this);
+        onNewIntent(binding.getActivity().getIntent());
     }
 
     @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) {
@@ -110,7 +128,10 @@ public final class LinphoneSdkFlutterAndroidPlugin
     }
 
     private void detachActivity() {
-        if (activity != null) activity.removeRequestPermissionsResultListener(this);
+        if (activity != null) {
+            activity.removeRequestPermissionsResultListener(this);
+            activity.removeOnNewIntentListener(this);
+        }
         activity = null;
         if (permissionResult != null) {
             permissionResult.error(
@@ -118,6 +139,19 @@ public final class LinphoneSdkFlutterAndroidPlugin
             permissionResult = null;
             pendingPermission = null;
         }
+    }
+
+    // The Answer button of the incoming-call notification.
+    @Override public boolean onNewIntent(Intent intent) {
+        if (intent == null || !LinphoneCallService.ACTION_ANSWER.equals(intent.getAction())) return false;
+        SipHost ringing = SipHost.kept;
+        if (ringing == null) return true;
+        String callId = ringing.tokens.consume(intent.getStringExtra(LinphoneCallService.EXTRA_TOKEN));
+        if (callId == null) return true;
+        if (hasPermission(Manifest.permission.RECORD_AUDIO)) ringing.answerCall(callId);
+        // Without it the call keeps ringing; the button needs a new token.
+        else ringing.refresh();
+        return true;
     }
 
     @Override public boolean onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
@@ -133,11 +167,18 @@ public final class LinphoneSdkFlutterAndroidPlugin
     @Override public void onListen(Object arguments, EventChannel.EventSink listener) {
         long generation = ++listenerGeneration;
         sink = listener;
-        LinphoneSipEngine attachedEngine = engine;
-        if (worker != null) worker.post(() -> {
+        if (context == null) return;
+        SipHost before = host;
+        SipHost current = host();
+        // Taking over a kept host already replayed it.
+        if (before == null || before == current) replay(current, generation);
+    }
+
+    private void replay(SipHost source, long generation) {
+        source.worker.post(() -> {
             if (generation != listenerGeneration) return;
             try {
-                attachedEngine.replayState(
+                source.engine.replayState(
                         (kind, state, id, uri, name, conference, details, accountId) -> main.post(
                                 () -> publish(generation, kind, state, id, uri, name, conference, details,
                                         accountId)));
@@ -156,13 +197,13 @@ public final class LinphoneSdkFlutterAndroidPlugin
         sink = null;
     }
 
-    private void queueEvent(Handler origin, String kind, String state, String id,
-                            String remoteUri, String remoteDisplayName,
-                            Map<String, Object> conference, Map<String, Object> details,
-                            String accountId) {
+    @Override public void queueEvent(SipHost origin, String kind, String state, String id,
+                    String remoteUri, String remoteDisplayName,
+                    Map<String, Object> conference, Map<String, Object> details,
+                    String accountId) {
         long generation = listenerGeneration;
         main.post(() -> {
-            if (worker == origin) {
+            if (host == origin) {
                 publish(generation, kind, state, id, remoteUri, remoteDisplayName, conference, details,
                         accountId);
             }
@@ -196,7 +237,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
         }
 
         try {
-            LinphoneSipEngine attachedEngine = engine;
+            LinphoneSipEngine attachedEngine = host().engine;
             switch (method.method) {
                 case "prepareNativeSdk":
                     // Opening the ELF does not give Dart a JNI Context or access
@@ -458,7 +499,32 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     dispatch(result, () -> attachedEngine.refreshRegistration(accountId));
                     break;
                 }
+                case "startForegroundService":
+                    host().startService(context, failure -> {
+                        if (failure == null) result.success(null);
+                        else result.error(failure.code, failure.getMessage(), null);
+                    });
+                    break;
+                case "stopForegroundService":
+                    if (SipHost.kept != null) SipHost.kept.stopService();
+                    result.success(null);
+                    break;
+                case "isForegroundServiceRunning":
+                    result.success(SipHost.isServiceRunning());
+                    break;
+                case "requestNotificationPermission":
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) result.success(true);
+                    else requestPermission(Manifest.permission.POST_NOTIFICATIONS, result);
+                    break;
+                case "canUseFullScreenIntent":
+                    result.success(LinphoneCallService.canUseFullScreenIntent(context));
+                    break;
+                case "openFullScreenIntentSettings":
+                    openFullScreenIntentSettings();
+                    result.success(null);
+                    break;
                 case "shutdown":
+                    host().stopService();
                     dispatch(result, attachedEngine::shutdown);
                     break;
                 default:
@@ -479,7 +545,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
     }
 
     private void dispatchValue(MethodChannel.Result result, Supplier<Object> command) {
-        if (!worker.post(() -> {
+        if (!host.worker.post(() -> {
             try {
                 result.success(command.get());
             } catch (LinphoneSipEngine.Failure failure) {
@@ -490,6 +556,19 @@ public final class LinphoneSdkFlutterAndroidPlugin
             }
         })) {
             result.error("SDK_UNAVAILABLE", "The SIP worker has stopped.", null);
+        }
+    }
+
+    // Below API 34 there is no such setting: full screen is always allowed.
+    private void openFullScreenIntentSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return;
+        Intent settings = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                Uri.fromParts("package", context.getPackageName(), null));
+        try {
+            if (activity != null) activity.getActivity().startActivity(settings);
+            else context.startActivity(settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (ActivityNotFoundException missing) {
+            throw new LinphoneSipEngine.Failure("UNSUPPORTED", "This device has no full-screen call setting.");
         }
     }
 

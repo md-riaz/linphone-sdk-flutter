@@ -43,6 +43,8 @@ struct SipAccountEntry {
   // Set while unregistering: when to remove the account without an answer, in
   // microseconds of the adapter's monotonic clock.
   std::optional<int64_t> remove_at;
+  // removeAccount ends with a last event, which the SDK has not reported yet.
+  bool last_event_due = false;
 
   const LinphoneAddress* identity() const {
     return linphone_account_params_get_identity_address(linphone_account_get_params(account));
@@ -123,12 +125,22 @@ class SipAccounts {
     return FindIf([](const SipAccountEntry& entry) { return entry.from_register; });
   }
 
+  // The account for a call without an accountId: the only one that is not being
+  // removed. `several` is set when there is a choice to make.
+  SipAccountEntry* Only(bool* several) {
+    const auto staying = [](const SipAccountEntry& entry) { return !entry.remove_at; };
+    *several = std::count_if(entries.begin(), entries.end(), staying) > 1;
+    return *several ? nullptr : FindIf(staying);
+  }
+
   // Adds a credential and an account for an identity that no entry has. The
-  // username is the Digest login. A failure leaves nothing behind.
+  // username is the Digest login. An account that is not from register sends
+  // its calls through its registrar. A failure leaves nothing behind.
   bool Add(LinphoneCore* core, LinphoneAccountParams* params, const LinphoneAddress* identity,
            const char* username, const char* password, const std::string& id, bool from_register) {
     // The SDK finds credentials by the user and domain of the identity. The
     // optional user ID overrides the Digest login where it differs.
+    if (!from_register && !RouteThroughRegistrar(params)) return false;
     const char* user = linphone_address_get_username(identity);
     LinphoneAuthInfo* auth = linphone_factory_create_auth_info(
         linphone_factory_get(), user, std::string_view(user) == username ? nullptr : username,
@@ -142,7 +154,7 @@ class SipAccounts {
     linphone_core_add_auth_info(core, auth);
     linphone_auth_info_unref(auth);
     // Listed first: the SDK may report a state while it adds the account.
-    entries.push_back({id, account, from_register, std::nullopt});
+    entries.push_back({id, account, from_register, std::nullopt, false});
     if (linphone_core_add_account(core, account) != 0) {
       entries.pop_back();
       RemoveCredentials(core, identity);
@@ -174,6 +186,15 @@ class SipAccounts {
   }
 
  private:
+  // Without a route the SDK sends calls to other domains there directly.
+  static bool RouteThroughRegistrar(LinphoneAccountParams* params) {
+    const LinphoneAddress* server = linphone_account_params_get_server_address(params);
+    bctbx_list_t* routes = bctbx_list_append(nullptr, const_cast<LinphoneAddress*>(server));
+    const bool accepted = linphone_account_params_set_routes_addresses(params, routes) == 0;
+    bctbx_list_free(routes);
+    return accepted;
+  }
+
   // SDK 5.5.49 crashes when it creates a conference without a default account.
   void EnsureDefault(LinphoneCore* core) {
     if (linphone_core_get_default_account(core) || entries.empty()) return;

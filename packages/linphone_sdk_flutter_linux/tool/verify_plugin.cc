@@ -884,6 +884,9 @@ struct DigestRegistrar {
   bool hold = false;
   std::string held;
   sockaddr_in held_from{};
+  // Calls through this registrar go on to the peers, and their answers back.
+  int invites = 0;
+  sockaddr_in caller{};
 
   void Open(uint32_t address_offset) {
     fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
@@ -905,7 +908,11 @@ struct DigestRegistrar {
     if (count <= 0) return;
     std::istringstream request(std::string(buffer, static_cast<size_t>(count)));
     std::string line, copied, authorization, expires = "3600";
-    if (!std::getline(request, line) || line.rfind("REGISTER ", 0) != 0) return;
+    if (!std::getline(request, line)) return;
+    if (line.rfind("REGISTER ", 0) != 0) {
+      Forward(buffer, static_cast<size_t>(count), line, from);
+      return;
+    }
     while (std::getline(request, line) && line != "\r") {
       if (!line.empty() && line.back() == '\r') line.pop_back();
       if (line.rfind("Authorization:", 0) == 0) authorization = line;
@@ -939,6 +946,38 @@ struct DigestRegistrar {
       return;
     }
     sendto(fd, reply.data(), reply.size(), 0, reinterpret_cast<sockaddr*>(&from), length);
+  }
+
+  // A stateless proxy for calls to peers at 127.0.0.1. It adds its own Via, so
+  // that the host does not learn the proxy's address as its own.
+  void Forward(const char* data, size_t size, const std::string& first, const sockaddr_in& from) {
+    std::string message(data, size);
+    sockaddr_in to = caller;
+    if (first.rfind("SIP/2.0", 0) == 0) {
+      const auto via = message.find("\r\nVia:");
+      if (via == std::string::npos) return;
+      message.erase(via, message.find("\r\n", via + 2) - via);
+    } else {
+      const auto at = first.find("@127.0.0.1:");
+      if (at == std::string::npos) return;
+      if (first.rfind("INVITE ", 0) == 0) ++invites;
+      caller = from;
+      to = from;
+      to.sin_port = htons(static_cast<uint16_t>(std::atoi(first.c_str() + at + 11)));
+      // The same branch for the same transaction, as CANCEL and ACK need it.
+      const auto branch = message.find("branch=z9hG4bK");
+      if (branch == std::string::npos) return;
+      char own[64] = {};
+      socklen_t length = sizeof(sockaddr_in);
+      sockaddr_in here{};
+      getsockname(fd, reinterpret_cast<sockaddr*>(&here), &length);
+      inet_ntop(AF_INET, &here.sin_addr, own, sizeof own);
+      message.insert(message.find("\r\n") + 2,
+                     "Via: SIP/2.0/UDP " + std::string(own) + ":25090;branch=" +
+                         message.substr(branch + 7, message.find_first_of(";,\r", branch) - branch - 7) +
+                         ".proxy\r\n");
+    }
+    sendto(fd, message.data(), message.size(), 0, reinterpret_cast<sockaddr*>(&to), sizeof to);
   }
 
   void Release() {
@@ -1016,6 +1055,12 @@ std::string CallerSeenBy(const Peer& peer) {
   return std::string(linphone_address_get_username(from)) + "@" + linphone_address_get_domain(from);
 }
 
+bool OneRunningCall() {
+  const auto calls = Call("getCalls");
+  return fl_value_get_length(calls.get()) == 1 &&
+         Show(calls).find("state: StreamsRunning") != std::string::npos;
+}
+
 void EndAllCalls() {
   for (auto& peer : peers) linphone_core_terminate_all_calls(peer.core);
   if (!Eventually([] { return fl_value_get_length(Call("getCalls").get()) == 0; })) Fail("end the calls");
@@ -1046,6 +1091,55 @@ void TestLeaveInFlight() {
     Check(server.removed > removed, "and removes the binding");
     Check(Eventually([] { return Accounts().empty(); }) && Credentials() == 0, "and the account");
   }
+}
+
+// An account that is being removed, and the last event of each removal.
+void TestRemoving() {
+  auto& server = registrars[0];
+  auto& anna = peers[0];
+  const auto anna_uri = "sip:anna@127.0.0.1:" + std::to_string(anna.port);
+  const auto leaving = Add(Account("alice", 0, "alice", "first-secret"));
+  const auto staying = Add(Account("alice", 1, "alice", "second-secret"));
+  WaitRegistration(leaving, "Ok", "the account to remove is registered");
+  WaitRegistration(staying, "Ok", "and the one that stays");
+  server.hold = true;  // The removal gets no answer.
+  events.clear();
+  Call("removeAccount", AccountArg(leaving));
+  Check(Eventually([&] { return !server.held.empty(); }), "the unregister answer is outstanding");
+  Call("removeAccount", AccountArg(leaving));
+  auto rows = Accounts();
+  Check(rows.size() == 2 && GetText(rows[0], {"id"}) == leaving, "a removing account stays listed");
+  events.clear();
+  Invoke("linphone_sdk_flutter/events", "cancel", Null());
+  Invoke("linphone_sdk_flutter/events", "listen", Null());
+  Pump(300);
+  Check(std::count_if(events.begin(), events.end(), [&](const Value& event) {
+          return GetText(event, {"accountId"}) == leaving;
+        }) == 1, "and in the replay");
+  CheckError("dialCall", Map({{"uri", String(anna_uri)}, {"accountId", String(leaving)}}), "NOT_REGISTERED",
+             "no call from a removing account");
+  Call("dial", Map({{"uri", String(anna_uri)}}));
+  Check(Eventually([] { return OneRunningCall(); }) &&
+            Eventually([&] { return linphone_core_get_calls(anna.core) && CallerSeenBy(anna) == "alice@127.0.0.3"; }),
+        "it is not a choice without an accountId");
+  EndAllCalls();
+  Check(Eventually([] { return Accounts().size() == 1; }), "removed without an answer");
+  Check(Registrations(leaving, "Failed") == 1, "with a last event Failed");
+  server.hold = false;
+  server.held.clear();
+
+  events.clear();
+  const auto wrong = Add(Account("alice", 0, "alice", "wrong-secret"));
+  WaitRegistration(wrong, "Failed", "a wrong password fails");
+  events.clear();
+  Call("removeAccount", AccountArg(wrong));
+  Pump(300);
+  Check(Registrations(wrong, "None") == 1 && events.size() == 1, "a failed account ends with None");
+  events.clear();
+  Call("removeAccount", AccountArg(staying));
+  WaitRegistration(staying, "Cleared", "an answered removal ends with Cleared");
+  Check(Eventually([] { return Accounts().empty(); }) && Registrations(staying, "Cleared") == 1,
+        "which comes once");
 }
 
 void TestAccounts() {
@@ -1120,6 +1214,8 @@ void TestAccounts() {
   events.clear();
   CallFrom(anna, second);
   Check(CallerSeenBy(anna) == "alice@127.0.0.3", "the call uses the chosen identity");
+  Check(registrars[1].invites > 0 && registrars[0].invites == 0,
+        "a call to another domain goes through the account's registrar");
   Check(GetText(Row(anna.id), {"accountId"}) == second &&
             GetText(FindEvent("call", "StreamsRunning", anna.id), {"accountId"}) == second,
         "the call and its events name the account");
@@ -1194,16 +1290,28 @@ void TestAccounts() {
         "the register account is listed");
   const auto registered = GetText(accounts[3], {"id"});
   WaitRegistration(registered, "Ok", "and its events name it");
+  WaitAllOk();
+  const int routed = registrars[0].invites + registrars[1].invites;
+  CallFrom(anna, registered);
+  Check(registrars[0].invites + registrars[1].invites == routed && CallerSeenBy(anna) == "host@127.0.0.2",
+        "the register account keeps the SDK's routing");
+  CheckError("unregister", Null(), "CALL_ACTIVE", "no unregister during a call of the register account");
+  Call("removeAccount", AccountArg(third));
+  Check(Eventually([] { return Accounts().size() == 3; }), "another account leaves during that call");
+  EndAllCalls();
+  CallFrom(anna, second);
   Call("unregister");
+  Check(InState(anna.id, "StreamsRunning"), "a call of another account does not block unregister");
   WaitRegistration(registered, "Cleared", "until it is cleared");
-  Check(Eventually([] { return Accounts().size() == 3; }), "unregister removes only that account");
+  Check(Eventually([] { return Accounts().size() == 2; }), "unregister removes only that account");
   Call("unregister");
-  Check(Accounts().size() == 3, "a second unregister does nothing");
+  Check(Accounts().size() == 2, "a second unregister does nothing");
+  EndAllCalls();
 
-  for (const auto& id : {second, third}) Call("removeAccount", AccountArg(id));
+  Call("removeAccount", AccountArg(second));
   Check(Eventually([] { return Accounts().size() == 1; }) && Credentials() == 1, "one account left");
   Call("dial", Map({{"uri", String(anna_uri)}}));
-  Check(Eventually([] { return fl_value_get_length(Call("getCalls").get()) == 1; }) &&
+  Check(Eventually([] { return OneRunningCall(); }) &&
             Eventually([&] { return linphone_core_get_calls(anna.core) && CallerSeenBy(anna) == "alice@127.0.0.2"; }),
         "the only account is used without an ID");
   EndAllCalls();
@@ -1211,6 +1319,7 @@ void TestAccounts() {
   Check(Eventually([] { return Accounts().empty(); }) && Credentials() == 0, "no account, no credential");
   CheckError("refreshRegistration", Null(), "NOT_REGISTERED", "nothing to refresh");
   TestLeaveInFlight();
+  TestRemoving();
 }
 
 int default_log_lines = 0;

@@ -85,7 +85,10 @@ final class LinphoneEngine {
     func unregister() throws {
         guard let sdk = core, let entry = accounts.registerAccount, !entry.removing else { return }
         // A call without a known account may be this account's.
-        guard !sdk.calls.contains(where: { [nil, entry.id].contains(controls.accountId(for: $0)) }) else {
+        guard !sdk.calls.contains(where: { call in
+            ![Call.State.End, .Released, .Error].contains(call.state)
+                && [nil, entry.id].contains(controls.accountId(for: call))
+        }) else {
             throw BridgeFailure("CALL_ACTIVE", "End the current call before unregistering.")
         }
         startRemoval(entry, from: sdk)

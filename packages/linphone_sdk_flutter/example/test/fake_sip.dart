@@ -9,16 +9,27 @@ class FakeSip {
       ..setMockMethodCallHandler(_methods, _handle)
       ..setMockMethodCallHandler(const MethodChannel(_events), (_) async {
         return null;
+      })
+      ..setMockMethodCallHandler(_settings, (call) async {
+        if (call.method == 'save') saved = call.arguments as Map?;
+        return call.method == 'load' ? saved : null;
       });
     addTearDown(() {
       _messenger
         ..setMockMethodCallHandler(_methods, null)
-        ..setMockMethodCallHandler(const MethodChannel(_events), null);
+        ..setMockMethodCallHandler(const MethodChannel(_events), null)
+        ..setMockMethodCallHandler(_settings, null);
     });
   }
 
   static const _methods = MethodChannel('linphone_sdk_flutter/methods');
   static const _events = 'linphone_sdk_flutter/events';
+  static const _settings = MethodChannel(
+    'linphone_sdk_flutter_example/settings',
+  );
+
+  /// What the Android app of the example keeps for the process.
+  Map<Object?, Object?>? saved;
 
   TestDefaultBinaryMessenger get _messenger =>
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -41,6 +52,13 @@ class FakeSip {
 
   /// False imitates an adapter without `conferenceStatistics`.
   bool conferenceStatistics = true;
+
+  /// True imitates the Android adapter's `foregroundService`.
+  bool foregroundService = false;
+  bool serviceRunning = false;
+
+  /// The answer of `getAccounts`.
+  List<Map<String, Object?>> accounts = [];
 
   /// Whether the local user is in the conference.
   bool joined = false;
@@ -150,7 +168,18 @@ class FakeSip {
           if (presence) 'conferencePresence',
           if (conferenceRecording) 'conferenceRecording',
           if (conferenceStatistics) 'conferenceStatistics',
+          if (foregroundService) 'foregroundService',
         ];
+      case 'startForegroundService':
+        serviceRunning = true;
+      case 'stopForegroundService':
+        serviceRunning = false;
+      case 'isForegroundServiceRunning':
+        return serviceRunning;
+      case 'requestNotificationPermission':
+        return true;
+      case 'getAccounts':
+        return accounts;
       case 'register':
         // The Apple adapters refuse a second account in one session.
         if (_account) throw PlatformException(code: 'ACCOUNT_EXISTS');
@@ -160,6 +189,7 @@ class FakeSip {
       case 'unregister':
         await registration('Cleared');
       case 'shutdown':
+        serviceRunning = false;
         _account = false;
         joined = false;
         if (_recordingMix) await _mixRecording('Stopped');

@@ -56,10 +56,9 @@ locally.
 
 ## Features and behavior
 
-The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `conferenceStatistics`, `audioDevices` and `transfer`.
-It allows one account, eight concurrent calls and one local conference.
+The adapter implements and reports the managed capabilities except
+`ringerDevice`, among them `multipleAccounts` and, on Android only,
+`foregroundService`. It allows eight concurrent calls and one local conference.
 
 - The SDK configuration is held in memory, and push is disabled. Events and
   errors on the Flutter channels do not include credentials.
@@ -75,7 +74,184 @@ It allows one account, eight concurrent calls and one local conference.
   conference recording.
 - TLS protects signalling, not media.
 
-There is no video, push, background ringing or system call UI.
+There is no video, push or system call (Telecom) integration. Calls reach a
+closed app only with the foreground service below.
+
+## Foreground service
+
+With `startForegroundService()`, the SIP Core, accounts and calls outlive the
+Flutter engine: the activity can be closed and the app swiped away. The next
+Flutter engine that uses the plugin takes the session over; `getAccounts`,
+`getCalls` and the events show its state. A call that ended meanwhile is not
+reported, and neither are mute and do-not-disturb: an app that shows them keeps
+them itself, as the example does. `stopForegroundService()` or `shutdown()`
+stops the service; without a Flutter engine the Core then closes. Nothing is
+stored, and Android does not restart the service after it killed the process.
+
+**This has not been run on a device.** It compiles, the example APK builds, and
+the service's decisions are tested on the JVM.
+
+### Manifest
+
+The plugin adds no service and no permission for this. Add them to your app:
+
+```xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- For the type that is used while there is no call (Android 14). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- For the types that are added during a call. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <!-- To show notifications (Android 13). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Optional: open incoming calls full screen. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <application>
+        <service
+            android:name="dev.riaz.linphone_sdk_flutter_android.LinphoneCallService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse|phoneCall|microphone">
+            <intent-filter>
+                <action android:name="dev.riaz.linphone_sdk_flutter.CALL_SERVICE" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the SIP registration so that calls can arrive" />
+        </service>
+    </application>
+</manifest>
+```
+
+Declare exactly one such service; otherwise starting fails with
+`SERVICE_NOT_DECLARED`. `FOREGROUND_SERVICE_NOT_ALLOWED` means that a permission
+or an idle type is missing, or that Android refused the start, for example from
+the background. Without a call the service uses the declared types other than
+`phoneCall` and `microphone`, so Android 14 needs at least one more. Google Play
+reviews `specialUse` and the full-screen permission.
+
+Ask for the permissions while the app is visible:
+`requestMicrophonePermission()`, `requestNotificationPermission()` and, if you
+want full screen on Android 14 and newer, `canUseFullScreenIntent()` with
+`openFullScreenIntentSettings()`. To show a full-screen incoming call over the
+lock screen, also set `android:showWhenLocked="true"` and
+`android:turnScreenOn="true"` on your launch activity. The activity then stays
+visible over the lock screen, so decide what it shows there.
+
+### Notifications
+
+A quiet notification shows that the service runs; during a call it shows the
+caller and Hang up. An incoming call gets a high-importance notification with
+Answer and Decline, unless the app is in the foreground or do-not-disturb
+rejects the call. Answer opens the app and answers there; without the microphone
+permission the call keeps ringing in the app. The channels have no
+sound because the SDK rings. The incoming-call notification vibrates until the
+call is answered or ends, unless the user's settings prevent it.
+
+### Customisation
+
+Declare any of these resources in your app with the same name to replace it:
+
+- `drawable/linphone_sdk_flutter_notification`, the status bar icon
+- `string/linphone_sdk_flutter_` followed by `service_channel`,
+  `incoming_channel`, `service_title`, `service_text`, `incoming_title`,
+  `active_title`, `unknown_caller`, `answer`, `decline` or `hang_up`
+
+For more, declare your own subclass of `LinphoneCallService` in place of it and
+override `createServiceNotification`, `createIncomingCallNotification` or
+`createActiveCallNotification`. They receive a `CallDescription` with the
+caller, the account and the intents of the buttons. The incoming method may
+return null to show nothing; it is also asked while the app is in the foreground
+(`appInForeground`), where the default returns null.
+
+```java
+public class CallService extends LinphoneCallService {
+    @Override
+    protected Notification createActiveCallNotification(CallDescription call) {
+        return new Notification.Builder(this, SERVICE_CHANNEL) // API 26
+                .setSmallIcon(R.drawable.my_icon)
+                .setContentTitle(call.remoteDisplayName)
+                .addAction(new Notification.Action.Builder(null, "End", call.endIntent).build())
+                .build();
+    }
+}
+```
+
+### Doze and battery
+
+The plugin takes no wake lock of its own, asks for no battery exemption and uses
+no push. A foreground service is not a guarantee: in Doze, or with a
+manufacturer's battery restrictions, registration refreshes can be late, the
+registration can expire and calls can be missed. Test on your devices. Reliable
+delivery to a sleeping phone needs push, which this plugin does not provide.
+
+### Restore after boot
+
+The plugin has no boot receiver. An app that stores its own login can start a
+headless Flutter engine and use the same Dart API. The engine must be destroyed
+afterwards: the session is used by one Flutter engine at a time, and the service
+keeps it for the next one. This recipe has not been run either.
+
+```xml
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+<application>
+    <receiver android:name=".BootReceiver" android:exported="false">
+        <intent-filter>
+            <action android:name="android.intent.action.BOOT_COMPLETED" />
+        </intent-filter>
+    </receiver>
+</application>
+```
+
+```java
+public final class BootReceiver extends BroadcastReceiver {
+    @Override public void onReceive(Context context, Intent intent) {
+        if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
+        Context app = context.getApplicationContext();
+        FlutterLoader loader = FlutterInjector.instance().flutterLoader();
+        loader.startInitialization(app);
+        loader.ensureInitializationComplete(app, null);
+        PendingResult pending = goAsync();
+        FlutterEngine engine = new FlutterEngine(app);
+        new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "app/boot")
+                .setMethodCallHandler((call, result) -> {
+                    result.success(null);
+                    new Handler(Looper.getMainLooper()).post(() -> {
+                        engine.destroy();
+                        pending.finish();
+                    });
+                });
+        engine.getDartExecutor().executeDartEntrypoint(
+                new DartExecutor.DartEntrypoint(loader.findAppBundlePath(), "restoreSip"));
+    }
+}
+```
+
+In `lib/main.dart`, where `loadLogin` is your own secure storage:
+
+```dart
+@pragma('vm:entry-point')
+Future<void> restoreSip() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    final login = await loadLogin();
+    if (login == null) return;
+    const sip = LinphoneSdk();
+    await sip.startForegroundService();
+    await sip.register(
+      identity: login.identity,
+      registrar: login.registrar,
+      username: login.username,
+      password: login.password,
+    );
+  } finally {
+    await const MethodChannel('app/boot').invokeMethod<void>('done');
+  }
+}
+```
+
+A broadcast must finish within about ten seconds, so keep the entry point short.
 
 ## Native SDK
 

@@ -6,9 +6,10 @@ unofficial Flutter plugin for SIP audio calling with Liblinphone. Add
 `linphone_sdk_flutter` to your app, not this package; Flutter selects this
 adapter automatically.
 
-**Status:** release candidate. The adapter has been cross-compiled, but never
-built with MSVC or run on Windows. Building, registration, calls and audio on
-Windows are unverified.
+**Status:** release candidate. The debug example builds with MSVC, and
+`5.5.49-rc.4` carried a two-leg conference over a remote desktop session.
+Physical audio devices and everything added after `5.5.49-rc.4` have not been
+tried on Windows.
 
 ## Requirements
 
@@ -50,11 +51,9 @@ mean a microphone is present or allowed.
 
 ## Features and behavior
 
-The adapter implements and reports every managed capability: `multiCall`,
-`recording`, `doNotDisturb`, `conference`, `conferencePresence`,
-`conferenceRecording`, `conferenceStatistics`, `audioDevices`, `transfer` and
-`multipleAccounts`. It allows several accounts, eight concurrent calls and one
-local conference. There is no `foregroundService`, which is Android only.
+The adapter implements and reports every managed capability except
+`foregroundService`, which is Android only. It allows several accounts, eight
+concurrent calls and one local conference.
 
 - The SDK configuration is held in memory, so credentials are not written to a
   configuration file.
