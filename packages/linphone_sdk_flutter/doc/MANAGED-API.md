@@ -160,12 +160,12 @@ These need the matching capability from the table above.
 | `getCallStatistics(callId)` → `Future<SipCallStatistics>` | One snapshot of a call's audio, with the fields described under conference statistics |
 | `getAudioCodecs()`, `setAudioCodecs(List<SipAudioCodecId>)` | List codecs in priority order; enable exactly the given ones in that order for new calls. IDs such as `opus/48000/2` can be stored |
 | `setNatPolicy({stunServer, iceEnabled})` | Replace the STUN and ICE settings for new calls. No STUN server is built in |
-| `setMicrophoneGain(double decibels)` | Software gain; 0 changes nothing |
-| `setRingtone(String? filePath)` | WAV file for incoming calls; null restores the default |
+| `setMicrophoneGain(double decibels)` | Software gain; 0 changes nothing. SDK 5.5.49 applies it more strongly than usual: -6 leaves a quarter of the amplitude, not half |
+| `setRingtone(String? filePath)` | 16-bit PCM WAV file for incoming calls; null restores the default |
 | `setRingerDevice(SipAudioDeviceId)` | Output device for ringing only |
 | `setConferenceMicrophoneMuted(conferenceId, muted)` | Mute only the local user in the mix. The state is in `SipConference.microphoneMuted` |
 | `getConferenceAudioSummary()` → `Future<SipConferenceAudioSummary?>` | See [conference audio summary](#conference-audio-summary) |
-| `startPlayback(filePath, {start, end})`, `stopPlayback()`, `isPlaybackActive()` | Play a WAV file or a part of it. Fails during a call; a new call stops it. No events are sent |
+| `startPlayback(filePath, {start, end})`, `stopPlayback()`, `isPlaybackActive()` | Play a 16-bit PCM WAV file or a part of it. Fails during a call; a new call stops it. No events are sent |
 | `setUserAgent(name, version)` | Set it before `register` |
 | `refreshRegistration()` | Register again, for example after a network change. Fails when no account is registered |
 
@@ -334,6 +334,13 @@ measured with the Linux build of `libortp` 5.5.49.
 - Do not disturb declines with a "busy" reason on iOS, macOS, Windows and Linux,
   and with a "do not disturb" reason on Android. Apply the setting again after
   `shutdown()`.
+- An incoming call that you reject as busy ends with the outcome `aborted`, not
+  `declined`.
+- A microphone gain set during a conference restarts the local audio in the mix on
+  Linux and Windows, which causes a short gap. On Android, iOS and macOS it takes
+  effect the next time the local user joins.
+- On Windows, ringtone and playback paths must fit the system code page. Other
+  characters are refused.
 - There is no setting for media encryption or TURN.
 
 ## What the plugin does and what your app does
