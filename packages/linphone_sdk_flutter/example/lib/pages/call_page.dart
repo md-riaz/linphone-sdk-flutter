@@ -66,6 +66,9 @@ class CallPage extends StatelessWidget {
                             call: selected,
                           ),
                         ),
+                        if (selected.conferenceId != null &&
+                            selected.conferenceId == controller.conference?.id)
+                          _Speakers(controller: controller),
                         for (final call in controller.ongoingCalls)
                           if (call.id != selected.id)
                             _OtherCall(controller: controller, call: call),
@@ -182,6 +185,33 @@ class _CallStatus extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+/// Who speaks in the conference, on adapters that can tell.
+class _Speakers extends StatelessWidget {
+  const _Speakers({required this.controller});
+
+  final SipController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final conference = controller.conference!;
+    final remote = conference.speakingCallIds;
+    final local = conference.localSpeaking;
+    if (remote == null && local == null) return const SizedBox.shrink();
+    final names = [
+      if (local ?? false) 'You',
+      for (final call in controller.calls)
+        if (remote?.contains(call.id) ?? false) controller.nameOf(call),
+    ];
+    // Always one line, so that the buttons below do not move.
+    return Text(
+      names.isEmpty ? 'Nobody is speaking' : 'Speaking: ${names.join(', ')}',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      textAlign: TextAlign.center,
     );
   }
 }

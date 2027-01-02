@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -38,6 +39,7 @@ import org.linphone.core.Factory;
 import org.linphone.core.GlobalState;
 import org.linphone.core.LoggingService;
 import org.linphone.core.MediaDirection;
+import org.linphone.core.MediaEncryption;
 import org.linphone.core.NatPolicy;
 import org.linphone.core.PayloadType;
 import org.linphone.core.Reason;
@@ -68,20 +70,23 @@ final class LinphoneSipEngine {
         default void stateChanged(String kind, String state) {
             stateChanged(kind, state, null, null, null, null, null, null);
         }
+        /** Entries wait in {@link LinphoneSipEngine#logs}. Called on any thread. */
+        default void logsAvailable() {}
     }
 
     /** The two SDK objects made from text. Host tests replace them: the SDK factory is native. */
     interface Sdk {
         Address address(String uri);
-        AuthInfo credential(String username, String userId, String password, String domain);
+        AuthInfo credential(String username, String userId, String password, String realm, String domain);
     }
 
     private static final Sdk LIBLINPHONE = new Sdk() {
         @Override public Address address(String uri) {
             return Factory.instance().createAddress(uri);
         }
-        @Override public AuthInfo credential(String username, String userId, String password, String domain) {
-            return Factory.instance().createAuthInfo(username, userId, password, null, null, domain);
+        @Override public AuthInfo credential(
+                String username, String userId, String password, String realm, String domain) {
+            return Factory.instance().createAuthInfo(username, userId, password, null, realm, domain);
         }
     };
 
@@ -126,6 +131,25 @@ final class LinphoneSipEngine {
     private static final Pattern STUN_SERVER = Pattern.compile("[A-Za-z0-9.\\-]+(:\\d{1,5})?");
     private static final String STANDALONE_ECHO_CANCELLER = "MSSpeexEC";
     private static final String MIXER_ECHO_CANCELLER = "MSWebRTCAEC";
+    private static final String NOISE_SUPPRESSOR = "MSNoiseSuppressor";
+    // Marks the TURN credential, which has no realm of its own. The SDK never
+    // answers a SIP challenge with it.
+    private static final String TURN_REALM = "linphone_sdk_flutter.turn";
+    private static final Pattern TURN_HOST = Pattern.compile("[A-Za-z0-9.\\-]+");
+    private static final Pattern HEADER_NAME = Pattern.compile("[A-Za-z0-9\\-.!%*_+`'~]+");
+    // Headers that the SIP stack writes itself, with their compact forms.
+    private static final Set<String> STACK_HEADERS = new HashSet<>(Arrays.asList(
+            "from", "f", "to", "t", "via", "v", "contact", "m", "call-id", "i", "cseq", "route",
+            "record-route", "max-forwards", "authorization", "proxy-authorization",
+            "content-length", "l", "content-type", "c", "expires", "allow", "supported", "k", "require"));
+    // Who speaks in the conference: a level above this in dBm0, until so many
+    // samples below it. The key of the local user is no call's pointer.
+    private static final long SPEAKER_SAMPLE_MS = 200L;
+    private static final float SPEAKING_DB = -35f;
+    private static final int QUIET_SAMPLES = 3;
+    private static final long LOCAL_USER = 0L;
+    // What the SDK returns when it has no level.
+    private static final float NO_LEVEL = -120f;
     // Never expose SDK memory addresses or reuse a public ID after shutdown.
     private static final AtomicLong NEXT_ID = new AtomicLong(1L);
 
@@ -151,6 +175,17 @@ final class LinphoneSipEngine {
     private final Map<Long, String> recordedPaths = new HashMap<>();
     // The calls that setCallMicrophoneMuted muted.
     private final Set<Long> mutedCalls = new HashSet<>();
+    // The calls that setCallSpeakerMuted muted.
+    private final Set<Long> speakerMutedCalls = new HashSet<>();
+    // Those speaking in the conference, with their quiet samples since.
+    private final Map<Long, Integer> speakers = new HashMap<>();
+    private boolean turnConfigured;
+    private boolean rootCaReplaced;
+    private String defaultRootCa;
+    // Set while logs are on.
+    private Integer savedLogMask;
+    /** Safe on any thread. */
+    final SipLogs logs;
     // Oldest first, until taken. It outlives the Flutter engine with this engine.
     private final ArrayDeque<Map<String, Object>> endedCalls = new ArrayDeque<>();
     private File recordingDirectory;
@@ -168,12 +203,14 @@ final class LinphoneSipEngine {
     private boolean ringtoneReplaced;
     private String defaultRingtone;
     private final Runnable sampleAudio = this::sampleConferenceAudio;
+    private final Runnable sampleSpeakers = this::sampleConferenceSpeakers;
 
     LinphoneSipEngine(Context context, Handler worker, Listener listener) {
         this.context = context;
         this.worker = worker;
         this.listener = listener;
         playback = new ManagedPlayback(worker);
+        logs = new SipLogs(listener::logsAvailable);
     }
 
     private final CoreListenerStub nativeListener = new CoreListenerStub() {
@@ -231,7 +268,10 @@ final class LinphoneSipEngine {
                 // Before the event, so that its handler can take the call.
                 if (state == Call.State.End || state == Call.State.Error) keepEndedCall(call);
                 // The SDK can lose the mute while it sets up the call's media.
-                else if (isLive(call)) applyCallMute(call);
+                else if (isLive(call)) {
+                    applyCallMute(call);
+                    applySpeakerMute(call);
+                }
                 emitCall(listener, call, state.name(), state);
             }
             if (state == Call.State.Released) {
@@ -247,6 +287,7 @@ final class LinphoneSipEngine {
                 armedPaths.remove(pointer);
                 recordedPaths.remove(pointer);
                 mutedCalls.remove(pointer);
+                speakerMutedCalls.remove(pointer);
             }
             // Another call can take the audio and leave the mixer. The SDK updates
             // conference membership and the joined flag around this callback.
@@ -301,6 +342,13 @@ final class LinphoneSipEngine {
 
     void register(String identityValue, String registrarValue, String username,
                   String password, String transportValue, String displayName, Long expirySeconds) {
+        register(identityValue, registrarValue, username, password, transportValue, displayName,
+                expirySeconds, null, null);
+    }
+
+    void register(String identityValue, String registrarValue, String username,
+                  String password, String transportValue, String displayName, Long expirySeconds,
+                  String outboundProxy, Map<String, String> headers) {
         if (registered != null) {
             throw new Failure("ACCOUNT_EXISTS", "Unregister the current SIP account first.");
         }
@@ -309,14 +357,21 @@ final class LinphoneSipEngine {
         }
         ensureNoCall();
         registered = add(identityValue, registrarValue, username, password, transportValue,
-                displayName, expirySeconds);
+                displayName, expirySeconds, outboundProxy, headers);
         announce(registered);
     }
 
     String addAccount(String identityValue, String registrarValue, String username,
                       String password, String transportValue, String displayName, Long expirySeconds) {
+        return addAccount(identityValue, registrarValue, username, password, transportValue,
+                displayName, expirySeconds, null, null);
+    }
+
+    String addAccount(String identityValue, String registrarValue, String username,
+                      String password, String transportValue, String displayName, Long expirySeconds,
+                      String outboundProxy, Map<String, String> headers) {
         SipAccount added = add(identityValue, registrarValue, username, password, transportValue,
-                displayName, expirySeconds);
+                displayName, expirySeconds, outboundProxy, headers);
         announce(added);
         return added.id;
     }
@@ -330,7 +385,13 @@ final class LinphoneSipEngine {
 
     private SipAccount add(String identityValue, String registrarValue, String username,
                            String password, String transportValue, String displayName,
-                           Long expirySeconds) {
+                           Long expirySeconds, String outboundProxy,
+                           Map<String, String> headers) {
+        requireHeaders(headers);
+        if (outboundProxy != null && outboundProxy.chars().anyMatch(
+                c -> c == 0 || c == '<' || c == '>' || Character.isWhitespace(c))) {
+            throw new Failure("INVALID_ARGUMENT", "Use a SIP or SIPS URI as the outbound proxy.");
+        }
         TransportType transport;
         switch (transportValue) {
             case "udp": transport = TransportType.Udp; break;
@@ -354,6 +415,7 @@ final class LinphoneSipEngine {
             throw new Failure("UNREGISTER_PENDING", "The previous account is still unregistering.");
         }
         check(registrar.setTransport(transport), "The registrar transport could not be applied.");
+        Address proxy = outboundProxy == null ? null : proxyAddress(outboundProxy, transport);
         String shownName = displayName == null ? "" : displayName.trim();
         if (!shownName.isEmpty()) {
             check(identity.setDisplayName(shownName), "The SDK rejected the display name.");
@@ -361,8 +423,15 @@ final class LinphoneSipEngine {
 
         AccountParams parameters = engine.createAccountParams();
         check(parameters.setIdentityAddress(identity), "The SDK rejected the SIP identity.");
-        check(parameters.setServerAddress(registrar), "The SDK rejected the SIP registrar.");
+        // The SDK always sends a REGISTER to the server address, whatever the
+        // routes say, so an outbound proxy takes the registrar's place there.
+        check(parameters.setServerAddress(proxy == null ? registrar : proxy),
+                "The SDK rejected the SIP registrar.");
         parameters.setOutboundProxyEnabled(true);
+        if (proxy != null) {
+            check(parameters.setRoutesAddresses(new Address[] {proxy}),
+                    "The SDK rejected the outbound proxy.");
+        }
         parameters.setPushNotificationAllowed(false);
         parameters.setRemotePushNotificationAllowed(false);
         parameters.setRegisterEnabled(true);
@@ -371,8 +440,9 @@ final class LinphoneSipEngine {
         // Match SDK account lookup by SIP identity user; the supplied
         // username is the actual Digest authentication user ID.
         AuthInfo credential = sdk.credential(identityUser,
-                identityUser.equals(username) ? null : username, password, domain);
+                identityUser.equals(username) ? null : username, password, null, domain);
         Account candidate = engine.createAccount(parameters);
+        if (headers != null) headers.forEach(candidate::addCustomHeader);
         SipAccount entry = new SipAccount(candidate, remoteUri(identity), identityUser, domain);
         boolean added = false;
         try {
@@ -478,7 +548,8 @@ final class LinphoneSipEngine {
         List<SipAccount> closed = new ArrayList<>();
         try {
             if (core != null) {
-                if (accounts.isEmpty() && retiring.isEmpty()) core.clearAllAuthInfo();
+                // Clearing all of them would take the TURN credential too.
+                if (accounts.isEmpty() && retiring.isEmpty() && !turnConfigured) core.clearAllAuthInfo();
                 else removeCredential(removed);
             }
         } catch (RuntimeException | LinkageError failure) {
@@ -574,7 +645,9 @@ final class LinphoneSipEngine {
                 "callStatistics", "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
                 "conferenceMicrophone", "conferenceAudioSummary", "playback", "userAgent",
                 "registrationRefresh", "multipleAccounts", "foregroundService", "recordingDirectory",
-                "endedCalls", "accountOptions", "incomingCallTimeout", "callMicrophone");
+                "endedCalls", "accountOptions", "incomingCallTimeout", "callMicrophone", "audioLevels",
+                "logs", "mediaEncryption", "turn", "accountRouting", "callHeaders", "audioProcessing",
+                "callSpeaker", "dtmfMode", "tlsPolicy", "callAudioDevices");
     }
 
     List<Map<String, Object>> getCalls() {
@@ -601,6 +674,7 @@ final class LinphoneSipEngine {
             if (armed != null) info.put("recordFilePath", armed);
             putTimes(info, call);
             info.put("microphoneMuted", isCallMuted(call));
+            info.put("speakerMuted", speakerMutedCalls.contains(call.getNativePointer()));
             calls.add(info);
         }
         return calls;
@@ -612,6 +686,11 @@ final class LinphoneSipEngine {
     }
 
     String dialCall(String uri, String recordFilePath, String accountId) {
+        return dialCall(uri, recordFilePath, accountId, null);
+    }
+
+    String dialCall(String uri, String recordFilePath, String accountId, Map<String, String> headers) {
+        requireHeaders(headers);
         if (accountId == null && accounts.size() > 1) {
             throw new Failure("ACCOUNT_REQUIRED", "Choose the SIP account for this call.");
         }
@@ -627,6 +706,7 @@ final class LinphoneSipEngine {
         CallParams params = audioParams(null);
         // The account gives the call its identity, route and transport.
         params.setAccount(from.account);
+        if (headers != null) headers.forEach(params::addCustomHeader);
         String armed = armRecording(params, recordFilePath);
         if (activeCall() == null) {
             core.setMicEnabled(true);
@@ -637,6 +717,36 @@ final class LinphoneSipEngine {
         callAccounts.put(call.getNativePointer(), from.id);
         if (armed != null) armedPaths.put(call.getNativePointer(), armed);
         return idFor(call);
+    }
+
+    /** From the latest SIP message of the other side that the SDK keeps, or null. */
+    String getCallHeader(String callId, String name) {
+        requireHeaderName(name);
+        CallParams remote = requireCall(callId).getRemoteParams();
+        return remote == null ? null : remote.getCustomHeader(name);
+    }
+
+    private static void requireHeaderName(String name) {
+        if (!HEADER_NAME.matcher(name).matches()) {
+            throw new Failure("INVALID_ARGUMENT", "A header name must be a SIP token.");
+        }
+    }
+
+    private static void requireHeaders(Map<String, String> headers) {
+        if (headers == null) return;
+        headers.forEach((name, value) -> {
+            requireHeaderName(name);
+            if (STACK_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
+                throw new Failure("INVALID_ARGUMENT", "This header belongs to the SIP stack.");
+            }
+            requireOneLine(value);
+        });
+    }
+
+    private static void requireOneLine(String value) {
+        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0 || value.indexOf('\0') >= 0) {
+            throw new Failure("INVALID_ARGUMENT", "A value for SIP cannot hold CR, LF or NUL.");
+        }
     }
 
     void answer() {
@@ -1063,10 +1173,30 @@ final class LinphoneSipEngine {
         for (Call call : liveCalls()) applyCallMute(call);
     }
 
-    // In the conference its microphone rules, so a call's own mute ends here.
+    // In the conference its microphone rules, so a call's own mutes end here.
     private void clearCallMute(Call call) {
         mutedCalls.remove(call.getNativePointer());
         if (call.getMicrophoneMuted()) call.setMicrophoneMuted(false);
+        if (speakerMutedCalls.remove(call.getNativePointer())) call.setSpeakerMuted(false);
+    }
+
+    /** Not playing one call here. The other side still hears the user. */
+    void setCallSpeakerMuted(String callId, boolean muted) {
+        Call call = requireCall(callId);
+        if (call.getConference() != null) {
+            throw new Failure("INVALID_CALL_STATE", "A call in the conference cannot be muted on its own.");
+        }
+        if (muted) speakerMutedCalls.add(call.getNativePointer());
+        else speakerMutedCalls.remove(call.getNativePointer());
+        call.setSpeakerMuted(muted);
+    }
+
+    // The SDK keeps this in the audio stream, so it is lost while there is none.
+    private void applySpeakerMute(Call call) {
+        if (speakerMutedCalls.contains(call.getNativePointer()) && call.getConference() == null
+                && !call.getSpeakerMuted()) {
+            call.setSpeakerMuted(true);
+        }
     }
 
     private static File recordingFile(String filePath) {
@@ -1276,6 +1406,44 @@ final class LinphoneSipEngine {
         audioSummary = runningAudio;
         worker.removeCallbacks(sampleAudio);
         worker.postDelayed(sampleAudio, AUDIO_SAMPLE_MS);
+        worker.removeCallbacks(sampleSpeakers);
+        worker.postDelayed(sampleSpeakers, SPEAKER_SAMPLE_MS);
+    }
+
+    // The SDK's own speaking callback needs a remote mixer, so the levels are read.
+    private void sampleConferenceSpeakers() {
+        if (conference == null || core == null || ownershipFenced) return;
+        boolean active = conference.getState() == Conference.State.Created;
+        Set<Long> present = new HashSet<>();
+        for (Call call : conferenceCalls()) {
+            long pointer = call.getNativePointer();
+            present.add(pointer);
+            if (active && call.getState() == Call.State.StreamsRunning) hear(pointer, call.getPlayVolume());
+            else speakers.remove(pointer);
+        }
+        // Without the local user in the mixer the SDK reports 0 dBm0, not silence.
+        if (active && localUserCanSpeak()) {
+            present.add(LOCAL_USER);
+            hear(LOCAL_USER, conference.getInputVolume());
+        }
+        speakers.keySet().retainAll(present);
+        syncConference();
+        worker.postDelayed(sampleSpeakers, SPEAKER_SAMPLE_MS);
+    }
+
+    private boolean localUserCanSpeak() {
+        return conference.isIn() && !conference.getMicrophoneMuted() && core.isMicEnabled();
+    }
+
+    private void hear(long who, float level) {
+        if (level > SPEAKING_DB) {
+            speakers.put(who, 0);
+            return;
+        }
+        Integer quiet = speakers.get(who);
+        if (quiet == null) return;
+        if (quiet + 1 >= QUIET_SAMPLES) speakers.remove(who);
+        else speakers.put(who, quiet + 1);
     }
 
     private void sampleConferenceAudio() {
@@ -1292,13 +1460,21 @@ final class LinphoneSipEngine {
 
     private Map<String, Object> conferenceSnapshot(Conference.State state) {
         List<String> members = new ArrayList<>();
-        for (Call call : conferenceCalls()) members.add(idFor(call));
+        List<String> speaking = new ArrayList<>();
+        boolean active = state == Conference.State.Created;
+        for (Call call : conferenceCalls()) {
+            members.add(idFor(call));
+            if (active && speakers.containsKey(call.getNativePointer())) speaking.add(idFor(call));
+        }
         Map<String, Object> snapshot = new HashMap<>();
         snapshot.put("id", conferenceId);
         snapshot.put("state", state.name());
         snapshot.put("joined", conference.isIn());
         snapshot.put("callIds", members);
         snapshot.put("microphoneMuted", conference.getMicrophoneMuted());
+        snapshot.put("speakingCallIds", speaking);
+        snapshot.put("localSpeaking",
+                active && speakers.containsKey(LOCAL_USER) && localUserCanSpeak());
         return snapshot;
     }
 
@@ -1347,6 +1523,7 @@ final class LinphoneSipEngine {
             if (codec != null && !codec.isEmpty()) leg.put("codec", codec);
             if (payload.getClockRate() > 0) leg.put("clockRateHz", payload.getClockRate());
         }
+        putMedia(leg, call, params);
         CallStats stats = call.getAudioStats();
         if (stats == null) return leg;
         long sent = stats.getRtpPacketSent();
@@ -1370,6 +1547,40 @@ final class LinphoneSipEngine {
         Double jitterBuffer = finite(stats.getJitterBufferSizeMs());
         if (jitterBuffer != null && jitterBuffer > 0) leg.put("jitterBufferMs", jitterBuffer);
         return leg;
+    }
+
+    // Levels, quality and encryption, while the call has media.
+    private static void putMedia(Map<String, Object> leg, Call call, CallParams params) {
+        switch (call.getState()) {
+            case StreamsRunning:
+            case Pausing:
+            case Paused:
+            case PausedByRemote:
+            case Resuming:
+            case Updating:
+            case UpdatedByRemote:
+            case Referred: break;
+            default: return;
+        }
+        putLevel(leg, "receivedLevelDb", call.getPlayVolume());
+        // A leg in the mixer sends the mix; its own level meter stands still then.
+        if (call.getConference() == null) putLevel(leg, "sentLevelDb", call.getRecordVolume());
+        Double quality = finite(call.getCurrentQuality());
+        if (quality != null && quality >= 0) leg.put("quality", quality);
+        MediaEncryption encryption = params == null ? null : params.getMediaEncryption();
+        if (encryption == null) return;
+        switch (encryption) {
+            case None: leg.put("mediaEncryption", "none"); break;
+            case SRTP: leg.put("mediaEncryption", "srtp"); break;
+            case DTLS: leg.put("mediaEncryption", "dtlsSrtp"); break;
+            case ZRTP: leg.put("mediaEncryption", "zrtp"); break;
+            default: break;
+        }
+    }
+
+    private static void putLevel(Map<String, Object> leg, String key, float level) {
+        Double value = finite(level);
+        if (value != null && value > NO_LEVEL) leg.put(key, value);
     }
 
     private static Double finite(float value) {
@@ -1472,6 +1683,8 @@ final class LinphoneSipEngine {
 
     private void clearConference() {
         if (runningAudio != null) runningAudio.end();
+        worker.removeCallbacks(sampleSpeakers);
+        speakers.clear();
         runningAudio = null;
         conference = null;
         conferenceId = null;
@@ -1510,6 +1723,21 @@ final class LinphoneSipEngine {
             core.setDefaultOutputAudioDevice(output);
             if (activeCall() != null) core.setOutputAudioDevice(output);
         }
+    }
+
+    /** Only this call; the devices of later calls stay as they are. */
+    void setCallAudioDevices(String callId, String inputId, String outputId) {
+        Call call = requireCall(callId);
+        if (call.getConference() != null) {
+            throw new Failure("INVALID_CALL_STATE", "The conference chooses the devices of this call.");
+        }
+        if (inputId == null && outputId == null) {
+            throw new Failure("INVALID_ARGUMENT", "Specify a microphone or speaker device ID.");
+        }
+        AudioDevice input = findAudioDevice(inputId, AudioDevice.Capabilities.CapabilityRecord);
+        AudioDevice output = findAudioDevice(outputId, AudioDevice.Capabilities.CapabilityPlay);
+        if (input != null) call.setInputAudioDevice(input);
+        if (output != null) call.setOutputAudioDevice(output);
     }
 
     private AudioDevice findAudioDevice(String id, AudioDevice.Capabilities capability) {
@@ -1586,7 +1814,166 @@ final class LinphoneSipEngine {
         policy.setIceEnabled(iceEnabled);
         policy.setTurnEnabled(false);
         policy.setUpnpEnabled(false);
+        removeTurnCredential(engine);
         engine.setNatPolicy(policy);
+    }
+
+    /** ICE with a TURN server, which the SDK also uses as the STUN server. */
+    void setTurnNatPolicy(String stunServer, boolean iceEnabled, String host, long port,
+                          String username, String password, String transport) {
+        if (!iceEnabled || stunServer != null) {
+            throw new Failure("INVALID_ARGUMENT", "A TURN server needs ICE and no separate STUN server.");
+        }
+        if (!TURN_HOST.matcher(host).matches() || port < 1 || port > 65535) {
+            throw new Failure("INVALID_ARGUMENT", "Use a TURN host and a port from 1 to 65535.");
+        }
+        requireOneLine(username);
+        requireOneLine(password);
+        if (!"udp".equals(transport) && !"tcp".equals(transport) && !"tls".equals(transport)) {
+            throw new Failure("INVALID_ARGUMENT", "Use TURN transport udp, tcp, or tls.");
+        }
+        Core engine = startCore();
+        NatPolicy policy = engine.createNatPolicy();
+        if (policy == null) throw new Failure("SDK_REJECTED", "The SDK could not create a NAT policy.");
+        policy.setStunServer(host + ":" + port);
+        policy.setStunServerUsername(username);
+        policy.setStunEnabled(true);
+        policy.setIceEnabled(true);
+        policy.setTurnEnabled(true);
+        policy.setUdpTurnTransportEnabled("udp".equals(transport));
+        policy.setTcpTurnTransportEnabled("tcp".equals(transport));
+        policy.setTlsTurnTransportEnabled("tls".equals(transport));
+        policy.setUpnpEnabled(false);
+        removeTurnCredential(engine);
+        engine.addAuthInfo(sdk.credential(username, null, password, TURN_REALM, null));
+        turnConfigured = true;
+        // The SDK looks TURN up by the user name alone and takes the first entry
+        // with a realm other than the TURN server's: ours, or an account's once
+        // its server has asked for it. So the others go behind ours.
+        for (AuthInfo info : engine.getAuthInfoList()) {
+            if (username.equals(info.getUsername()) && !TURN_REALM.equals(info.getRealm())) {
+                engine.removeAuthInfo(info);
+                engine.addAuthInfo(info);
+            }
+        }
+        engine.setNatPolicy(policy);
+    }
+
+    private void removeTurnCredential(Core engine) {
+        if (!turnConfigured) return;
+        for (AuthInfo info : engine.getAuthInfoList()) {
+            if (TURN_REALM.equals(info.getRealm())) engine.removeAuthInfo(info);
+        }
+        turnConfigured = false;
+    }
+
+    /** Null turns logs off. */
+    void setLogLevel(String level) {
+        if (level != null) SipLogs.mask(level); // Rejects other values.
+        logs.setLevel(level);
+        if (level != null) startCore();
+        applyLogLevel();
+    }
+
+    // Only ever adds to the SDK's own mask, so that audio faults stay counted.
+    private void applyLogLevel() {
+        if (loggingService == null) return;
+        String level = logs.level();
+        if (level == null) {
+            if (savedLogMask != null) loggingService.setLogLevelMask(savedLogMask);
+            savedLogMask = null;
+            return;
+        }
+        if (savedLogMask == null) savedLogMask = loggingService.getLogLevelMask();
+        loggingService.setLogLevelMask(savedLogMask | SipLogs.mask(level));
+    }
+
+    void setMediaEncryption(String value, boolean mandatory) {
+        MediaEncryption encryption;
+        switch (value) {
+            case "none": encryption = MediaEncryption.None; break;
+            case "srtp": encryption = MediaEncryption.SRTP; break;
+            case "dtlsSrtp": encryption = MediaEncryption.DTLS; break;
+            default: throw new Failure("INVALID_ARGUMENT", "Use media encryption none, srtp, or dtlsSrtp.");
+        }
+        if (mandatory && encryption == MediaEncryption.None) {
+            throw new Failure("INVALID_ARGUMENT", "Mandatory encryption needs an encryption.");
+        }
+        Core engine = startCore();
+        if (encryption != MediaEncryption.None && !engine.isMediaEncryptionSupported(encryption)) {
+            throw new Failure("UNSUPPORTED", "This SDK was built without that media encryption.");
+        }
+        check(engine.setMediaEncryption(encryption), "The SDK could not set the media encryption.");
+        engine.setMediaEncryptionMandatory(mandatory);
+    }
+
+    /** Null leaves a setting as it is. */
+    void setAudioProcessing(Boolean echoCancellation, Boolean noiseSuppression, Boolean automaticGain) {
+        if (echoCancellation == null && noiseSuppression == null && automaticGain == null) {
+            throw new Failure("INVALID_ARGUMENT", "Choose at least one audio processing setting.");
+        }
+        Core engine = startCore();
+        // Checked first, so that a refusal changes nothing.
+        if (Boolean.TRUE.equals(noiseSuppression) && !engine.isMediaFilterSupported(NOISE_SUPPRESSOR)) {
+            throw new Failure("UNSUPPORTED", "This SDK has no noise suppression filter.");
+        }
+        if (Boolean.TRUE.equals(automaticGain) && !engine.isMediaFilterSupported("MSVolume")) {
+            throw new Failure("UNSUPPORTED", "This SDK has no automatic gain filter.");
+        }
+        if (echoCancellation != null) engine.setEchoCancellationEnabled(echoCancellation);
+        if (noiseSuppression != null) engine.setNoiseSuppressionEnabled(noiseSuppression);
+        if (automaticGain != null) engine.setAgcEnabled(automaticGain);
+    }
+
+    void setSpeakerGain(double decibels) {
+        float gain = (float) decibels;
+        if (finite(gain) == null) throw new Failure("INVALID_ARGUMENT", "The speaker gain must be finite.");
+        Core engine = startCore();
+        boolean changed = engine.getPlaybackGainDb() != gain;
+        engine.setPlaybackGainDb(gain);
+        // The SDK applies the gain to a muted current call too, which would play it.
+        for (Call call : liveCalls()) {
+            if (speakerMutedCalls.contains(call.getNativePointer())) call.setSpeakerMuted(true);
+        }
+        // The mixer's local stream reads the gain only when it is created, so
+        // join again. While another call locks the audio the SDK would not let
+        // the local user back in; the gain then applies at the next join.
+        if (changed && conference != null && conference.isIn() && !engine.soundResourcesLocked()) {
+            conference.leave();
+            enterMixer(conference);
+            syncConference();
+        }
+    }
+
+    void setDtmfMode(String mode) {
+        if (!"rfc4733".equals(mode) && !"sipInfo".equals(mode)) {
+            throw new Failure("INVALID_ARGUMENT", "Use DTMF mode rfc4733 or sipInfo.");
+        }
+        Core engine = startCore();
+        engine.setUseRfc2833ForDtmf("rfc4733".equals(mode));
+        engine.setUseInfoForDtmf("sipInfo".equals(mode));
+    }
+
+    /** A null path restores the SDK's own roots. */
+    void setTlsPolicy(String rootCertificatesPath, boolean verifyServer) {
+        if (rootCertificatesPath != null) {
+            File file = new File(rootCertificatesPath);
+            requireOneLine(rootCertificatesPath);
+            if (!file.isAbsolute() || !file.isFile() || !file.canRead()) {
+                throw new Failure("INVALID_ARGUMENT", "Use an absolute path to an existing PEM file.");
+            }
+        }
+        Core engine = startCore();
+        if (rootCertificatesPath != null) {
+            if (!rootCaReplaced) defaultRootCa = engine.getRootCa();
+            rootCaReplaced = true;
+            engine.setRootCa(rootCertificatesPath);
+        } else if (rootCaReplaced) {
+            rootCaReplaced = false;
+            engine.setRootCa(defaultRootCa);
+        }
+        engine.verifyServerCertificates(verifyServer);
+        engine.verifyServerCn(verifyServer);
     }
 
     void setMicrophoneGain(double decibels) {
@@ -1671,7 +2058,9 @@ final class LinphoneSipEngine {
         recordingDirectory = null;
         endedCalls.clear();
         try {
+            logs.setLevel(null);
             close();
+            logs.clear();
             for (Map.Entry<String, File> entry : finalizeFiles.entrySet()) {
                 listener.stateChanged("recording",
                         ManagedRecordingWav.isFinalized(entry.getValue()) ? "Stopped" : "Failed",
@@ -1705,6 +2094,10 @@ final class LinphoneSipEngine {
         armedPaths.clear();
         recordedPaths.clear();
         mutedCalls.clear();
+        speakerMutedCalls.clear();
+        turnConfigured = false;
+        rootCaReplaced = false;
+        defaultRootCa = null;
         clearConference();
         audioSummary = null;
         ringtoneReplaced = false;
@@ -1740,6 +2133,9 @@ final class LinphoneSipEngine {
 
     private void removeLogListener() {
         if (loggingService == null) return;
+        if (savedLogMask != null) loggingService.setLogLevelMask(savedLogMask);
+        savedLogMask = null;
+        loggingService.removeListener(logs);
         loggingService.removeListener(audioFaults);
         loggingService = null;
     }
@@ -1778,6 +2174,9 @@ final class LinphoneSipEngine {
             // Factory.enableLogcatLogs(true) after the Core has started.
             loggingService = factory.getLoggingService();
             loggingService.addListener(audioFaults);
+            // Added once: removing a listener of a running Core is not safe.
+            loggingService.addListener(logs);
+            applyLogLevel();
             check(starting.start(), "Liblinphone could not start.");
             return starting;
         } catch (RuntimeException | LinkageError failure) {
@@ -1895,11 +2294,16 @@ final class LinphoneSipEngine {
         }
     }
 
-    /** Numbers and the reason name only: SIP phrases can carry personal data. */
+    /** The phrase is the server's text: it can carry personal data. */
     private static Map<String, Object> sipResult(ErrorInfo info) {
         if (info == null) return null;
         Map<String, Object> result = new HashMap<>();
-        if (info.getProtocolCode() > 0) result.put("sipCode", info.getProtocolCode());
+        if (info.getProtocolCode() > 0) {
+            result.put("sipCode", info.getProtocolCode());
+            // Without a code there was no SIP answer to quote.
+            String phrase = info.getPhrase();
+            if (phrase != null && !phrase.isEmpty()) result.put("message", phrase);
+        }
         Reason reason = info.getReason();
         if (reason != null && reason != Reason.None) result.put("reason", reason.name());
         if (info.getRetryAfter() > 0) result.put("retryAfterSeconds", info.getRetryAfter());
@@ -1954,6 +2358,23 @@ final class LinphoneSipEngine {
         if (activeCall() != null) {
             throw new Failure("CALL_ACTIVE", "End the current call first.");
         }
+    }
+
+    /** The account's transport applies unless the proxy names its own. */
+    private Address proxyAddress(String uri, TransportType transport) {
+        Address proxy = parseAddress(uri, false);
+        boolean secure = uri.regionMatches(true, 0, "sips:", 0, 5);
+        if (secure && transport != TransportType.Tls) {
+            throw new Failure("INVALID_ARGUMENT", "A SIPS outbound proxy requires TLS.");
+        }
+        if (!secure && !uri.toLowerCase(Locale.ROOT).contains(";transport=")) {
+            check(proxy.setTransport(transport), "The proxy transport could not be applied.");
+        }
+        // Otherwise a TLS account would send its REGISTER unencrypted.
+        if (!secure && transport == TransportType.Tls && proxy.getTransport() != TransportType.Tls) {
+            throw new Failure("INVALID_ARGUMENT", "A TLS account requires a TLS outbound proxy.");
+        }
+        return proxy;
     }
 
     private Address parseAddress(String uri, boolean requireUser) {

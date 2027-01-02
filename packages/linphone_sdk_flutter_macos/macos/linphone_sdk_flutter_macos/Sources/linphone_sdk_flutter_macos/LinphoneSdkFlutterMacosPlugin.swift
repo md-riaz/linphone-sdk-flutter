@@ -216,7 +216,7 @@ private final class SipEngine {
         let sdk = ManagedCallControls.coreStarters.contains(method) ? try startCore() : core
         return try controls.handle(
             method, args: args, sdk: sdk,
-            dial: { try self.startCall($0, recordPath: $1, accountId: $2) },
+            dial: { try self.startCall($0, recordPath: $1, accountId: $2, headers: $3) },
             answer: { try self.answerCall($0, recordPath: $1) })
     }
 
@@ -298,9 +298,11 @@ private final class SipEngine {
             passwd: password, ha1: nil, realm: nil, domain: domain
         )
         // Added accounts send calls through their registrar even to other domains.
-        // The register account keeps the SDK's routing, as before.
-        if !isRegisterAccount { try params.setRoutesaddresses(newValue: [registrarAddress]) }
+        // The register account keeps the SDK's routing, as before. An outbound
+        // proxy is the route of either.
+        try options.route(params, registrar: registrarAddress, isRegisterAccount: isRegisterAccount)
         let newAccount = try core.createAccount(params: params)
+        options.addHeaders(to: newAccount)
         return try accounts.add(newAccount, newAuth, isRegisterAccount: isRegisterAccount, to: core).id
     }
 
@@ -371,10 +373,12 @@ private final class SipEngine {
         guard activeCall == nil else {
             throw SipFailure("CALL_ACTIVE", "Use dialCall to place a separate call.")
         }
-        _ = try startCall(uri, recordPath: nil, accountId: nil)
+        _ = try startCall(uri, recordPath: nil, accountId: nil, headers: [])
     }
 
-    private func startCall(_ uri: String, recordPath: String?, accountId: String?) throws -> Call {
+    private func startCall(
+        _ uri: String, recordPath: String?, accountId: String?, headers: [(name: String, value: String)]
+    ) throws -> Call {
         guard shutdownDeadline == nil else {
             throw SipFailure("NOT_REGISTERED", "Wait for SIP registration before placing a call.")
         }
@@ -388,6 +392,7 @@ private final class SipEngine {
         }
         let params = try audioCallParams(core: core, call: nil)
         params.account = entry.account
+        for header in headers { params.addCustomHeader(headerName: header.name, headerValue: header.value) }
         let path = controls.recordFile(recordPath)
         params.recordFile = path
         core.micEnabled = true

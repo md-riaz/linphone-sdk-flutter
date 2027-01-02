@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <bctoolbox/list.h>
@@ -100,6 +101,15 @@ inline void RemoveCredentials(LinphoneCore* core, const LinphoneAddress* identit
   for (const auto* auth : matches) linphone_core_remove_auth_info(core, auth);
 }
 
+// How an account reaches its registrar, beyond the account parameters.
+struct AccountRouting {
+  // The first hop of REGISTER and calls. The SDK always sends a REGISTER to the
+  // account's server address, whatever its routes say, and names the identity's
+  // domain in it, so the proxy takes the registrar's place there.
+  const LinphoneAddress* outbound_proxy = nullptr;
+  std::vector<std::pair<std::string, std::string>> headers;  // In its REGISTER.
+};
+
 // In the order added. Pointers to entries are valid until the next change.
 class SipAccounts {
  public:
@@ -134,13 +144,18 @@ class SipAccounts {
   }
 
   // Adds a credential and an account for an identity that no entry has. The
-  // username is the Digest login. An account that is not from register sends
-  // its calls through its registrar. A failure leaves nothing behind.
+  // username is the Digest login. An account without an outbound proxy that is
+  // not from register sends its calls through its registrar. A failure leaves
+  // nothing behind.
   bool Add(LinphoneCore* core, LinphoneAccountParams* params, const LinphoneAddress* identity,
-           const char* username, const char* password, const std::string& id, bool from_register) {
+           const char* username, const char* password, const std::string& id, bool from_register,
+           const AccountRouting& routing = {}) {
     // The SDK finds credentials by the user and domain of the identity. The
     // optional user ID overrides the Digest login where it differs.
-    if (!from_register && !RouteThroughRegistrar(params)) return false;
+    const LinphoneAddress* route = routing.outbound_proxy;
+    if (route && linphone_account_params_set_server_address(params, route) != 0) return false;
+    if (!route && !from_register) route = linphone_account_params_get_server_address(params);
+    if (route && !SetRoute(params, route)) return false;
     const char* user = linphone_address_get_username(identity);
     LinphoneAuthInfo* auth = linphone_factory_create_auth_info(
         linphone_factory_get(), user, std::string_view(user) == username ? nullptr : username,
@@ -153,6 +168,10 @@ class SipAccounts {
     }
     linphone_core_add_auth_info(core, auth);
     linphone_auth_info_unref(auth);
+    // Before the SDK sends the first REGISTER.
+    for (const auto& [name, value] : routing.headers) {
+      linphone_account_add_custom_header(account, name.c_str(), value.c_str());
+    }
     // Listed first: the SDK may report a state while it adds the account.
     entries.push_back({id, account, from_register, std::nullopt, false});
     if (linphone_core_add_account(core, account) != 0) {
@@ -187,9 +206,8 @@ class SipAccounts {
 
  private:
   // Without a route the SDK sends calls to other domains there directly.
-  static bool RouteThroughRegistrar(LinphoneAccountParams* params) {
-    const LinphoneAddress* server = linphone_account_params_get_server_address(params);
-    bctbx_list_t* routes = bctbx_list_append(nullptr, const_cast<LinphoneAddress*>(server));
+  static bool SetRoute(LinphoneAccountParams* params, const LinphoneAddress* route) {
+    bctbx_list_t* routes = bctbx_list_append(nullptr, const_cast<LinphoneAddress*>(route));
     const bool accepted = linphone_account_params_set_routes_addresses(params, routes) == 0;
     bctbx_list_free(routes);
     return accepted;

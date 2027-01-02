@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../sip_controller.dart';
 import '../widgets/avatar.dart';
+import 'diagnostics_page.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({required this.controller, super.key});
@@ -80,6 +81,13 @@ class SettingsPage extends StatelessWidget {
         _Section(
           title: 'About',
           children: [
+            if (controller.supports(SipCapability.logs))
+              ListTile(
+                leading: const Icon(Icons.bug_report_outlined),
+                title: const Text('Diagnostics'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => showDiagnostics(context, controller),
+              ),
             ListTile(
               leading: const Icon(Icons.info_outline),
               title: Text('linphone_sdk_flutter ${info.packageVersion}'),

@@ -9,6 +9,7 @@
 #include <string>
 
 #include "local_conference.h"
+#include "sip_rules.h"
 
 // Call and registration details shared by the Linux and Windows adapters. Keep
 // both copies identical. An empty value means that the SDK does not know it.
@@ -63,11 +64,13 @@ inline const char* OutcomeName(LinphoneCallStatus status) {
   return nullptr;
 }
 
-// Never contains the phrase or a warning: servers can put identities there.
+// Never contains a warning. `message` is the server's own text, which can name
+// identities: untrusted, for display only.
 struct SipResult {
   int sip_code = 0;
   const char* reason = nullptr;
   int retry_after_seconds = 0;
+  std::string message = {};  // The reason phrase of the last SIP answer.
 
   bool empty() const { return sip_code <= 0 && !reason && retry_after_seconds <= 0; }
 };
@@ -79,6 +82,8 @@ inline SipResult ReadSipResult(const LinphoneErrorInfo* info) {
   const auto reason = linphone_error_info_get_reason(info);
   if (reason != LinphoneReasonNone) result.reason = ReasonName(reason);
   result.retry_after_seconds = linphone_error_info_get_retry_after(info);
+  const char* phrase = linphone_error_info_get_phrase(info);
+  if (result.sip_code > 0 && phrase) result.message = CleanUtf8(phrase);
   return result;
 }
 

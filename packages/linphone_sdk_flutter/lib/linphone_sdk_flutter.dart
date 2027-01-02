@@ -9,6 +9,8 @@ export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_pla
     show
         SipAccount,
         SipAccountId,
+        SipAudioDirection,
+        SipAudioFault,
         SipAudioCodec,
         SipAudioCodecId,
         SipAudioDevice,
@@ -26,7 +28,13 @@ export 'package:linphone_sdk_flutter_platform_interface/linphone_sdk_flutter_pla
         SipRejectReason,
         SipResult,
         SipRegistrationPhase,
+        SipDtmfMode,
         SipDtmfTone,
+        SipLogEntry,
+        SipLogLevel,
+        SipMediaEncryption,
+        SipTurnServer,
+        SipTurnTransport,
         SipEndedCall,
         SipRecordingPath,
         SipCall,
@@ -68,6 +76,11 @@ final class LinphoneSdk {
   /// [registrationExpiry] is the lifetime to ask the registrar for, in whole
   /// seconds; the registrar may answer with another. Without it the SDK default
   /// applies. Both need [SipCapability.accountOptions].
+  ///
+  /// [outboundProxy], a `sip:` or `sips:` URI, is the route of the account: it
+  /// takes the place of [registrar], which is then not sent anywhere.
+  /// [headers] are added to its REGISTER; see [dialCall] for the allowed
+  /// headers. Both need [SipCapability.accountRouting].
   Future<void> register({
     required String identity,
     required String registrar,
@@ -76,11 +89,28 @@ final class LinphoneSdk {
     SipTransport transport = SipTransport.tls,
     String? displayName,
     Duration? registrationExpiry,
+    String? outboundProxy,
+    Map<String, String>? headers,
   }) async {
     final name = _displayName(displayName);
     _requireExpiry(registrationExpiry);
+    _requireProxy(outboundProxy);
+    final extra = _headers(headers);
     final platform = _managedPlatform();
     linphoneSdkMode.claimManaged();
+    if (outboundProxy != null || extra != null) {
+      return platform.registerWithRouting(
+        identity: identity,
+        registrar: registrar,
+        username: username,
+        password: password,
+        transport: transport,
+        displayName: name,
+        registrationExpiry: registrationExpiry,
+        outboundProxy: outboundProxy,
+        headers: extra,
+      );
+    }
     await platform.register(
       identity: identity,
       registrar: registrar,
@@ -110,11 +140,28 @@ final class LinphoneSdk {
     SipTransport transport = SipTransport.tls,
     String? displayName,
     Duration? registrationExpiry,
+    String? outboundProxy,
+    Map<String, String>? headers,
   }) async {
     final name = _displayName(displayName);
     _requireExpiry(registrationExpiry);
+    _requireProxy(outboundProxy);
+    final extra = _headers(headers);
     final platform = _managedPlatform();
     linphoneSdkMode.claimManaged();
+    if (outboundProxy != null || extra != null) {
+      return platform.addAccountWithRouting(
+        identity: identity,
+        registrar: registrar,
+        username: username,
+        password: password,
+        transport: transport,
+        displayName: name,
+        registrationExpiry: registrationExpiry,
+        outboundProxy: outboundProxy,
+        headers: extra,
+      );
+    }
     return platform.addAccount(
       identity: identity,
       registrar: registrar,
@@ -174,16 +221,33 @@ final class LinphoneSdk {
   /// [accountId] chooses the account and needs
   /// [SipCapability.multipleAccounts]. Without it the only account is used;
   /// with several the call fails with `ACCOUNT_REQUIRED`.
+  ///
+  /// [headers] are added to the INVITE and need [SipCapability.callHeaders].
+  /// Names are RFC 3261 tokens, and values cannot hold CR, LF or NUL. Headers
+  /// that the SIP stack owns are refused, in their short forms too: From, To,
+  /// Via, Contact, Call-ID, CSeq, Route, Record-Route, Max-Forwards,
+  /// Authorization, Proxy-Authorization, Content-Length, Content-Type,
+  /// Expires, Allow, Supported and Require.
   Future<SipCallId> dialCall(
     Uri uri, {
     SipRecordingPath? recordFilePath,
     SipAccountId? accountId,
+    Map<String, String>? headers,
   }) => _usingManaged((platform) {
     _requireSipUri(uri);
+    if (accountId != null) _requireValue(accountId.value, 'accountId');
+    final extra = _headers(headers);
+    if (extra != null) {
+      return platform.dialCallWithHeaders(
+        uri,
+        headers: extra,
+        recordFilePath: recordFilePath,
+        accountId: accountId,
+      );
+    }
     if (accountId == null) {
       return platform.dialCall(uri, recordFilePath: recordFilePath);
     }
-    _requireValue(accountId.value, 'accountId');
     return platform.dialAccountCall(
       accountId,
       uri,
@@ -372,16 +436,29 @@ final class LinphoneSdk {
       _usingManaged((platform) => platform.getAudioDevices());
 
   /// Selects currently available routes; omitted routes are left unchanged.
+  ///
+  /// With [callId] only that call changes, and later calls keep the devices
+  /// chosen before. It is refused for a call in the conference and needs
+  /// [SipCapability.callAudioDevices].
   Future<void> setAudioDevices({
     SipAudioDeviceId? inputId,
     SipAudioDeviceId? outputId,
+    SipCallId? callId,
   }) => _usingManaged((platform) {
     if (inputId == null && outputId == null) {
       throw ArgumentError('Specify an input or output device ID.');
     }
     if (inputId != null) _requireValue(inputId.value, 'inputId');
     if (outputId != null) _requireValue(outputId.value, 'outputId');
-    return platform.setAudioDevices(inputId: inputId, outputId: outputId);
+    if (callId == null) {
+      return platform.setAudioDevices(inputId: inputId, outputId: outputId);
+    }
+    _requireValue(callId.value, 'callId');
+    return platform.setCallAudioDevices(
+      callId,
+      inputId: inputId,
+      outputId: outputId,
+    );
   });
 
   /// Reads the audio statistics of one call once.
@@ -419,19 +496,43 @@ final class LinphoneSdk {
   /// Sets how new calls find a media path through NAT.
   ///
   /// [stunServer] is `host` or `host:port`; null turns STUN off. The STUN
-  /// server sees the device's public address. TURN is not supported. Set it
-  /// again after [shutdown]. Requires [SipCapability.natPolicy].
-  Future<void> setNatPolicy({String? stunServer, bool iceEnabled = false}) =>
-      _configuring((platform) {
-        if (stunServer != null &&
-            !RegExp(r'^[A-Za-z0-9.\-]+(:\d{1,5})?$').hasMatch(stunServer)) {
-          throw ArgumentError('Use a STUN server as host or host:port.');
-        }
-        return platform.setNatPolicy(
-          stunServer: stunServer,
-          iceEnabled: iceEnabled,
-        );
-      });
+  /// server sees the device's public address. Set it again after [shutdown].
+  /// Requires [SipCapability.natPolicy].
+  ///
+  /// [turnServer] can relay the media and needs [iceEnabled] and
+  /// [SipCapability.turn]. The SDK uses one server for both STUN and TURN, so
+  /// it cannot be combined with [stunServer]. Its password is held in memory
+  /// until the policy is replaced or [shutdown].
+  Future<void> setNatPolicy({
+    String? stunServer,
+    bool iceEnabled = false,
+    SipTurnServer? turnServer,
+  }) => _configuring((platform) {
+    if (stunServer != null &&
+        !RegExp(r'^[A-Za-z0-9.\-]+(:\d{1,5})?$').hasMatch(stunServer)) {
+      throw ArgumentError('Use a STUN server as host or host:port.');
+    }
+    if (turnServer == null) {
+      return platform.setNatPolicy(
+        stunServer: stunServer,
+        iceEnabled: iceEnabled,
+      );
+    }
+    if (!iceEnabled) throw ArgumentError('A TURN server needs iceEnabled.');
+    if (stunServer != null) {
+      throw ArgumentError('Give a STUN server or a TURN server, not both.');
+    }
+    if (!RegExp(r'^[A-Za-z0-9.\-]+$').hasMatch(turnServer.host) ||
+        turnServer.port < 1 ||
+        turnServer.port > 65535) {
+      throw ArgumentError('Use a TURN host and a port from 1 to 65535.');
+    }
+    _requireValue(turnServer.username, 'username');
+    _requireValue(turnServer.password, 'password');
+    _requireOneLine(turnServer.username, 'username');
+    _requireOneLine(turnServer.password, 'password');
+    return platform.setTurnNatPolicy(turnServer);
+  });
 
   /// Sets the software gain of the microphone; 0 leaves the level unchanged.
   ///
@@ -627,6 +728,174 @@ final class LinphoneSdk {
         callId,
         (platform) => platform.setCallMicrophoneMuted(callId, muted),
       );
+
+  /// SDK log entries, after [setLogLevel] has turned them on.
+  ///
+  /// They never appear in [events]. With [SipLogLevel.info] or
+  /// [SipLogLevel.debug] the text holds SIP messages: phone numbers, addresses
+  /// and authentication digests. The plugin stores nothing; ask the user before
+  /// sharing it. Requires [SipCapability.logs].
+  Stream<SipLogEntry> get logs {
+    linphoneSdkMode.requireManagedAvailable();
+    return _platform.logs;
+  }
+
+  /// Chooses which SDK messages [logs] delivers; null, the default, turns them
+  /// off. Lasts until [shutdown]. Requires [SipCapability.logs].
+  Future<void> setLogLevel(SipLogLevel? level) =>
+      _configuring((platform) => platform.setLogLevel(level));
+
+  /// Encrypts the media of new calls. With [mandatory], a call that cannot use
+  /// [encryption] fails instead of running unencrypted.
+  ///
+  /// SDES keys ([SipMediaEncryption.srtp]) are only as private as the
+  /// signalling, so use TLS. [SipMediaEncryption.zrtp] cannot be chosen, and
+  /// [mandatory] needs an encryption. An encryption the SDK was built without
+  /// fails with `UNSUPPORTED`. Lasts until [shutdown]. Requires
+  /// [SipCapability.mediaEncryption].
+  Future<void> setMediaEncryption(
+    SipMediaEncryption encryption, {
+    bool mandatory = false,
+  }) => _configuring((platform) {
+    if (encryption == SipMediaEncryption.zrtp) {
+      throw ArgumentError('ZRTP cannot be chosen.');
+    }
+    if (mandatory && encryption == SipMediaEncryption.none) {
+      throw ArgumentError('Mandatory encryption needs an encryption.');
+    }
+    return platform.setMediaEncryption(encryption, mandatory: mandatory);
+  });
+
+  /// Reads a header of the latest SIP message of the remote party that the SDK
+  /// keeps, or null when it has none of that name. A re-INVITE or a session
+  /// refresh replaces the headers of the INVITE or answer, so read those when
+  /// the call arrives or connects. Not every header is exposed.
+  ///
+  /// The value comes from the other side: treat it as untrusted. Requires
+  /// [SipCapability.callHeaders].
+  Future<String?> getCallHeader(SipCallId callId, String name) =>
+      _usingManaged((platform) {
+        _requireValue(callId.value, 'callId');
+        _requireToken(name);
+        return platform.getCallHeader(callId, name);
+      });
+
+  /// Turns echo cancellation, noise suppression and automatic gain control on
+  /// or off for new calls; null leaves a setting unchanged.
+  ///
+  /// Enabling a filter that the platform's SDK lacks fails with `UNSUPPORTED`.
+  /// Lasts until [shutdown]. Requires [SipCapability.audioProcessing].
+  Future<void> setAudioProcessing({
+    bool? echoCancellation,
+    bool? noiseSuppression,
+    bool? automaticGain,
+  }) => _configuring((platform) {
+    if (echoCancellation == null &&
+        noiseSuppression == null &&
+        automaticGain == null) {
+      throw ArgumentError('Choose at least one audio processing setting.');
+    }
+    return platform.setAudioProcessing(
+      echoCancellation: echoCancellation,
+      noiseSuppression: noiseSuppression,
+      automaticGain: automaticGain,
+    );
+  });
+
+  /// Sets the software gain of received audio; 0 leaves the level unchanged.
+  /// Lasts until [shutdown]. Requires [SipCapability.audioProcessing].
+  Future<void> setSpeakerGain(double decibels) => _configuring((platform) {
+    if (!decibels.isFinite) {
+      throw ArgumentError('The speaker gain must be finite.');
+    }
+    return platform.setSpeakerGain(decibels);
+  });
+
+  /// Stops or resumes playing one call on this device. The other side still
+  /// hears you. Requires [SipCapability.callSpeaker].
+  ///
+  /// A recording of the call loses the other side's voice while it is muted.
+  /// The state survives hold and resume, and [SipCall.speakerMuted] reports it.
+  /// A call in the local conference is refused, and merging a muted call clears
+  /// its flag.
+  Future<void> setCallSpeakerMuted(SipCallId callId, bool muted) => _withCall(
+    callId,
+    (platform) => platform.setCallSpeakerMuted(callId, muted),
+  );
+
+  /// Chooses how [sendDtmf] sends digits; the default is
+  /// [SipDtmfMode.rfc4733]. Lasts until [shutdown]. Requires
+  /// [SipCapability.dtmfMode].
+  Future<void> setDtmfMode(SipDtmfMode mode) =>
+      _configuring((platform) => platform.setDtmfMode(mode));
+
+  /// Chooses how TLS servers are checked, for connections made afterwards.
+  ///
+  /// [rootCertificatesPath] is an existing PEM file that replaces the built-in
+  /// root certificates; null restores the platform's default roots.
+  /// [verifyServer] false turns off certificate and name checks. **That lets
+  /// anyone in the network read the login**: use it only for tests, and prefer
+  /// the server's own CA file. A registration that is already connected keeps
+  /// its connection, so set this before [register]. Lasts until [shutdown].
+  /// Requires [SipCapability.tlsPolicy].
+  Future<void> setTlsPolicy({
+    String? rootCertificatesPath,
+    bool verifyServer = true,
+  }) => _configuring((platform) {
+    if (rootCertificatesPath != null) {
+      if (!_isAbsolute(rootCertificatesPath)) {
+        throw ArgumentError('Use an absolute path to a PEM file.');
+      }
+      _requireOneLine(rootCertificatesPath, 'rootCertificatesPath');
+    }
+    return platform.setTlsPolicy(
+      rootCertificatesPath: rootCertificatesPath,
+      verifyServer: verifyServer,
+    );
+  });
+
+  static void _requireOneLine(String value, String parameter) {
+    if (value.contains(RegExp(r'[\r\n\x00]'))) {
+      throw ArgumentError('$parameter cannot hold CR, LF or NUL.');
+    }
+  }
+
+  static void _requireProxy(String? value) {
+    if (value != null &&
+        !RegExp(
+          r'^sips?:[^\s\x00<>]+$',
+          caseSensitive: false,
+        ).hasMatch(value)) {
+      throw ArgumentError('Use a sip: or sips: URI as the outbound proxy.');
+    }
+  }
+
+  static void _requireToken(String name) {
+    if (!RegExp(r"^[A-Za-z0-9\-.!%*_+`'~]+$").hasMatch(name)) {
+      throw ArgumentError('A header name must be a SIP token.');
+    }
+  }
+
+  /// Headers that the SIP stack writes itself, with their compact forms.
+  static const _stackHeaders = {
+    'from', 'f', 'to', 't', 'via', 'v', 'contact', 'm', 'call-id', 'i', //
+    'cseq', 'route', 'record-route', 'max-forwards', 'authorization',
+    'proxy-authorization', 'content-length', 'l', 'content-type', 'c',
+    'expires', 'allow', 'supported', 'k', 'require',
+  };
+
+  /// A checked copy, or null when there is nothing to send.
+  static Map<String, String>? _headers(Map<String, String>? headers) {
+    if (headers == null || headers.isEmpty) return null;
+    for (final MapEntry(key: name, :value) in headers.entries) {
+      _requireToken(name);
+      if (_stackHeaders.contains(name.toLowerCase())) {
+        throw ArgumentError('The $name header belongs to the SIP stack.');
+      }
+      _requireOneLine(value, name);
+    }
+    return Map.unmodifiable(headers);
+  }
 
   static void _requireWav(String filePath) {
     if (!filePath.toLowerCase().endsWith('.wav') || !_isAbsolute(filePath)) {

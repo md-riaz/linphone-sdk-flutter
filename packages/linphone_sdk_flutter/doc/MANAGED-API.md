@@ -24,7 +24,9 @@ Android do not report `ringerDevice` and only Android reports
 have `conferencePresence`, `conferenceRecording` or `conferenceStatistics`, and
 `5.5.49-rc.4` and earlier do not have those from `callDetails` on.
 `5.5.49-rc.5` and earlier do not have `recordingDirectory`, `endedCalls`,
-`accountOptions`, `incomingCallTimeout` or `callMicrophone`. An adapter that
+`accountOptions`, `incomingCallTimeout` or `callMicrophone`.
+`5.5.49-rc.6` and earlier do not have those from `audioLevels` on, and of these
+`audioFaults` is reported on Windows only. An adapter that
 supports only basic calling may report an empty set. A missing capability must
 not be silently treated as a successful unused operation.
 
@@ -58,6 +60,18 @@ not be silently treated as a successful unused operation.
 | `SipCapability.accountOptions` | Display name and registration expiry of an account |
 | `SipCapability.incomingCallTimeout` | Choose how long an incoming call rings |
 | `SipCapability.callMicrophone` | Mute the local microphone for one call |
+| `SipCapability.audioLevels` | Levels, current quality and media encryption in call statistics |
+| `SipCapability.audioFaults` | Events for an audio device that cannot be opened or started; Windows only |
+| `SipCapability.logs` | SDK log entries on request |
+| `SipCapability.mediaEncryption` | SRTP or DTLS-SRTP for new calls |
+| `SipCapability.turn` | A TURN server for ICE |
+| `SipCapability.accountRouting` | Outbound proxy and extra REGISTER headers |
+| `SipCapability.callHeaders` | Extra INVITE headers; read headers of the remote party |
+| `SipCapability.audioProcessing` | Echo cancellation, noise suppression, automatic gain, speaker gain |
+| `SipCapability.callSpeaker` | Do not play one call on this device |
+| `SipCapability.dtmfMode` | Send DTMF as RFC 4733 events or SIP INFO |
+| `SipCapability.tlsPolicy` | Own root certificates; server verification |
+| `SipCapability.callAudioDevices` | Choose the audio devices of one call |
 
 Check the running capability set rather than hard-coding a desktop/mobile
 allowlist. SDK symbol presence, an adapter build, a smoke start, real SIP
@@ -85,7 +99,7 @@ registrar accepted credentials, a peer answered, a conference leg joined,
 or media is audible.
 
 `SipEvent` carries a typed `kind` (`registration`, `call`, `conference`,
-`recording` or `audioDevices`), the native `state` name, optional `callId` and `conferenceId`
+`recording`, `audioDevices` or `audioFault`), the native `state` name, optional `callId` and `conferenceId`
 values, and optional `remoteUri` (`Uri`) or `remoteDisplayName` for UI.
 Conference events also carry a `SipConference` snapshot in
 `SipEvent.conference` when the adapter reports `conferencePresence`. A call
@@ -118,8 +132,13 @@ device list changed; read it again.
 | `details.remoteHeld` | The remote side holds the call |
 | `details.transferState` | Native state of a transfer requested on this call |
 | `details.outcome` | How an ended call ended: completed, missed, declined, answered or declined elsewhere, and so on |
-| `details.result`, `result` | Last SIP status code, native reason name and Retry-After. It can be a success, so check the phase first |
+| `details.result`, `result` | Last SIP status code, native reason name, Retry-After and `message`. It can be a success, so check the phase first |
 | `details.inputDeviceId`, `details.outputDeviceId` | Audio devices in use |
+
+`SipResult.message` (not in `5.5.49-rc.6` or earlier) is the reason phrase of the
+last SIP answer, for calls, registrations and ended calls. It is text from the
+server: show it as untrusted data and do not build logic on it. It is null when
+there is none.
 
 ## Operations
 
@@ -143,7 +162,7 @@ Destination addresses for ID-based calls are `Uri`s. DTMF uses
 | `transferCall(SipCallId callId, Uri uri)` | Request a blind transfer to a SIP destination. Its future does not prove remote acceptance. |
 | `transferCallToCall(SipCallId callId, SipCallId targetCallId)` | Request an attended transfer to a distinct, existing consultation call. |
 | `getAudioDevices()` | List device IDs, names and input/output capabilities from the current adapter. |
-| `setAudioDevices({SipAudioDeviceId? inputId, SipAudioDeviceId? outputId})` | Apply selected native routes, leaving an unspecified side unchanged. |
+| `setAudioDevices({SipAudioDeviceId? inputId, SipAudioDeviceId? outputId, SipCallId? callId})` | Apply selected native routes, leaving an unspecified side unchanged. With `callId`, see [audio devices of one call](#audio-devices-of-one-call). |
 | `setDoNotDisturb(enabled)` | Toggle managed inbound declining. Does not change OS DND or PBX state. |
 | `startRecording(SipCallId callId, SipRecordingPath filePath)` | Start recording after media is available. Use the same writable path prepared on this call and never overwrite an existing file. |
 | `stopRecording(callId)` → `Future<void>` | Request recording stop; confirm the final file with app storage/playback code. |
@@ -171,7 +190,7 @@ These need the matching capability from the table above.
 |---|---|
 | `getCallStatistics(callId)` → `Future<SipCallStatistics>` | One snapshot of a call's audio, with the fields described under conference statistics |
 | `getAudioCodecs()`, `setAudioCodecs(List<SipAudioCodecId>)` | List codecs in priority order; enable exactly the given ones in that order for new calls. IDs such as `opus/48000/2` can be stored |
-| `setNatPolicy({stunServer, iceEnabled})` | Replace the STUN and ICE settings for new calls. No STUN server is built in |
+| `setNatPolicy({stunServer, iceEnabled, turnServer})` | Replace the STUN, TURN and ICE settings for new calls. No server is built in. See [TURN](#turn) |
 | `setMicrophoneGain(double decibels)` | Software gain; 0 changes nothing. SDK 5.5.49 applies it more strongly than usual: -6 leaves a quarter of the amplitude, not half |
 | `setRingtone(String? filePath)` | 16-bit PCM WAV file for incoming calls; null restores the default |
 | `setRingerDevice(SipAudioDeviceId)` | Output device for ringing only |
@@ -186,6 +205,151 @@ These need the matching capability from the table above.
 The settings start the native Core when needed, so you can apply them before
 `register`. They last until `shutdown()` and are never written to disk: store the
 user's choice in your app and apply it again in each session.
+
+The sections from here to [recording directory](#recording-directory) describe
+operations that `5.5.49-rc.6` and earlier do not have.
+
+## Speakers in a conference
+
+Where the adapter can tell, a `SipConference` has `speakingCallIds`, the remote
+calls that are speaking now, and `localSpeaking`, which is false after leaving or
+while muted. Both are judged from audio levels, arrive with conference events
+(a repeated active state is an update) and are null where unavailable.
+
+## Levels and call quality
+
+With `SipCapability.audioLevels`, `SipCallStatistics` also has
+`receivedLevelDb` and `sentLevelDb` in dBm0, `quality` (the SDK's rating of the
+call at this moment, 0 to 5) and `mediaEncryption`, what the running call really
+uses. Each is null without a value. This applies to `getCallStatistics` and to
+the legs of the conference statistics.
+
+## Audio faults
+
+With `SipCapability.audioFaults` (Windows only), an event of kind `audioFault`
+says that the microphone or speaker could not be opened or started, while the
+SDK carries on with silence. `SipEvent.audioFault` has the `direction` and, when
+known, the Windows error `code`, such as `0x8889000A`. At most one event per
+direction is sent in 30 seconds.
+
+## Logs
+
+With `SipCapability.logs`, `setLogLevel` turns SDK logs on and `logs` delivers
+them; they never appear in `events`. Listen to `logs` before you turn them on:
+entries that arrive while only `events` is listened to are lost.
+
+```dart
+final subscription = sip.logs.listen((entry) => keepInMemory(entry));
+await sip.setLogLevel(SipLogLevel.warning);
+// Later:
+await sip.setLogLevel(null); // Off, the default.
+```
+
+A `SipLogEntry` has `level`, `domain`, `message` and the UTC `time`. The adapter
+keeps at most the newest 1000 entries that are waiting and reports how many it
+dropped. **With `info` or `debug` the text holds SIP messages: phone numbers,
+addresses and authentication digests.** `Authorization` and
+`Proxy-Authorization` values and the keys in SDP are removed, which does
+not make the rest safe to publish. The plugin stores nothing; ask the user before
+sharing logs.
+
+## Media encryption
+
+```dart
+await sip.setMediaEncryption(SipMediaEncryption.srtp, mandatory: true);
+```
+
+It applies to new calls. Choose `none`, `srtp` or `dtlsSrtp`. With `mandatory`,
+a call that cannot be encrypted that way fails. SDES keys (`srtp`) are only as
+private as the signalling, so use TLS. `zrtp` cannot be chosen: without comparing
+its short authentication string, which this API does not offer, it does not prove
+who the other side is. An encryption that the SDK was built without fails with
+`UNSUPPORTED`. With `dtlsSrtp` the SDK writes a self-signed certificate and its private
+key into the app's data folder; it is the device's own key, not a login.
+
+## TURN
+
+```dart
+await sip.setNatPolicy(
+  iceEnabled: true,
+  turnServer: SipTurnServer(
+    host: 'turn.example.com',
+    username: turnUser,
+    password: turnPassword,
+    transport: SipTurnTransport.udp, // port defaults to 3478
+  ),
+);
+```
+
+A TURN server needs `SipCapability.turn` and `iceEnabled`. The SDK has one
+setting for the STUN and TURN server, so `stunServer` cannot be given as well;
+the TURN server also answers the STUN requests. The password stays in memory and
+is removed when the policy is replaced or at `shutdown()`.
+
+## Account routing
+
+With `SipCapability.accountRouting`, `register` and `addAccount` take an
+`outboundProxy` (`sip:` or `sips:` URI), the route of the account, and `headers`
+for its REGISTER. The proxy takes the registrar's place: REGISTER and calls go
+to it, the REGISTER names the identity's domain, and `registrar` is not sent
+anywhere. A proxy without `;transport=` takes the account's transport. A TLS
+account refuses a proxy that is not reached over TLS, and `sips:` needs a TLS
+account.
+
+## Call headers
+
+With `SipCapability.callHeaders`, `dialCall(uri, headers: {...})` adds headers to
+the INVITE, and `getCallHeader(callId, name)` reads one from the latest SIP
+message of the remote party that the SDK keeps. Read a header of the INVITE or
+answer when the call arrives or connects: a later message, such as a re-INVITE
+for hold or a session refresh, replaces it. Not every header is exposed by the
+SDK. The value comes from the other side and is untrusted.
+
+Header names, here and in `register`, are RFC 3261 tokens, and values cannot hold
+CR, LF or NUL. The headers that the SIP stack owns are refused, also in their
+short forms: From, To, Via, Contact, Call-ID, CSeq, Route, Record-Route,
+Max-Forwards, Authorization, Proxy-Authorization, Content-Length, Content-Type,
+Expires, Allow, Supported and Require.
+
+## Audio processing and speaker gain
+
+`setAudioProcessing` turns `echoCancellation`, `noiseSuppression` and
+`automaticGain` on or off for new calls; a value that is left out stays as it was.
+Enabling a filter that the platform's SDK lacks fails with `UNSUPPORTED`.
+`setSpeakerGain(decibels)` is the software gain of the received audio. It is
+stronger than the number says: on Linux and in the Apple adapter tests, -6 left
+a fifth to a third of the amplitude. It also
+changes what a call recording holds of the other side.
+
+## Muting the speaker for one call
+
+`setCallSpeakerMuted(callId, true)` stops playing that call on this device; the
+other side still hears you, and `SipCall.speakerMuted` reports it. **A recording
+of the call loses the other side's voice while it is muted**, because the SDK
+mutes before the recorder. The conference and hold rules are those of
+[muting one call](#muting-one-call).
+
+## DTMF mode
+
+`setDtmfMode` chooses how `sendDtmf` sends digits: `rfc4733` (the SDK's default)
+or `sipInfo`.
+
+## TLS verification
+
+Server certificates and names are verified by default.
+`setTlsPolicy(rootCertificatesPath: path)` replaces the built-in root
+certificates with those of an existing PEM file, for a server with its own CA;
+calling it without a path restores the default roots. `verifyServer: false` turns
+off certificate and name checks, so **anyone in the network can read the login**.
+Use that only for tests. The policy applies to new connections: set it before
+`register`. To apply it to a registration that is already connected, call
+`shutdown()`, set the policy and register again.
+
+## Audio devices of one call
+
+With `SipCapability.callAudioDevices`, `setAudioDevices(callId: id, ...)` changes
+only that call; later calls keep the devices chosen before. A call in the local
+conference is refused.
 
 ## Recording directory
 
@@ -510,7 +674,7 @@ measured with the Linux build of `libortp` 5.5.49.
   its runner manifest (Windows 10 1903 or later) supports every path. Dart
   always sees the original path. `5.5.49-rc.5` and earlier do not have this for
   recording paths.
-- There is no setting for media encryption or TURN.
+- `5.5.49-rc.6` and earlier have no setting for media encryption or TURN.
 
 ## What the plugin does and what your app does
 

@@ -2,6 +2,7 @@ import 'package:linphone_sdk_flutter/linphone_sdk_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../sip_controller.dart';
+import 'diagnostics_page.dart';
 
 class AccountPage extends StatefulWidget {
   const AccountPage({required this.controller, super.key});
@@ -19,12 +20,22 @@ class _AccountPageState extends State<AccountPage> {
   final _password = TextEditingController();
   final _authUser = TextEditingController();
   final _displayName = TextEditingController();
+  final _proxy = TextEditingController();
+  SipMediaEncryption _encryption = SipMediaEncryption.none;
+  bool _requireEncryption = false;
   SipTransport _transport = SipTransport.tls;
   bool _showPassword = false;
 
   @override
   void dispose() {
-    for (final field in [_server, _user, _password, _authUser, _displayName]) {
+    for (final field in [
+      _server,
+      _user,
+      _password,
+      _authUser,
+      _displayName,
+      _proxy,
+    ]) {
       field.dispose();
     }
     super.dispose();
@@ -40,6 +51,10 @@ class _AccountPageState extends State<AccountPage> {
       authUser: _authUser.text,
       displayName: _displayName.text,
       transport: _transport,
+      outboundProxy: _proxy.text,
+      encryption: _encryption,
+      requireEncryption:
+          _requireEncryption && _encryption != SipMediaEncryption.none,
     );
   }
 
@@ -197,6 +212,68 @@ class _AccountPageState extends State<AccountPage> {
                             helperText: 'Only if it differs from the user name',
                           ),
                         ),
+                        if (widget.controller.supports(
+                          SipCapability.accountRouting,
+                        ))
+                          TextFormField(
+                            key: const Key('proxy'),
+                            controller: _proxy,
+                            enabled: !waiting,
+                            autocorrect: false,
+                            keyboardType: TextInputType.url,
+                            decoration: const InputDecoration(
+                              labelText: 'Outbound proxy (optional)',
+                              hintText: 'proxy.example.com:5061',
+                            ),
+                          ),
+                        if (widget.controller.supports(
+                          SipCapability.mediaEncryption,
+                        )) ...[
+                          DropdownButtonFormField<SipMediaEncryption>(
+                            key: const Key('encryption'),
+                            initialValue: _encryption,
+                            isExpanded: true,
+                            decoration: const InputDecoration(
+                              labelText: 'Media encryption',
+                            ),
+                            items: const [
+                              DropdownMenuItem(
+                                value: SipMediaEncryption.none,
+                                child: Text('None'),
+                              ),
+                              DropdownMenuItem(
+                                value: SipMediaEncryption.srtp,
+                                child: Text('SRTP (use with TLS)'),
+                              ),
+                              DropdownMenuItem(
+                                value: SipMediaEncryption.dtlsSrtp,
+                                child: Text('DTLS-SRTP'),
+                              ),
+                            ],
+                            onChanged: waiting
+                                ? null
+                                : (value) =>
+                                      setState(() => _encryption = value!),
+                          ),
+                          if (_encryption != SipMediaEncryption.none)
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Require encryption'),
+                              subtitle: const Text('Calls without it fail'),
+                              value: _requireEncryption,
+                              onChanged: waiting
+                                  ? null
+                                  : (value) => setState(
+                                      () => _requireEncryption = value,
+                                    ),
+                            ),
+                        ],
+                        if (widget.controller.supports(SipCapability.logs))
+                          TextButton(
+                            onPressed: () =>
+                                showDiagnostics(context, widget.controller),
+                            child: const Text('Diagnostics'),
+                          ),
                       ],
                     ),
                     if (waiting)

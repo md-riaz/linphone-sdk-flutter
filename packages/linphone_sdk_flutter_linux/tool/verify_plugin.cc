@@ -22,6 +22,8 @@ namespace {
 
 using Value = std::shared_ptr<FlValue>;
 
+size_t Count(const std::string& text, const std::string& part);
+
 LinphoneCore* last_started = nullptr;
 LinphoneCore* host = nullptr;  // The plugin's Core, to check what reached the SDK.
 std::map<int, int> jitter_algorithms;  // Per local RTP port.
@@ -540,9 +542,10 @@ void TestRegistration() {
   Call("register", account);
   auto event = WaitEvent("registration", "Failed");
   std::printf("    %s\n", Show(event).c_str());
+  Check(GetText(event, {"result", "message"}) == "Private phrase", "with the server's phrase as its message");
   Check(GetInt(event, {"result", "sipCode"}) == 403 && GetText(event, {"result", "reason"}) == "Forbidden",
         "the event tells why registration failed");
-  Check(Show(event).find("phrase") == std::string::npos, "without the server's words");
+  Check(Count(Show(event), "phrase") == 1, "which appears nowhere else");
   Call("unregister");
   CheckError("refreshRegistration", Null(), "NOT_REGISTERED", "no account to refresh");
   registrar_reply = "SIP/2.0 200 OK\r\n";
@@ -1813,14 +1816,21 @@ void TestSoftphone() {
   HangUp(peers[0].id);
 }
 
+#include "verify_wave_a.h"
+
 int default_log_lines = 0;
 void OnDefaultLog(const char*, BctbxLogLevel, const char*, va_list) { ++default_log_lines; }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) Fail("usage: verify_plugin <work-directory>");
+  if (argc < 2 || argc > 3) Fail("usage: verify_plugin <work-directory> [base|signalling|media|network]");
   work = argv[1];
+  const std::string group = argc == 3 ? argv[2] : "";
+  if (!group.empty() && group != "base" && group != "signalling" && group != "media" && group != "network") {
+    Fail("unknown group " + group);
+  }
+  const auto runs = [&](const char* name) { return group.empty() || group == name; };
   speaker.path = work + "/speaker.raw";
   bell.path = work + "/bell.raw";
   // The app's own log output: it must keep working. The first Core of a process
@@ -1841,9 +1851,15 @@ int main(int argc, char** argv) {
       if (peer.core) linphone_core_iterate(peer.core);
     }
     for (auto& registrar : registrars) registrar.Serve();
+    proxy.Serve();
   };
-  TestBeforeStart();
-  TestSettings();
+  if (runs("base")) {
+    TestBeforeStart();
+    TestSettings();
+  } else {
+    Call("setUserAgent", Map({{"name", String("LabPhone")}, {"version", String("1")}}));
+    host = last_started;
+  }
   auto* callbacks = linphone_factory_create_core_cbs(linphone_factory_get());
   linphone_core_cbs_set_call_state_changed(callbacks, &OnCall);
   for (auto& peer : peers) {
@@ -1862,25 +1878,30 @@ int main(int argc, char** argv) {
   // Loopback is IPv4 only, and a machine without IPv6 cannot open the default
   // listening points.
   linphone_core_enable_ipv6(host, FALSE);
-  TestPlayback();
-  TestRegistration();
-  TestIncoming();
-  TestCall();
-  TestConference();
-  Check(default_log_lines > 0, "the default log output still works");
-  Call("shutdown");
-  Check(fl_value_get_type(Call("getConferenceAudioSummary").get()) == FL_VALUE_TYPE_NULL, "no summary after shutdown");
-  TestAccounts();
-  Call("shutdown");
-  TestSoftphone();
+  if (runs("base")) {
+    TestPlayback();
+    TestRegistration();
+    TestIncoming();
+    TestCall();
+    TestConference();
+    Check(default_log_lines > 0, "the default log output still works");
+    Call("shutdown");
+    Check(fl_value_get_type(Call("getConferenceAudioSummary").get()) == FL_VALUE_TYPE_NULL, "no summary after shutdown");
+    TestAccounts();
+    Call("shutdown");
+    TestSoftphone();
+    Call("shutdown");
+  }
+  if (runs("signalling")) TestSignalling();
+  if (runs("media")) TestMedia();
+  if (runs("network")) TestNetwork();
   Call("shutdown");
   for (auto& peer : peers) {
     linphone_core_stop(peer.core);
     linphone_core_unref(peer.core);
   }
   linphone_core_cbs_unref(callbacks);
-  std::puts("PASS: settings, playback, ringtone, call details, conference microphone, audio summary, several "
-            "accounts, recording directory, ended calls, account options, incoming timeout and call microphone "
-            "of the compiled plugin.");
+  std::printf("PASS: the %s checks of the compiled plugin.\n", group.empty() ? "base, signalling, media and network"
+                                                                          : group.c_str());
   return 0;
 }

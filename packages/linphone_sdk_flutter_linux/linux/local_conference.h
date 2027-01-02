@@ -4,12 +4,15 @@
 #include <linphone/core.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "sip_rules.h"
 
 // Local mixer rules shared by the Linux and Windows adapters. Keep both copies
 // identical. They compensate for Liblinphone 5.5.49 behavior that its public
@@ -60,10 +63,14 @@ struct LocalConferenceSnapshot {
   bool joined = false;
   bool microphone_muted = false;
   std::vector<LinphoneCall*> calls;
+  // Filled by ConferenceSpeakers.
+  std::vector<LinphoneCall*> speaking;
+  bool local_speaking = false;
 
   bool operator==(const LocalConferenceSnapshot& other) const {
     return state == other.state && joined == other.joined &&
-           microphone_muted == other.microphone_muted && calls == other.calls;
+           microphone_muted == other.microphone_muted && calls == other.calls &&
+           speaking == other.speaking && local_speaking == other.local_speaking;
   }
 };
 
@@ -73,8 +80,66 @@ inline LocalConferenceSnapshot ReadLocalConference(LinphoneCore* core,
   return {state, linphone_conference_is_in(conference) != 0,
           state == LinphoneConferenceStateCreated &&
               linphone_conference_get_microphone_muted(conference) != 0,
-          ConferenceCalls(core, conference)};
+          ConferenceCalls(core, conference),
+          {},
+          false};
 }
+
+// Who speaks in the local mixer. The SDK's own speaking callback needs volumes
+// from a remote mixer, so this reads the levels: a leg's received audio before
+// it enters the mixer, and the microphone of the mixer's local stream. Samples
+// at most every 200 ms and answers with the last result in between.
+class ConferenceSpeakers {
+ public:
+  void Apply(LinphoneCore* core, const LinphoneConference* conference,
+             LocalConferenceSnapshot& snapshot) {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+    if (now >= next_sample_ms_) {
+      next_sample_ms_ = now + 200;
+      speaking_.clear();
+      for (auto* call : snapshot.calls) {
+        if (linphone_call_get_state(call) != LinphoneCallStateStreamsRunning) {
+          // A held leg gets no audio, so its level would stay as it was.
+          legs_.Forget(call);
+        } else if (legs_.Update(call, linphone_call_get_play_volume(call), now)) {
+          speaking_.push_back(call);
+        }
+      }
+      local_speaking_ = false;
+      if (snapshot.joined && snapshot.state == LinphoneConferenceStateCreated &&
+          !snapshot.microphone_muted && linphone_core_mic_enabled(core)) {
+        local_speaking_ = local_.Update(0, linphone_conference_get_input_volume(conference), now);
+      } else {
+        local_.Clear();
+      }
+    }
+    for (auto* call : snapshot.calls) {
+      if (std::find(speaking_.begin(), speaking_.end(), call) != speaking_.end()) {
+        snapshot.speaking.push_back(call);
+      }
+    }
+    // Leaving and muting count at once.
+    snapshot.local_speaking = local_speaking_ && snapshot.joined && !snapshot.microphone_muted &&
+                              linphone_core_mic_enabled(core);
+  }
+
+  void Clear() {
+    legs_.Clear();
+    local_.Clear();
+    speaking_.clear();
+    local_speaking_ = false;
+    next_sample_ms_ = 0;
+  }
+
+ private:
+  SpeakerDetector<const LinphoneCall*> legs_;
+  SpeakerDetector<int> local_;
+  std::vector<const LinphoneCall*> speaking_;
+  bool local_speaking_ = false;
+  int64_t next_sample_ms_ = 0;
+};
 
 // The SDK copies the conference's mute setting to every member call. There it
 // silences the mixed audio for that peer, and it stays when the call leaves. So
@@ -129,7 +194,19 @@ struct LegStatistics {
   std::optional<int64_t> clock_rate_hz, packets_sent, packets_received, packets_lost, packets_late;
   std::optional<double> loss_percent, late_percent, remote_loss_percent, round_trip_ms,
       jitter_buffer_ms, receive_kbps, send_kbps;
+  std::optional<double> received_level_db, sent_level_db, quality;
+  const char* media_encryption = nullptr;  // Null without running media.
 };
+
+inline const char* MediaEncryptionName(LinphoneMediaEncryption encryption) {
+  switch (encryption) {
+    case LinphoneMediaEncryptionNone: return "none";
+    case LinphoneMediaEncryptionSRTP: return "srtp";
+    case LinphoneMediaEncryptionZRTP: return "zrtp";
+    case LinphoneMediaEncryptionDTLS: return "dtlsSrtp";
+  }
+  return nullptr;
+}
 
 inline LegStatistics ReadLegStatistics(LinphoneCall* call) {
   LegStatistics leg;
@@ -145,6 +222,24 @@ inline LegStatistics ReadLegStatistics(LinphoneCall* call) {
     if (const char* name = linphone_payload_type_get_mime_type(codec)) leg.codec = name;
     const int rate = linphone_payload_type_get_clock_rate(codec);
     if (rate > 0) leg.clock_rate_hz = rate;
+    leg.media_encryption = MediaEncryptionName(linphone_call_params_get_media_encryption(params));
+  }
+  const auto level = [](float db) {
+    return std::isfinite(db) && db > LINPHONE_VOLUME_DB_LOWEST ? std::optional<double>(db)
+                                                              : std::nullopt;
+  };
+  // A level stays as it was while no audio passes its meter.
+  const auto state = linphone_call_get_state(call);
+  if (state == LinphoneCallStateStreamsRunning || state == LinphoneCallStatePausedByRemote) {
+    leg.received_level_db = level(linphone_call_get_play_volume(call));
+  }
+  // In the local mixer the SDK unlinks a leg's own send meter.
+  if (state == LinphoneCallStateStreamsRunning && !linphone_call_get_conference(call)) {
+    leg.sent_level_db = level(linphone_call_get_record_volume(call));
+  }
+  if (!IsEndedCallState(state)) {
+    const float quality = linphone_call_get_current_quality(call);
+    if (quality >= 0) leg.quality = quality;
   }
   auto* stats = linphone_call_get_audio_stats(call);
   if (!stats) return leg;
@@ -299,10 +394,14 @@ inline bool AddConferenceCall(LinphoneConference* conference, LinphoneCall* call
 // Joins every leg and the local user, or takes the admitted legs out again.
 // Hold a reference to each leg and to the conference during this call.
 inline bool MergeCalls(LinphoneConference* conference, const std::vector<LinphoneCall*>& legs) {
-  std::vector<LinphoneCall*> joined, muted;
+  std::vector<LinphoneCall*> joined, muted, silent;
   for (auto* leg : legs) {
     if (linphone_call_get_microphone_muted(leg)) muted.push_back(leg);
+    if (linphone_call_get_speaker_muted(leg)) silent.push_back(leg);
   }
+  // A leg's speaker mute works before the mixer, so the others would not hear
+  // that peer either.
+  for (auto* leg : silent) linphone_call_set_speaker_muted(leg, FALSE);
   for (auto* leg : legs) {
     if (!AddConferenceCall(conference, leg)) break;
     joined.push_back(leg);
@@ -316,6 +415,7 @@ inline bool MergeCalls(LinphoneConference* conference, const std::vector<Linphon
   for (auto* leg : joined) RemoveConferenceCall(conference, leg);
   // A failed merge must not open a muted call's microphone.
   for (auto* leg : muted) linphone_call_set_microphone_muted(leg, TRUE);
+  for (auto* leg : silent) linphone_call_set_speaker_muted(leg, TRUE);
   // Terminating a mixer that still has legs would hang them up.
   const auto state = linphone_conference_get_state(conference);
   if (linphone_conference_get_participant_count(conference) == 0 &&

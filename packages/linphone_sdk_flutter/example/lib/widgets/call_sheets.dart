@@ -241,6 +241,11 @@ class _StatisticsState extends State<_Statistics> {
             row('Jitter buffer', _show(leg.jitterBufferMs, ' ms')),
             row('Receiving', _show(leg.receiveKbps, ' kbit/s')),
             row('Sending', _show(leg.sendKbps, ' kbit/s')),
+            if (widget.controller.supports(SipCapability.audioLevels)) ...[
+              row('Quality (0 to 5)', _show(leg.quality)),
+              row('Received level', _show(leg.receivedLevelDb, ' dBm0')),
+              row('Sent level', _show(leg.sentLevelDb, ' dBm0')),
+            ],
           ],
         ],
       ],

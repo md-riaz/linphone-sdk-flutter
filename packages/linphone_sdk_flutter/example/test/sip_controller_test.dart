@@ -607,4 +607,109 @@ void main() {
     expect(await register(' Rahim '), 'Rahim');
     expect(await register('  '), isNull);
   });
+
+  group('optional features', () {
+    // Replaces the controller of [setUp], which asked before this was set.
+    Future<void> restart(List<String> capabilities) async {
+      sip.dispose();
+      await pumpEventQueue();
+      native.extraCapabilities = capabilities;
+      native.log.clear();
+      sip = SipController();
+      sip.messages.listen(messages.add);
+      await sip.start();
+    }
+
+    Future<void> signInWithAll() => sip.signIn(
+      server: 'pbx.test',
+      user: '100',
+      password: 'test',
+      outboundProxy: 'proxy.test:5061',
+      encryption: SipMediaEncryption.srtp,
+      requireEncryption: true,
+    );
+
+    test('proxy and encryption are sent only with their capability', () async {
+      await signInWithAll();
+      expect(native.methods, isNot(contains('setMediaEncryption')));
+      final plain = native.argumentsOf('register')! as Map;
+      expect(plain.containsKey('outboundProxy'), isFalse);
+      await sip.signOut();
+
+      await restart(['accountRouting', 'mediaEncryption']);
+      await signInWithAll();
+      expect(native.argumentsOf('setMediaEncryption'), {
+        'encryption': 'srtp',
+        'mandatory': true,
+      });
+      expect(
+        native.methods.indexOf('setMediaEncryption'),
+        lessThan(native.methods.indexOf('register')),
+      );
+      expect(
+        (native.argumentsOf('register')! as Map)['outboundProxy'],
+        'sip:proxy.test:5061;transport=tls',
+      );
+    });
+
+    test('a failed sign-in shows the text of the server', () async {
+      native
+        ..acceptPassword = false
+        ..failure = {'sipCode': 403, 'message': 'Account disabled'};
+      await signIn();
+      await pumpEventQueue();
+      expect(messages, [
+        allOf(contains('Sign-in failed'), endsWith('Server: Account disabled')),
+      ]);
+    });
+
+    test('a failed call shows the text of the server', () async {
+      await signIn();
+      await sip.dial('101');
+      final id = native.calls.keys.last;
+      native.calls.remove(id);
+      await native.emit({
+        'kind': 'call',
+        'callId': id,
+        'state': 'Error',
+        'direction': 'outgoing',
+        'result': {'sipCode': 486, 'message': 'Busy Here'},
+      });
+      await pumpEventQueue();
+      expect(messages, [endsWith('could not be completed. Server: Busy Here')]);
+    });
+
+    test('logs are kept in memory, bounded, and set again', () async {
+      await restart(['logs']);
+      await signIn();
+      expect(native.methods, isNot(contains('setLogLevel')));
+      await sip.setCollectLogs(true);
+      expect(native.argumentsOf('setLogLevel'), {'level': 'info'});
+      for (var i = 0; i < 501; i++) {
+        await native.emit({
+          'type': 'log',
+          'level': 'info',
+          'message': 'line $i',
+          'timeMs': 0,
+        });
+      }
+      await pumpEventQueue();
+      expect(sip.logLines, hasLength(500));
+      expect(sip.logLines.first, endsWith('line 1'));
+      sip.clearLogs();
+      expect(sip.logLines, isEmpty);
+
+      await sip.signOut();
+      // The switch stays on, so the logs are asked for again after shutdown.
+      expect(
+        native.methods.lastIndexOf('setLogLevel'),
+        greaterThan(native.methods.lastIndexOf('shutdown')),
+      );
+      native.log.clear();
+      await signIn();
+      expect(native.methods, contains('setLogLevel'));
+      await sip.setCollectLogs(false);
+      expect(native.argumentsOf('setLogLevel'), isEmpty);
+    });
+  });
 }

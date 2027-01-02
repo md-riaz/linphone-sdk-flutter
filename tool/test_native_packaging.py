@@ -84,7 +84,7 @@ int main() { return 0; }
     def test_desktop_adapters_share_local_conference_rules(self):
         # verify_local_conference.sh runs the Linux copy against the real SDK.
         for header in ("local_conference.h", "call_details.h", "managed_settings.h",
-                       "conference_audio_summary.h", "accounts.h"):
+                       "conference_audio_summary.h", "accounts.h", "sip_rules.h", "log_relay.h"):
             with self.subTest(header):
                 self.assertEqual(
                     (ROOT / "packages/linphone_sdk_flutter_linux/linux" / header).read_bytes(),

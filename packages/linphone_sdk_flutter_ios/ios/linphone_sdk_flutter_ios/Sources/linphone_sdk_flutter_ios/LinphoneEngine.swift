@@ -29,7 +29,7 @@ final class LinphoneEngine {
         let sdk = ManagedCallControls.coreStarters.contains(method) ? try ensureCore() : core
         return try controls.handle(
             method, args: args, sdk: sdk,
-            dial: { try self.startCall(uri: $0, recordPath: $1, accountId: $2) },
+            dial: { try self.startCall(uri: $0, recordPath: $1, accountId: $2, headers: $3) },
             answer: { try self.answerCall($0, recordPath: $1) })
     }
 
@@ -77,9 +77,11 @@ final class LinphoneEngine {
             domain: sipIdentity.domain
         )
         // Added accounts send calls through their registrar even to other domains.
-        // The register account keeps the SDK's routing, as before.
-        if !isRegisterAccount { try params.setRoutesaddresses(newValue: [proxy]) }
+        // The register account keeps the SDK's routing, as before. An outbound
+        // proxy is the route of either.
+        try options.route(params, registrar: proxy, isRegisterAccount: isRegisterAccount)
         let candidate = try sdk.createAccount(params: params)
+        options.addHeaders(to: candidate)
         return try accounts.add(candidate, credentials, isRegisterAccount: isRegisterAccount, to: sdk).id
     }
 
@@ -135,10 +137,12 @@ final class LinphoneEngine {
         guard core?.calls.isEmpty != false else {
             throw BridgeFailure("CALL_ACTIVE", "Use dialCall to place a separate call.")
         }
-        _ = try startCall(uri: uri, recordPath: nil, accountId: nil)
+        _ = try startCall(uri: uri, recordPath: nil, accountId: nil, headers: [])
     }
 
-    private func startCall(uri: String, recordPath: String?, accountId: String?) throws -> Call {
+    private func startCall(
+        uri: String, recordPath: String?, accountId: String?, headers: [(name: String, value: String)]
+    ) throws -> Call {
         let entry = try accounts.select(accountId)
         guard let sdk = core else {
             throw BridgeFailure("NOT_REGISTERED", "Wait for successful SIP registration.")
@@ -146,6 +150,7 @@ final class LinphoneEngine {
         let target = try address(uri)
         let params = try audioParams(sdk, call: nil)
         params.account = entry.account
+        for header in headers { params.addCustomHeader(headerName: header.name, headerValue: header.value) }
         let path = controls.recordFile(recordPath)
         params.recordFile = path
         sdk.micEnabled = true
