@@ -42,7 +42,7 @@ javac --release 17 -Werror -Xlint:all -cp "$work/classes:$classpath" -d "$work/c
     "$root/tool/host/android/os/Handler.java" "$root/tool/host/android/os/HandlerThread.java" \
     "$root/tool/host/android/os/Looper.java" "$root/tool/host/LinphoneCallService.java" \
     "$src/SipHost.java" "$root/tool/VerifySipHost.java" "$src/ManagedRecordingWav.java" \
-    "$src/ConferenceAudioSummary.java" "$src/ManagedPlayback.java" "$src/LinphoneSipEngine.java" \
+    "$src/ConferenceAudioSummary.java" "$src/SipLogs.java" "$src/ManagedPlayback.java" "$src/LinphoneSipEngine.java" \
     "$src/ForegroundServicePolicy.java" "$root/tool/VerifyForegroundServicePolicy.java" \
     "$root/tool/VerifyManagedRecordingWav.java" "$root/tool/VerifyManagedSipEngine.java"
 java -cp "$work/classes:$classpath" \

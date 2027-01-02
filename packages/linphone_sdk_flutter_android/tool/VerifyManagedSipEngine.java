@@ -21,12 +21,14 @@ import org.linphone.core.GlobalState;
 import org.linphone.core.LogLevel;
 import org.linphone.core.LoggingService;
 import org.linphone.core.MediaDirection;
+import org.linphone.core.MediaEncryption;
 import org.linphone.core.NatPolicy;
 import org.linphone.core.PayloadType;
 import org.linphone.core.Player;
 import org.linphone.core.PlayerListener;
 import org.linphone.core.Reason;
 import org.linphone.core.RegistrationState;
+import org.linphone.core.TransportType;
 
 import java.io.File;
 import java.io.IOException;
@@ -41,6 +43,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -74,6 +77,7 @@ public final class VerifyManagedSipEngine {
     private int created;
     private int adds;
     private int enters;
+    private boolean soundLocked;
     private int leaves;
     private int terminating;
     private Call rejectedAdd;
@@ -86,6 +90,14 @@ public final class VerifyManagedSipEngine {
     private boolean mixerMuted;
     private boolean micEnabled = true;
     private float micGain;
+    private float mixerInputVolume = -120f;
+    // Core and NAT setters of the newer settings, by method name.
+    private final Map<String, Object> applied = new HashMap<>();
+    private final Map<String, Object> natSettings = new HashMap<>();
+    private final Set<String> filters = new HashSet<>(Set.of("MSVolume"));
+    private boolean encryptionSupported = true;
+    private String rootCa = "/sdk/rootca.pem";
+    private final List<AuthInfo> coreCredentials = new ArrayList<>();
     private int incomingTimeout;
     private String ring;
     private String userAgent;
@@ -101,6 +113,7 @@ public final class VerifyManagedSipEngine {
         switch (m.getName()) {
             case "getLogLevelMask": return logLevels;
             case "removeListener": logListening = false; return null;
+            case "setLogLevelMask": logLevels = (Integer) a[0]; return null;
             default: throw new AssertionError("Unexpected LoggingService: " + m);
         }
     });
@@ -152,6 +165,10 @@ public final class VerifyManagedSipEngine {
         verifyCallMicrophone(firstId, secondId);
         verifyRecordingDirectory(firstId);
         verifyEndedCalls(firstId);
+        verifySpeakers(firstId, secondId);
+        verifyCallAudio(firstId, secondId);
+        verifyNewSettings();
+        verifyLogs();
 
         engine.setDoNotDisturb(true);
         check(ringingDisabled, "DND disables ringing only on managed Core");
@@ -273,6 +290,22 @@ public final class VerifyManagedSipEngine {
         check(events.size() == before + 1 && engine.getConference().equals(lastSnapshot()), "leave reported once");
         engine.leaveConference(conferenceId);
         check(leaves == 1 && events.size() == before + 1, "second leave is a no-op");
+
+        // A new speaker gain reaches the mixer only when the local user joins again.
+        engine.setSpeakerGain(-3);
+        check(leaves == 1 && !joined, "a gain change does not join a user who left");
+        engine.rejoinConference(conferenceId);
+        int entered = enters;
+        engine.setSpeakerGain(-6);
+        engine.setSpeakerGain(-6);
+        check(leaves == 2 && enters == entered + 1 && joined, "a new speaker gain rejoins once");
+        soundLocked = true;
+        engine.setSpeakerGain(0);
+        soundLocked = false;
+        check(leaves == 2 && joined, "locked audio keeps the local user in");
+        engine.leaveConference(conferenceId);
+        leaves = 1;
+        events.subList(before + 1, events.size()).clear();
 
         refuseEnter = true;
         expectFailure("SDK_REJECTED", () -> engine.rejoinConference(conferenceId));
@@ -626,10 +659,10 @@ public final class VerifyManagedSipEngine {
 
         first.stats = leg(2f, 40f, 0.1f);
         second.stats = leg(5f, 60f, 0f);
-        check(worker.runDelayed() == 1, "one sampling task");
+        check(worker.runDelayed() == 2, "one task per sampler");
         first.stats = leg(1f, 90f, 0.05f);
         second.stats = null;
-        check(worker.runDelayed() == 1, "sampling repeats");
+        check(worker.runDelayed() == 2, "sampling repeats");
         // The texts of audiomixer.c, jitterctl.c and msticker.c in the pinned SDK.
         log.onLogMessageWritten(null, "x", LogLevel.Warning, "Too much data in channel 2, 480 ms in excess dropped");
         log.onLogMessageWritten(null, "x", LogLevel.Warning, "Too much data in channel 12, 20 ms in excess dropped");
@@ -678,6 +711,291 @@ public final class VerifyManagedSipEngine {
         engine.endConference(hidden);
         terminated(listener);
         worker.runDelayed();
+    }
+
+    private void verifySpeakers(String firstId, String secondId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        first.state = Call.State.StreamsRunning;
+        second.state = Call.State.StreamsRunning;
+        worker.runDelayed();
+        check(worker.runDelayed() == 0, "no sampling without a conference");
+        String id = engine.createConference(List.of(firstId, secondId));
+        checkSpeakers(List.of(), false);
+        int before = events.size();
+        worker.runDelayed();
+        check(events.size() == before, "silence is not reported");
+
+        first.playVolume = -20f;
+        mixerInputVolume = -30f;
+        worker.runDelayed();
+        checkSpeakers(List.of(firstId), true);
+        check(events.size() == before + 1 && lastSnapshot().equals(engine.getConference()), "one event");
+        first.playVolume = -36f;
+        mixerInputVolume = -120f;
+        worker.runDelayed();
+        worker.runDelayed();
+        checkSpeakers(List.of(firstId), true);
+        check(events.size() == before + 1, "a short pause is not silence");
+        worker.runDelayed();
+        checkSpeakers(List.of(), false);
+        check(events.size() == before + 2, "silent after three samples");
+
+        mixerInputVolume = -10f;
+        second.playVolume = -10f;
+        worker.runDelayed();
+        checkSpeakers(List.of(secondId), true);
+        engine.mute(true);
+        check(Boolean.FALSE.equals(engine.getConference().get("localSpeaking")), "the Core microphone is off");
+        engine.mute(false);
+        engine.setConferenceMicrophoneMuted(id, true);
+        check(Boolean.FALSE.equals(engine.getConference().get("localSpeaking")), "muted does not speak");
+        engine.setConferenceMicrophoneMuted(id, false);
+        engine.leaveConference(id);
+        // The fake, like the SDK, would answer with a level that is not one.
+        mixerInputVolume = 0f;
+        worker.runDelayed();
+        checkSpeakers(List.of(secondId), false);
+
+        Map<String, Object> level = leg(engine.getConferenceStatistics(id), 1);
+        check(Double.valueOf(-10).equals(level.get("receivedLevelDb"))
+                && !level.containsKey("sentLevelDb"), "levels of a conference leg: " + level);
+        engine.endConference(id);
+        terminated(listener);
+        check(worker.runDelayed() == 1 && worker.runDelayed() == 0, "sampling ends with the conference");
+        first.playVolume = -120f;
+        second.playVolume = -120f;
+        mixerInputVolume = -120f;
+    }
+
+    private void checkSpeakers(List<String> calls, boolean local) {
+        Map<String, Object> snapshot = engine.getConference();
+        check(calls.equals(snapshot.get("speakingCallIds"))
+                && Boolean.valueOf(local).equals(snapshot.get("localSpeaking")), "speakers: " + snapshot);
+    }
+
+    private void verifyCallAudio(String firstId, String secondId) throws Exception {
+        CoreListenerStub listener = (CoreListenerStub) field("nativeListener").get(engine);
+        first.state = Call.State.StreamsRunning;
+        second.state = Call.State.Paused;
+
+        first.playVolume = -18f;
+        first.recordVolume = -25f;
+        first.quality = 4.5f;
+        first.encryption = MediaEncryption.DTLS;
+        Map<String, Object> row = engine.getCallStatistics(firstId);
+        check(Double.valueOf(-18).equals(row.get("receivedLevelDb"))
+                && Double.valueOf(-25).equals(row.get("sentLevelDb"))
+                && Double.valueOf(4.5).equals(row.get("quality"))
+                && "dtlsSrtp".equals(row.get("mediaEncryption")), "levels: " + row);
+        first.quality = -1f;
+        first.playVolume = -120f;
+        first.state = Call.State.OutgoingRinging;
+        row = engine.getCallStatistics(firstId);
+        check(!row.containsKey("quality") && !row.containsKey("mediaEncryption")
+                && !row.containsKey("sentLevelDb"), "no media yet: " + row);
+        first.state = Call.State.StreamsRunning;
+        row = engine.getCallStatistics(firstId);
+        check(!row.containsKey("quality") && !row.containsKey("receivedLevelDb"), "without a value: " + row);
+        first.recordVolume = -120f;
+        first.encryption = null;
+
+        first.headers.put("X-Lab", "one");
+        check("one".equals(engine.getCallHeader(firstId, "X-Lab"))
+                && engine.getCallHeader(firstId, "X-Other") == null
+                && engine.getCallHeader(secondId, "X-Lab") == null, "call headers");
+        expectFailure("INVALID_ARGUMENT", () -> engine.getCallHeader(firstId, "X Lab"));
+        expectFailure("NO_CALL", () -> engine.getCallHeader("stale", "X-Lab"));
+        first.headers.clear();
+
+        check(Boolean.FALSE.equals(engine.getCalls().get(0).get("speakerMuted")), "speaker starts on");
+        engine.setCallSpeakerMuted(firstId, true);
+        check(first.speakerMuted && !second.speakerMuted
+                && Boolean.TRUE.equals(engine.getCalls().get(0).get("speakerMuted")), "speaker mute");
+        // A new audio stream starts unmuted.
+        first.speakerMuted = false;
+        listener.onCallStateChanged(core, first.call, Call.State.StreamsRunning, "");
+        check(first.speakerMuted, "the mute is applied to new media");
+        int mutes = first.speakerMutes;
+        engine.setSpeakerGain(6);
+        check(Float.valueOf(6).equals(applied.get("setPlaybackGainDb"))
+                && first.speakerMutes == mutes + 1 && first.speakerMuted, "gain keeps the speaker mute");
+        for (double invalid : new double[]{Double.NaN, Double.NEGATIVE_INFINITY, 1e300}) {
+            expectFailure("INVALID_ARGUMENT", () -> engine.setSpeakerGain(invalid));
+        }
+
+        applied.clear();
+        engine.setCallAudioDevices(firstId, "dev-Speaker", "dev-Speaker");
+        check("in=dev-Speaker;out=dev-Speaker;".equals(first.deviceChanges) && applied.isEmpty(),
+                "one call changes, the defaults do not: " + applied);
+        expectFailure("AUDIO_DEVICE_UNAVAILABLE", () -> engine.setCallAudioDevices(firstId, null, "none"));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setCallAudioDevices(firstId, null, null));
+
+        String id = engine.createConference(List.of(firstId, secondId));
+        check(!first.speakerMuted && Boolean.FALSE.equals(engine.getCalls().get(0).get("speakerMuted")),
+                "merging ends the speaker mute");
+        expectFailure("INVALID_CALL_STATE", () -> engine.setCallSpeakerMuted(firstId, true));
+        expectFailure("INVALID_CALL_STATE", () -> engine.setCallAudioDevices(firstId, null, "dev-Speaker"));
+        engine.endConference(id);
+        terminated(listener);
+    }
+
+    private void verifyNewSettings() throws Exception {
+        field("sdk").set(engine, new LinphoneSipEngine.Sdk() {
+            @Override public Address address(String uri) { throw new AssertionError("No address"); }
+            @Override public AuthInfo credential(String username, String userId, String password,
+                                                 String realm, String domain) {
+                return credentialOf(username, realm, domain);
+            }
+        });
+        for (String capability : new String[]{"audioLevels", "logs", "mediaEncryption", "turn",
+                "accountRouting", "callHeaders", "audioProcessing", "callSpeaker", "dtmfMode", "tlsPolicy",
+                "callAudioDevices"}) {
+            check(engine.getManagedCapabilities().contains(capability), capability);
+        }
+        check(!engine.getManagedCapabilities().contains("audioFaults"), "audio faults are Windows only");
+
+        applied.clear();
+        engine.setMediaEncryption("dtlsSrtp", true);
+        check(applied.equals(Map.of("setMediaEncryption", MediaEncryption.DTLS,
+                "setMediaEncryptionMandatory", true)), "encryption: " + applied);
+        encryptionSupported = false;
+        expectFailure("UNSUPPORTED", () -> engine.setMediaEncryption("srtp", false));
+        engine.setMediaEncryption("none", false);
+        encryptionSupported = true;
+        applied.clear();
+        expectFailure("INVALID_ARGUMENT", () -> engine.setMediaEncryption("zrtp", false));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setMediaEncryption("none", true));
+
+        expectFailure("UNSUPPORTED", () -> engine.setAudioProcessing(false, true, true));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setAudioProcessing(null, null, null));
+        check(applied.isEmpty(), "a refusal changes nothing: " + applied);
+        engine.setAudioProcessing(false, false, null);
+        check(applied.equals(Map.of("setEchoCancellationEnabled", false,
+                "setNoiseSuppressionEnabled", false)), "processing: " + applied);
+        applied.clear();
+        engine.setAudioProcessing(null, null, true);
+        check(applied.equals(Map.of("setAgcEnabled", true)), "gain control: " + applied);
+
+        applied.clear();
+        engine.setDtmfMode("sipInfo");
+        check(applied.equals(Map.of("setUseRfc2833ForDtmf", false, "setUseInfoForDtmf", true)), "INFO");
+        engine.setDtmfMode("rfc4733");
+        check(applied.equals(Map.of("setUseRfc2833ForDtmf", true, "setUseInfoForDtmf", false)), "RTP");
+        expectFailure("INVALID_ARGUMENT", () -> engine.setDtmfMode("inband"));
+
+        Path pem = Files.createTempFile("linphone-ca-", ".pem");
+        try {
+            applied.clear();
+            engine.setTlsPolicy(null, true);
+            check("/sdk/rootca.pem".equals(rootCa), "the SDK roots are left alone");
+            engine.setTlsPolicy(pem.toString(), false);
+            engine.setTlsPolicy(pem.toString(), false);
+            check(pem.toString().equals(rootCa) && applied.equals(Map.of("verifyServerCertificates", false,
+                    "verifyServerCn", false)), "own roots, unverified");
+            engine.setTlsPolicy(null, true);
+            check("/sdk/rootca.pem".equals(rootCa) && applied.equals(Map.of("verifyServerCertificates", true,
+                    "verifyServerCn", true)), "the SDK roots are restored");
+            for (String invalid : new String[]{"ca.pem", pem + ".none", pem.getParent().toString(), pem + "\n"}) {
+                expectFailure("INVALID_ARGUMENT", () -> engine.setTlsPolicy(invalid, false));
+            }
+        } finally {
+            Files.delete(pem);
+        }
+
+        for (String transport : new String[]{"udp", "tcp", "tls"}) {
+            engine.setTurnNatPolicy(null, true, "turn.example.test", 3478, "relay", "secret", transport);
+            check("turn.example.test:3478".equals(natSettings.get("setStunServer"))
+                    && "relay".equals(natSettings.get("setStunServerUsername"))
+                    && Boolean.TRUE.equals(natSettings.get("setTurnEnabled"))
+                    && Boolean.TRUE.equals(natSettings.get("setIceEnabled"))
+                    && natSettings.get("setUdpTurnTransportEnabled").equals("udp".equals(transport))
+                    && natSettings.get("setTcpTurnTransportEnabled").equals("tcp".equals(transport))
+                    && natSettings.get("setTlsTurnTransportEnabled").equals("tls".equals(transport))
+                    && coreCredentials.size() == 1, "TURN over " + transport + ": " + natSettings);
+        }
+        expectFailure("INVALID_ARGUMENT", () -> engine.setTurnNatPolicy(
+                null, false, "turn.example.test", 3478, "relay", "secret", "udp"));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setTurnNatPolicy(
+                "stun.example.test", true, "turn.example.test", 3478, "relay", "secret", "udp"));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setTurnNatPolicy(
+                null, true, "turn example", 3478, "relay", "secret", "udp"));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setTurnNatPolicy(
+                null, true, "turn.example.test", 65536, "relay", "secret", "udp"));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setTurnNatPolicy(
+                null, true, "turn.example.test", 3478, "relay", "se\ncret", "udp"));
+        expectFailure("INVALID_ARGUMENT", () -> engine.setTurnNatPolicy(
+                null, true, "turn.example.test", 3478, "relay", "secret", "sctp"));
+        check(coreCredentials.size() == 1, "a refused TURN server changes nothing");
+        engine.setNatPolicy(null, false);
+        check(coreCredentials.isEmpty(), "the password goes with its policy");
+        // An account's credential has its server's realm once it was challenged.
+        coreCredentials.add(credentialOf("relay", "sip.example.test", "sip.example.test"));
+        engine.setTurnNatPolicy(null, true, "turn.example.test", 3478, "relay", "secret", "udp");
+        check(coreCredentials.size() == 2 && coreCredentials.get(1).getDomain() != null,
+                "the TURN credential comes first: " + coreCredentials);
+        engine.setNatPolicy(null, false);
+        coreCredentials.clear();
+    }
+
+    private static AuthInfo credentialOf(String username, String realm, String domain) {
+        return proxy(AuthInfo.class, (o, m, a) -> {
+            switch (m.getName()) {
+                case "equals": return o == a[0];
+                case "getUsername": return username;
+                case "getRealm": return realm;
+                case "getDomain": return domain;
+                case "toString": return username + "@" + domain;
+                default: throw new AssertionError("Unexpected AuthInfo: " + m);
+            }
+        });
+    }
+
+    private void verifyLogs() throws Exception {
+        String message = "REGISTER sip:example.test SIP/2.0\r\n"
+                + "Authorization: Digest username=\"a\", response=\"0f\"\r\n"
+                + "proxy-authorization : Digest nonce=\"n\",\r\n response=\"1e\"\r\n"
+                + "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:c2VjcmV0\r\n"
+                + "a=acap:1 crypto:1 AES_CM_128_HMAC_SHA1_80 inline:c2VjcmV0\r\n"
+                + "Via: SIP/2.0/UDP host\r\n";
+        check(SipLogs.redact(message).equals("REGISTER sip:example.test SIP/2.0\r\n"
+                + "Authorization: <removed>\r\nproxy-authorization : <removed>\r\n"
+                + "a=acap:1 crypto:1 AES_CM_128_HMAC_SHA1_80 inline: <removed>\r\nVia: SIP/2.0/UDP host\r\n"),
+                "redaction: " + SipLogs.redact(message));
+
+        int[] wakes = {0};
+        SipLogs queue = new SipLogs(() -> wakes[0]++);
+        queue.onLogMessageWritten(null, "d", LogLevel.Error, "off");
+        check(queue.isEmpty() && wakes[0] == 0, "off by default");
+        queue.setLevel("warning");
+        queue.onLogMessageWritten(null, "d", LogLevel.Message, "too detailed");
+        queue.onLogMessageWritten(null, null, LogLevel.Warning, "kept");
+        queue.onLogMessageWritten(null, "belle-sip", LogLevel.Fatal, "Authorization: x");
+        List<Map<String, Object>> batch = queue.drain(10);
+        check(wakes[0] == 1 && batch.size() == 2 && "warning".equals(batch.get(0).get("level"))
+                && "log".equals(batch.get(0).get("type")) && !batch.get(0).containsKey("domain")
+                && "error".equals(batch.get(1).get("level")) && "belle-sip".equals(batch.get(1).get("domain"))
+                && "Authorization: <removed>".equals(batch.get(1).get("message"))
+                && batch.get(1).get("timeMs") instanceof Long, "entries: " + batch);
+        queue.setLevel("debug");
+        for (int i = 0; i < SipLogs.LIMIT + 5; i++) {
+            queue.onLogMessageWritten(null, "d", LogLevel.Debug, "n" + i);
+        }
+        batch = queue.drain(3);
+        check(wakes[0] == 2 && batch.size() == 3 && "5 log entries were dropped".equals(batch.get(0).get("message"))
+                && "n5".equals(batch.get(1).get("message")) && !queue.isEmpty(), "newest kept: " + batch);
+        check(queue.drain(2000).size() == SipLogs.LIMIT - 2 && queue.isEmpty(), "the rest");
+
+        // On the engine the SDK's mask is only ever added to, and then restored.
+        int sdkMask = logLevels;
+        engine.setLogLevel("error");
+        check((logLevels & sdkMask) == sdkMask && (logLevels & LogLevel.Message.toInt()) == 0, "warnings stay counted");
+        engine.setLogLevel("debug");
+        check((logLevels & LogLevel.Debug.toInt()) != 0 && (logLevels & sdkMask) == sdkMask, "debug mask");
+        engine.setLogLevel("info");
+        check((logLevels & LogLevel.Debug.toInt()) == 0 && (logLevels & LogLevel.Message.toInt()) != 0, "info");
+        expectFailure("INVALID_ARGUMENT", () -> engine.setLogLevel("trace"));
+        engine.setLogLevel(null);
+        check(logLevels == sdkMask, "the SDK mask is restored");
     }
 
     private static CallStats leg(float loss, float jitterBuffer, float roundTrip) {
@@ -941,6 +1259,7 @@ public final class VerifyManagedSipEngine {
         return proxy(ErrorInfo.class, (o, m, a) -> {
             switch (m.getName()) {
                 case "getProtocolCode": return code;
+                case "getPhrase": return code == 503 ? "Service Unavailable" : "";
                 case "getReason": return reason;
                 case "getRetryAfter": return retryAfter;
                 default: throw new AssertionError("Unexpected ErrorInfo: " + m);
@@ -1126,6 +1445,7 @@ public final class VerifyManagedSipEngine {
                 return mixerState;
             case "isIn": return joined;
             case "getMicrophoneMuted": return mixerMuted;
+            case "getInputVolume": return mixerInputVolume;
             case "setMicrophoneMuted":
                 // Liblinphone also mutes every leg.
                 mixerMuted = (Boolean) a[0];
@@ -1183,7 +1503,8 @@ public final class VerifyManagedSipEngine {
             case "getCurrentCall": return currentCall;
             case "getDefaultAccount": return account;
             case "isEchoCancellationEnabled": return true;
-            case "isMediaFilterSupported": return webRtcAvailable && "MSWebRTCAEC".equals(a[0]);
+            case "isMediaFilterSupported":
+                return webRtcAvailable && "MSWebRTCAEC".equals(a[0]) || filters.contains(a[0]);
             case "setEchoCancellerFilterName": echoFilter = (String) a[0]; return null;
             case "createConferenceParams": return conferenceParams;
             case "createCallParams": return fakeOf((Call) a[0]).params;
@@ -1201,10 +1522,34 @@ public final class VerifyManagedSipEngine {
                 for (FakeCall leg : legs()) leg.muted = mixerMuted;
                 return null;
             case "setMicGainDb": micGain = (Float) a[0]; return null;
+            case "getPlaybackGainDb": return applied.getOrDefault("setPlaybackGainDb", 0f);
+            case "soundResourcesLocked": return soundLocked;
             case "getRing": return ring;
             case "setRing": ring = (String) a[0]; return null;
             case "setUserAgent": userAgent = a[0] + "/" + a[1]; return null;
-            case "createNatPolicy": return natPolicy(new HashMap<>());
+            case "createNatPolicy":
+                natSettings.clear();
+                return natPolicy(natSettings);
+            case "getAuthInfoList": return coreCredentials.toArray(new AuthInfo[0]);
+            case "addAuthInfo": coreCredentials.add((AuthInfo) a[0]); return null;
+            case "removeAuthInfo": coreCredentials.remove(a[0]); return null;
+            case "isMediaEncryptionSupported": return encryptionSupported;
+            case "setMediaEncryption": applied.put(m.getName(), a[0]); return 0;
+            case "setMediaEncryptionMandatory":
+            case "setEchoCancellationEnabled":
+            case "setNoiseSuppressionEnabled":
+            case "setAgcEnabled":
+            case "setUseRfc2833ForDtmf":
+            case "setUseInfoForDtmf":
+            case "verifyServerCertificates":
+            case "verifyServerCn":
+            case "setPlaybackGainDb":
+            case "setInputAudioDevice":
+            case "setOutputAudioDevice":
+            case "setDefaultInputAudioDevice":
+            case "setDefaultOutputAudioDevice": applied.put(m.getName(), a[0]); return null;
+            case "getRootCa": return rootCa;
+            case "setRootCa": rootCa = (String) a[0]; return null;
             case "setNatPolicy": nat = a[0].toString(); return null;
             case "getAudioPayloadTypes": return codecs.toArray(new PayloadType[0]);
             case "setAudioPayloadTypes": {
@@ -1326,6 +1671,14 @@ public final class VerifyManagedSipEngine {
         ErrorInfo error;
         boolean micOpenOnAccept = true;
         int duration = 7;
+        float playVolume = -120f;
+        float recordVolume = -120f;
+        float quality = -1f;
+        MediaEncryption encryption;
+        boolean speakerMuted;
+        int speakerMutes;
+        String deviceChanges = "";
+        final Map<String, String> headers = new HashMap<>();
         final CallParams params = proxy(CallParams.class, (o, m, a) -> {
             if ("getRecordFile".equals(m.getName())) return recordPath;
             if ("isRecording".equals(m.getName())) return recording;
@@ -1333,6 +1686,8 @@ public final class VerifyManagedSipEngine {
             if ("isAudioEnabled".equals(m.getName())) return true;
             if ("getAudioDirection".equals(m.getName())) return remoteDirection;
             if ("getAccount".equals(m.getName())) return null;
+            if ("getMediaEncryption".equals(m.getName())) return encryption;
+            if ("getCustomHeader".equals(m.getName())) return headers.get((String) a[0]);
             if ("setRecordFile".equals(m.getName())) { recordPath = (String) a[0]; return null; }
             if ("setAudioEnabled".equals(m.getName()) || "setVideoEnabled".equals(m.getName())) return null;
             if ("setMicEnabled".equals(m.getName())) { micOpenOnAccept = (Boolean) a[0]; return null; }
@@ -1355,7 +1710,18 @@ public final class VerifyManagedSipEngine {
                 case "acceptWithParams": state = Call.State.StreamsRunning; return 0;
                 case "getMicrophoneMuted": return muted;
                 case "setMicrophoneMuted": muted = (Boolean) a[0]; return null;
-                case "getRemoteParams": return remoteDirection == null ? null : params;
+                case "getRemoteParams": return remoteDirection == null && headers.isEmpty() ? null : params;
+                case "getPlayVolume": return playVolume;
+                case "getRecordVolume": return recordVolume;
+                case "getCurrentQuality": return quality;
+                case "getSpeakerMuted": return speakerMuted;
+                case "setSpeakerMuted": speakerMuted = (Boolean) a[0]; speakerMutes++; return null;
+                case "setInputAudioDevice":
+                    deviceChanges += "in=" + ((AudioDevice) a[0]).getId() + ";";
+                    return null;
+                case "setOutputAudioDevice":
+                    deviceChanges += "out=" + ((AudioDevice) a[0]).getId() + ";";
+                    return null;
                 case "getTransferState": return transfer;
                 case "getErrorInfo": return error;
                 case "getCallLog": return proxy(CallLog.class, (p, method, args) -> {
@@ -1398,6 +1764,8 @@ public final class VerifyManagedSipEngine {
         private final List<AuthInfo> credentials = new ArrayList<>();
         private final List<Call> calls = new ArrayList<>();
         private Account defaultAccount;
+        private final List<String> routes = new ArrayList<>();
+        private final List<String> servers = new ArrayList<>();
         private final List<Object> expiries = new ArrayList<>();
         private final List<String> displayNames = new ArrayList<>();
         private boolean rejectAccount;
@@ -1416,6 +1784,7 @@ public final class VerifyManagedSipEngine {
             RegistrationState state = RegistrationState.None;
             ErrorInfo error;
             int refreshes;
+            final Map<String, String> headers = new HashMap<>();
             final Account account = proxy(Account.class, (o, m, a) -> {
                 switch (m.getName()) {
                     case "equals": return o == a[0];
@@ -1423,6 +1792,7 @@ public final class VerifyManagedSipEngine {
                     case "getState": return state;
                     case "getErrorInfo": return error;
                     case "refreshRegister": refreshes++; return null;
+                    case "addCustomHeader": headers.put((String) a[0], (String) a[1]); return null;
                     default: throw new AssertionError("Unexpected Account: " + m);
                 }
             });
@@ -1435,16 +1805,8 @@ public final class VerifyManagedSipEngine {
             field("sdk").set(engine, new LinphoneSipEngine.Sdk() {
                 @Override public Address address(String uri) { return sipAddress(uri); }
                 @Override public AuthInfo credential(String username, String userId, String password,
-                                                     String domain) {
-                    return proxy(AuthInfo.class, (o, m, a) -> {
-                        switch (m.getName()) {
-                            case "equals": return o == a[0];
-                            case "getUsername": return username;
-                            case "getDomain": return domain;
-                            case "toString": return username + "@" + domain;
-                            default: throw new AssertionError("Unexpected AuthInfo: " + m);
-                        }
-                    });
+                                                     String realm, String domain) {
+                    return credentialOf(username, realm, domain);
                 }
             });
             listener = (CoreListenerStub) field("nativeListener").get(engine);
@@ -1488,7 +1850,8 @@ public final class VerifyManagedSipEngine {
             a.error = error(503, Reason.ServerTimeout, 0);
             listener.onAccountRegistrationStateChanged(core, a.account, RegistrationState.Failed, "private");
             check(lastEvent().equals("registration:Failed:" + first) && results.get(first)
-                    .equals(Map.of("sipCode", 503, "reason", "ServerTimeout")), "registration result");
+                    .equals(Map.of("sipCode", 503, "reason", "ServerTimeout", "message", "Service Unavailable")),
+                    "registration result");
             check(engine.getAccounts().get(0).containsKey("result"), "result in the account row");
             engine.refreshRegistration(null);
             engine.refreshRegistration(first);
@@ -1561,6 +1924,7 @@ public final class VerifyManagedSipEngine {
             verifyRemoval();
             verifyUnregisterWithUnknownCall();
             verifyAccountOptions();
+            verifyRouting();
 
             String fourth = add("sip:alice@a.example.test", "alice");
             String fifth = add("sip:alice@b.example.test", "alice");
@@ -1594,6 +1958,54 @@ public final class VerifyManagedSipEngine {
             worker.runPosted();
             worker.runDelayed();
             check(engine.getAccounts().isEmpty(), "removed");
+        }
+
+        // Run on an engine that already has accounts.
+        private void verifyRouting() {
+            routes.clear();
+            String plain = engine.addAccount("sip:route@a.example.test", "sip:a.example.test", "route",
+                    "secret", "tls", null, null, null, null);
+            check(routes.isEmpty() && added.get(added.size() - 1).headers.isEmpty(), "no routing by itself");
+            String routed = engine.addAccount("sip:proxy@a.example.test", "sip:a.example.test", "proxy",
+                    "secret", "tls", null, null, "sip:edge.example.test;transport=tls",
+                    Map.of("X-Lab", "one"));
+            check(routes.equals(List.of("sip:edge.example.test;transport=tls"))
+                    && added.get(added.size() - 1).headers.equals(Map.of("X-Lab", "one")),
+                    "outbound proxy and headers: " + routes);
+            check(servers.get(servers.size() - 1).equals("sip:edge.example.test;transport=tls"),
+                    "REGISTER goes to the proxy: " + servers);
+            int accounts = added.size();
+            for (Map<String, String> refused : List.of(Map.of("From", "x"), Map.of("call-id", "x"),
+                    Map.of("m", "x"), Map.of("Authorization", "x"), Map.of("X Lab", "x"),
+                    Map.of("X-Lab", "a\r\nTo: b"), Map.of("X-Lab", "a\u0000"))) {
+                expectFailure("INVALID_ARGUMENT", () -> engine.addAccount("sip:no@a.example.test",
+                        "sip:a.example.test", "no", "secret", "tls", null, null, null, refused));
+                expectFailure("INVALID_ARGUMENT",
+                        () -> engine.dialCall("sip:bob@example.test", null, routed, refused));
+            }
+            for (String refused : new String[]{"edge.example.test", "sip:edge example", "<sip:edge>"}) {
+                expectFailure("INVALID_ARGUMENT", () -> engine.addAccount("sip:no@a.example.test",
+                        "sip:a.example.test", "no", "secret", "tls", null, null, refused, null));
+            }
+            // Neither transport mismatch may send a request unencrypted or fail to.
+            expectFailure("INVALID_ARGUMENT", () -> engine.addAccount("sip:no@a.example.test",
+                    "sip:a.example.test", "no", "secret", "tls", null, null,
+                    "sip:edge.example.test;transport=udp", null));
+            expectFailure("INVALID_ARGUMENT", () -> engine.addAccount("sip:no@a.example.test",
+                    "sip:a.example.test", "no", "secret", "udp", null, null,
+                    "sips:edge.example.test", null));
+            check(added.size() == accounts, "a refused account is not added");
+            // The TURN password must outlive the last account.
+            engine.setTurnNatPolicy(null, true, "turn.example.test", 3478, "route", "secret", "udp");
+            int cleared = clearedAll;
+            engine.removeAccount(plain);
+            engine.removeAccount(routed);
+            worker.runPosted();
+            worker.runDelayed();
+            check(engine.getAccounts().isEmpty() && clearedAll == cleared
+                    && credentials.toString().equals("[route@null]"), "TURN credential kept: " + credentials);
+            engine.setNatPolicy(null, false);
+            check(credentials.isEmpty(), "and removed with its policy");
         }
 
         private void verifyRemoval() {
@@ -1693,11 +2105,15 @@ public final class VerifyManagedSipEngine {
 
         private Address sipAddress(String uri) {
             String[] parts = uri.substring(uri.indexOf(':') + 1).split("@");
+            TransportType[] set = new TransportType[1];
             return proxy(Address.class, (o, m, a) -> {
                 switch (m.getName()) {
                     case "getUsername": return parts.length == 2 ? parts[0] : null;
                     case "getDomain": return parts[parts.length - 1];
-                    case "setTransport": return 0;
+                    case "setTransport": set[0] = (TransportType) a[0]; return 0;
+                    case "getTransport":
+                        return set[0] != null ? set[0]
+                                : uri.contains(";transport=tls") ? TransportType.Tls : TransportType.Udp;
                     case "clone": return o;
                     case "setPassword": return 0;
                     case "asStringUriOnly": return uri;
@@ -1736,6 +2152,12 @@ public final class VerifyManagedSipEngine {
                         if ("getIdentityAddress".equals(method.getName())) return identity[0];
                         if ("setOutboundProxyEnabled".equals(method.getName())) outboundProxy.add(args[0]);
                         if ("setExpires".equals(method.getName())) expiries.add(args[0]);
+                        if ("setServerAddress".equals(method.getName())) {
+                            servers.add(((Address) args[0]).asStringUriOnly());
+                        }
+                        if ("setRoutesAddresses".equals(method.getName())) {
+                            routes.add(((Address[]) args[0])[0].asStringUriOnly());
+                        }
                         return method.getReturnType() == int.class ? 0 : null;
                     });
                 }
@@ -1760,6 +2182,8 @@ public final class VerifyManagedSipEngine {
                 }
                 case "getDefaultAccount": return defaultAccount;
                 case "setDefaultAccount": defaultAccount = (Account) a[0]; return null;
+                case "createNatPolicy": return natPolicy(new HashMap<>());
+                case "setNatPolicy": return null;
                 case "removeAccount": {
                     for (FakeAccount entry : added) if (entry.account == a[0]) removed.add(entry);
                     if (defaultAccount == a[0]) defaultAccount = null;

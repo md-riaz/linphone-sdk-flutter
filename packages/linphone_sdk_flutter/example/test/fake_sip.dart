@@ -66,6 +66,15 @@ class FakeSip {
   bool foregroundService = false;
   bool serviceRunning = false;
 
+  /// More capability names than the ones above.
+  List<String> extraCapabilities = [];
+
+  /// The `result` of a failed registration.
+  Map<String, Object?>? failure;
+
+  /// `speakingCallIds` and `localSpeaking` of the conference, when set.
+  Map<String, Object?> speakers = {};
+
   /// The answer of `getAccounts`.
   List<Map<String, Object?>> accounts = [];
 
@@ -85,8 +94,11 @@ class FakeSip {
         (_) {},
       );
 
-  Future<void> registration(String state) =>
-      emit({'kind': 'registration', 'state': state});
+  Future<void> registration(String state) => emit({
+    'kind': 'registration',
+    'state': state,
+    if (state == 'Failed') 'result': ?failure,
+  });
 
   Future<void> setState(String id, String state) async {
     final call = calls[id]!..['state'] = state;
@@ -128,7 +140,14 @@ class FakeSip {
     'state': state,
     'joined': joined,
     'callIds': _members,
+    ...speakers,
   };
+
+  /// Reports who speaks now.
+  Future<void> speak(List<String> callIds, {bool local = false}) {
+    speakers = {'speakingCallIds': callIds, 'localSpeaking': local};
+    return _conferenceChanged();
+  }
 
   Future<void> _conferenceChanged() async {
     final state = _members.isEmpty ? 'Deleted' : 'Created';
@@ -200,6 +219,7 @@ class FakeSip {
           if (foregroundService) 'foregroundService',
           if (keepsEndedCalls) 'endedCalls',
           if (accountOptions) 'accountOptions',
+          ...extraCapabilities,
         ];
       case 'startForegroundService':
         serviceRunning = true;
@@ -266,7 +286,13 @@ class FakeSip {
           'outputRoute': 'Speaker',
           'legs': [
             for (final member in _members)
-              {'callId': member, 'codec': 'opus', 'packetsSent': 0},
+              {
+                'callId': member,
+                'codec': 'opus',
+                'packetsSent': 0,
+                'quality': 4.5,
+                'receivedLevelDb': -18.0,
+              },
           ],
         };
       case 'endConference':

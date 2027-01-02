@@ -16,6 +16,8 @@ struct ManagedCallFailure: Error {
 struct ManagedAccountOptions {
     private let displayName: String?
     private let expires: Int?
+    private let proxy: String?
+    private let headers: [(name: String, value: String)]
 
     init(_ args: [String: Any]) throws {
         var name: String?
@@ -34,6 +36,21 @@ struct ManagedAccountOptions {
             seconds = number
         }
         expires = seconds
+        proxy = try Self.outboundProxy(args)
+        headers = try managedHeaders(args)
+    }
+
+    private static func outboundProxy(_ args: [String: Any]) throws -> String? {
+        guard let value = args["outboundProxy"], !(value is NSNull) else { return nil }
+        let forbidden = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+            .union(CharacterSet(charactersIn: "<>"))
+        guard let uri = value as? String, uri.rangeOfCharacter(from: forbidden) == nil,
+              uri.lowercased().hasPrefix("sip:") || uri.lowercased().hasPrefix("sips:"),
+              let address = try? Factory.Instance.createAddress(addr: uri),
+              address.isSip, address.domain?.isEmpty == false else {
+            throw ManagedCallFailure("INVALID_ARGUMENT", "Missing or invalid outboundProxy.")
+        }
+        return uri
     }
 
     // Call before the params take the identity: they keep a copy of it.
@@ -41,9 +58,79 @@ struct ManagedAccountOptions {
         if let displayName { try identity.setDisplayname(newValue: displayName) }
         if let expires { params.expires = expires }
     }
+
+    // The account's route: the outbound proxy, or else the registrar of an added
+    // account. The registrar already has the account's transport. Call after the
+    // server address is set: the SDK sends REGISTER there and ignores routes for
+    // it, so a proxy takes that place too. The request still names the identity's
+    // domain.
+    func route(_ params: AccountParams, registrar: Address, isRegisterAccount: Bool) throws {
+        guard let proxy else {
+            if !isRegisterAccount { try params.setRoutesaddresses(newValue: [registrar]) }
+            return
+        }
+        let address = try Factory.Instance.createAddress(addr: proxy)
+        guard !address.secure || registrar.transport == .Tls else {
+            throw ManagedCallFailure("INVALID_ARGUMENT", "A SIPS outbound proxy requires TLS transport.")
+        }
+        // Without this a URI that names no transport would be reached over UDP.
+        if !proxy.lowercased().contains(";transport=") {
+            try address.setTransport(newValue: registrar.transport)
+        }
+        guard registrar.transport != .Tls || address.secure || address.transport == .Tls else {
+            throw ManagedCallFailure("INVALID_ARGUMENT", "A TLS account requires a TLS outbound proxy.")
+        }
+        try params.setServeraddress(newValue: address)
+        try params.setRoutesaddresses(newValue: [address])
+    }
+
+    // Call before the Core gets the account, so that its first REGISTER has them.
+    func addHeaders(to account: Account) {
+        for header in headers { account.addCustomHeader(headerName: header.name, headerValue: header.value) }
+    }
 }
 
-// Counts audio faults that the SDK reports only as log text. Keeps numbers, never text.
+// Headers that the SIP stack writes itself, with their compact forms.
+private let stackHeaders: Set<String> = [
+    "from", "to", "via", "contact", "call-id", "cseq", "route", "record-route", "max-forwards",
+    "authorization", "proxy-authorization", "content-length", "content-type", "expires", "allow",
+    "supported", "require", "f", "t", "v", "m", "i", "l", "c", "k",
+]
+
+// A header name as RFC 3261 writes a token.
+private func isHeaderName(_ name: String) -> Bool {
+    !name.isEmpty && name.unicodeScalars.allSatisfy {
+        $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "-.!%*_+`'~".unicodeScalars.contains($0))
+    }
+}
+
+// The "headers" argument of register, addAccount and dialCall.
+private func managedHeaders(_ args: [String: Any]) throws -> [(name: String, value: String)] {
+    guard let value = args["headers"], !(value is NSNull) else { return [] }
+    let invalid = ManagedCallFailure("INVALID_ARGUMENT", "Missing or invalid headers.")
+    guard let headers = value as? [String: String] else { throw invalid }
+    return try headers.sorted { $0.key < $1.key }.map { name, value in
+        guard isHeaderName(name), !stackHeaders.contains(name.lowercased()),
+              !value.unicodeScalars.contains(where: { "\r\n\0".unicodeScalars.contains($0) }) else {
+            throw invalid
+        }
+        return (name, value)
+    }
+}
+
+// Takes digest credentials and SRTP keys out of an SDK log entry.
+func redactedSipLog(_ text: String) -> String {
+    let pattern = "((?:proxy-)?authorization[ \\t]*:)[^\\r\\n]*(?:\\r?\\n[ \\t]+[^\\r\\n]*)*|(a=crypto:|inline:)[^\\r\\n]*"
+    guard let expression = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+        return ""
+    }
+    return expression.stringByReplacingMatches(
+        in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1$2 <removed>")
+}
+
+// Reads the SDK's log lines: counts audio faults that the SDK reports only as text,
+// and hands the lines to the app while it has asked for logs. The counts keep
+// numbers, never text.
 //
 // It adds a bctoolbox handler of its own: setting a LoggingService callback in 5.5.49
 // also turns off the SDK's console output. Linphone's Swift module does not promise
@@ -57,6 +144,12 @@ private final class SdkFaults {
     private typealias Callback = @convention(c) (
         UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UInt32, UnsafePointer<CChar>?, Arguments?
     ) -> Void
+    private typealias GetMask = @convention(c) (UnsafePointer<CChar>?) -> UInt32
+    private typealias SetMask = @convention(c) (UnsafePointer<CChar>?, CInt) -> Void
+    private typealias Output = @convention(c) (UnsafePointer<CChar>?, UInt32, UnsafePointer<CChar>?, Arguments?) -> Void
+    private typealias SetOutput = @convention(c) (Output) -> Void
+    private typealias Handlers = @convention(c) () -> OpaquePointer?
+    private typealias Item = @convention(c) (OpaquePointer) -> UnsafeMutableRawPointer?
     private typealias Format = @convention(c) (
         UnsafeMutablePointer<CChar>, Int, UnsafePointer<CChar>, Arguments?
     ) -> CInt
@@ -71,15 +164,41 @@ private final class SdkFaults {
         let remove: Register
         let levelEnabled: LevelEnabled
         let print: Format
+        let getMask: GetMask
+        let setMask: SetMask
+        let setOutput: SetOutput
+        let handlers: Handlers
+        let listData: Item
+        let userData: Item
+        // The SDK's own console output.
+        let output: UnsafeMutableRawPointer
     }
 
-    // Lines come from any thread. The lock is held only to add up numbers.
+    // The log domains of the SDK's own level setting. Nil stands for all others.
+    private static let domains: [String?] = [
+        nil, "bctbx", "belle-sip", "ortp", "mediastreamer", "bzrtp", "tunnel", "lime", "liblinphone",
+    ]
+    private static let levelMasks: [String: UInt32] = ["error": 48, "warning": 56, "info": 60, "debug": 63]
+
+    // Lines come from any thread. The lock is held only to add up numbers and to
+    // queue entries.
     private let lock = NSLock()
     private var values = SdkFaults.none
     private let sdk: Sdk?
     // Controls of the running Cores. Every engine in the process shares the handler.
     private var listeners: Set<ObjectIdentifier> = []
     private var listening = false
+    // Who asked for logs, and what each domain's mask was before.
+    private var logOwner: ObjectIdentifier?
+    private var savedMasks: [String?: UInt32] = [:]
+    // Set while the console keeps to the levels it had before the logs went on.
+    private var consoleMask: UInt32?
+    // Behind the lock: the levels the app asked for, and the entries it has not got yet.
+    private var logMask: UInt32 = 0
+    private var entries: [[String: Any]] = []
+    private var dropped = 0
+    private var flushing = false
+    private var deliver: (([String: Any]) -> Void)?
 
     private static let none = ["mixerCuts": 0, "mixerCutMs": 0, "jitterBufferResets": 0, "worstTickerDelayMs": 0]
     private static let warning: UInt32 = 1 << 3
@@ -94,14 +213,24 @@ private final class SdkFaults {
               let remove = symbol("bctbx_remove_log_handler", as: Register.self),
               let levelEnabled = symbol("bctbx_log_level_enabled", as: LevelEnabled.self),
               let print = symbol("vsnprintf", as: Format.self),
+              let getMask = symbol("bctbx_get_log_level_mask", as: GetMask.self),
+              let setMask = symbol("bctbx_set_log_level_mask", as: SetMask.self),
+              let setOutput = symbol("bctbx_set_log_handler", as: SetOutput.self),
+              let handlers = symbol("bctbx_get_log_handlers", as: Handlers.self),
+              let listData = symbol("bctbx_list_get_data", as: Item.self),
+              let userData = symbol("bctbx_log_handler_get_user_data", as: Item.self),
+              let output = dlsym(dlopen(nil, RTLD_NOW), "bctbx_logv_out"),
               // One handler for the process, so there is nothing to free.
-              let handler = create({ _, _, _, format, arguments in
-                  if let format { SdkFaults.shared.read(format, arguments) }
+              let handler = create({ _, domain, level, format, arguments in
+                  if let format { SdkFaults.shared.read(domain, level, format, arguments) }
               }, { _ in }, nil) else {
             sdk = nil
             return
         }
-        sdk = Sdk(handler: handler, add: add, remove: remove, levelEnabled: levelEnabled, print: print)
+        sdk = Sdk(
+            handler: handler, add: add, remove: remove, levelEnabled: levelEnabled, print: print,
+            getMask: getMask, setMask: setMask, setOutput: setOutput, handlers: handlers,
+            listData: listData, userData: userData, output: output)
     }
 
     // The SDK's handler list has no lock: change it only while no media runs.
@@ -110,10 +239,80 @@ private final class SdkFaults {
             listeners.insert(ObjectIdentifier(owner))
         } else {
             listeners.remove(ObjectIdentifier(owner))
+            if logOwner == ObjectIdentifier(owner) { stopLogs() }
         }
         guard let sdk, listening == listeners.isEmpty else { return }
         listening.toggle()
         if listening { sdk.add(sdk.handler) } else { sdk.remove(sdk.handler) }
+    }
+
+    var canLog: Bool { sdk != nil }
+
+    // A level only ever adds to what the SDK already logs, so the fault counts and
+    // the SDK's own output lose nothing. Call on the platform thread.
+    func logs(_ level: String?, for owner: AnyObject, to receive: @escaping ([String: Any]) -> Void) throws {
+        var mask: UInt32 = 0
+        if let level {
+            guard let known = Self.levelMasks[level] else {
+                throw ManagedCallFailure("INVALID_ARGUMENT", "Missing or invalid level.")
+            }
+            mask = known
+        }
+        guard let sdk else { throw ManagedCallFailure("UNSUPPORTED", "SDK logs are not available.") }
+        if mask == 0 {
+            stopLogs()
+            return
+        }
+        logOwner = ObjectIdentifier(owner)
+        // All are read first: a domain without its own mask follows the default.
+        if savedMasks.isEmpty {
+            for domain in Self.domains { savedMasks[domain] = Self.named(domain, sdk.getMask) }
+        }
+        quietConsole(sdk)
+        for (domain, before) in savedMasks {
+            Self.named(domain) { sdk.setMask($0, CInt(before | mask)) }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        logMask = mask
+        deliver = receive
+    }
+
+    private static func named<T>(_ domain: String?, _ body: (UnsafePointer<CChar>?) -> T) -> T {
+        guard let domain else { return body(nil) }
+        return domain.withCString { body($0) }
+    }
+
+    // The SDK's console output would print the added levels, with their secrets.
+    // An app that installed its own output function keeps it, as that one cannot
+    // be put back.
+    private func quietConsole(_ sdk: Sdk) {
+        guard consoleMask == nil, let first = sdk.handlers(), let handler = sdk.listData(first),
+              sdk.userData(OpaquePointer(handler)) == sdk.output else { return }
+        consoleMask = sdk.getMask(nil)
+        sdk.setOutput { domain, level, format, arguments in
+            guard let mask = SdkFaults.shared.consoleMask, mask & level != 0,
+                  let output = SdkFaults.shared.sdk?.output else { return }
+            unsafeBitCast(output, to: Output.self)(domain, level, format, arguments)
+        }
+    }
+
+    private func stopLogs() {
+        if let sdk {
+            if consoleMask != nil { sdk.setOutput(unsafeBitCast(sdk.output, to: Output.self)) }
+            for (domain, mask) in savedMasks {
+                Self.named(domain) { sdk.setMask($0, CInt(mask)) }
+            }
+        }
+        consoleMask = nil
+        savedMasks.removeAll()
+        logOwner = nil
+        lock.lock()
+        defer { lock.unlock() }
+        logMask = 0
+        deliver = nil
+        entries.removeAll()
+        dropped = 0
     }
 
     func restart() {
@@ -131,19 +330,72 @@ private final class SdkFaults {
         return values
     }
 
-    // Texts from audiomixer.c, jitterctl.c and msticker.c.
-    private func read(_ format: UnsafePointer<CChar>, _ arguments: Arguments?) {
+    // Nothing here may log: this runs inside the SDK's log call. The arguments can
+    // be read only once, so the line is formatted at most once.
+    private func read(
+        _ domain: UnsafePointer<CChar>?, _ level: UInt32, _ format: UnsafePointer<CChar>,
+        _ arguments: Arguments?
+    ) {
+        lock.lock()
+        let wanted = logMask & level != 0
+        lock.unlock()
+        var formatted: String?
+        func line() -> String {
+            if let formatted { return formatted }
+            var text = [CChar](repeating: 0, count: wanted ? 16384 : 200)
+            _ = sdk?.print(&text, text.count, format, arguments)
+            let value = String(decoding: text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            formatted = value
+            return value
+        }
+        if wanted { queue(domain.map { String(cString: $0) }, level, line()) }
+        // Texts from audiomixer.c, jitterctl.c and msticker.c.
         if strstr(format, "Too much data in channel ") != nil {
-            let cut = number(after: ", ", format, arguments)
-            add(["mixerCuts": 1, "mixerCutMs": cut])
+            add(["mixerCuts": 1, "mixerCutMs": number(after: ", ", line())])
         } else if strstr(format, "Jitter buffer stays unconverged") != nil {
             add(["jitterBufferResets": 1])
         } else if strstr(format, "We are late of ") != nil {
-            let delay = number(after: "We are late of ", format, arguments)
+            let delay = number(after: "We are late of ", line())
             lock.lock()
             defer { lock.unlock() }
             values["worstTickerDelayMs"] = max(values["worstTickerDelayMs"] ?? 0, delay)
         }
+    }
+
+    // Keeps the newest 1000 waiting entries and hands them over on the platform thread.
+    private func queue(_ domain: String?, _ level: UInt32, _ message: String) {
+        var entry = Self.entry(level >= Self.error ? "error" : level >= Self.warning ? "warning"
+            : level >= 4 ? "info" : "debug", redactedSipLog(message))
+        if let domain, !domain.isEmpty { entry["domain"] = domain }
+        lock.lock()
+        defer { lock.unlock() }
+        guard logMask != 0 else { return }
+        entries.append(entry)
+        if entries.count > 1000 {
+            entries.removeFirst()
+            dropped += 1
+        }
+        guard !flushing else { return }
+        flushing = true
+        DispatchQueue.main.async { self.flush() }
+    }
+
+    private func flush() {
+        lock.lock()
+        var batch = entries
+        let lost = dropped
+        let receive = deliver
+        entries.removeAll()
+        dropped = 0
+        flushing = false
+        lock.unlock()
+        if lost > 0 { batch.insert(Self.entry("warning", "\(lost) log entries were dropped."), at: 0) }
+        batch.forEach { receive?($0) }
+    }
+
+    private static func entry(_ level: String, _ message: String) -> [String: Any] {
+        ["type": "log", "level": level, "message": message,
+         "timeMs": Int(Date().timeIntervalSince1970 * 1000)]
     }
 
     private func add(_ faults: [String: Int]) {
@@ -152,12 +404,7 @@ private final class SdkFaults {
         values.merge(faults, uniquingKeysWith: +)
     }
 
-    private func number(
-        after marker: String, _ format: UnsafePointer<CChar>, _ arguments: Arguments?
-    ) -> Int {
-        var text = [CChar](repeating: 0, count: 200)
-        _ = sdk?.print(&text, text.count, format, arguments)
-        let line = String(cString: text)
+    private func number(after marker: String, _ line: String) -> Int {
         guard let start = line.range(of: marker)?.upperBound else { return 0 }
         return Int(line[start...].prefix { $0.isNumber }) ?? 0
     }
@@ -298,7 +545,8 @@ final class ManagedCallControls {
         "setRingtone", "setRingerDevice", "setConferenceMicrophoneMuted", "getConferenceAudioSummary",
         "startPlayback", "stopPlayback", "isPlaybackActive", "setUserAgent", "refreshRegistration",
         "getAccounts", "setRecordingDirectory", "takeEndedCalls", "setIncomingCallTimeout",
-        "setCallMicrophoneMuted",
+        "setCallMicrophoneMuted", "setCallSpeakerMuted", "setLogLevel", "setMediaEncryption",
+        "getCallHeader", "setAudioProcessing", "setSpeakerGain", "setDtmfMode", "setTlsPolicy",
         // Android only. handle() answers UNSUPPORTED.
         "startForegroundService", "stopForegroundService", "isForegroundServiceRunning",
         "requestNotificationPermission", "canUseFullScreenIntent", "openFullScreenIntentSettings",
@@ -308,7 +556,8 @@ final class ManagedCallControls {
     static let coreStarters: Set<String> = {
         var names: Set<String> = [
             "getAudioCodecs", "setAudioCodecs", "setNatPolicy", "setMicrophoneGain", "setRingtone",
-            "startPlayback", "setUserAgent", "setIncomingCallTimeout",
+            "startPlayback", "setUserAgent", "setIncomingCallTimeout", "setLogLevel",
+            "setMediaEncryption", "setAudioProcessing", "setSpeakerGain", "setDtmfMode", "setTlsPolicy",
         ]
         #if os(macOS)
         names.insert("setRingerDevice")
@@ -322,11 +571,41 @@ final class ManagedCallControls {
         let joined: Bool
         let callIds: [String]
         let microphoneMuted: Bool
+        let speakingCallIds: [String]
+        let localSpeaking: Bool
 
         var wire: [String: Any] {
             ["id": id, "state": state, "joined": joined, "callIds": callIds,
-             "microphoneMuted": microphoneMuted]
+             "microphoneMuted": microphoneMuted, "speakingCallIds": speakingCallIds,
+             "localSpeaking": localSpeaking]
         }
+    }
+
+    // Who speaks, judged from audio levels: the SDK's own flag depends on a remote
+    // mixer. Sampled every 200 ms: one sample above -35 dBm0 starts it, three in a
+    // row below end it.
+    private struct Speakers {
+        // Samples below the level since the last one above it.
+        private var quiet: [String: Int] = [:]
+        private var samples = 0
+
+        mutating func sample(_ levels: [String: Float]) {
+            var next: [String: Int] = [:]
+            for (id, level) in levels {
+                if level > -35 {
+                    next[id] = 0
+                } else if let count = quiet[id], count < 2 {
+                    next[id] = count + 1
+                }
+            }
+            quiet = next
+            samples += 1
+        }
+
+        // True every fifth sample, that is once a second.
+        var everySecond: Bool { samples % 5 == 0 }
+
+        func contains(_ id: String) -> Bool { quiet[id] != nil }
     }
 
     private struct ConferenceAudio {
@@ -395,6 +674,12 @@ final class ManagedCallControls {
     // Calls that the app muted one by one. The SDK's own flag is not enough: it reads
     // as unmuted while a call has no audio stream, and conferences change it.
     private var mutedCalls: Set<String> = []
+    // Calls that the app does not want to hear. A new gain writes over the SDK's mute.
+    private var mutedSpeakers: Set<String> = []
+    // The user of the TURN server's auth info.
+    // The root certificates before setTlsPolicy first changed them.
+    private var defaultRootCa: String??
+    private var speakers = Speakers()
     private var conference: (id: String, value: Conference)?
     private var reportedConference: ConferenceSnapshot?
     // Set only while the mixer of the current conference records.
@@ -459,6 +744,9 @@ final class ManagedCallControls {
         recordingDirectory = nil
         endedCalls.removeAll()
         mutedCalls.removeAll()
+        mutedSpeakers.removeAll()
+        defaultRootCa = nil
+        speakers = Speakers()
         conference = nil
         reportedConference = nil
         conferenceRecordingPath = nil
@@ -495,6 +783,7 @@ final class ManagedCallControls {
             if call.conference == nil {
                 let muted = mutedCalls.contains(id)
                 if call.microphoneMuted != muted { call.microphoneMuted = muted }
+                if mutedSpeakers.contains(id) { call.speakerMuted = true }
             }
         }
         // Listed before the event, so that the app can take it from its handler.
@@ -517,6 +806,7 @@ final class ManagedCallControls {
             recordingPaths.removeValue(forKey: id)
             recordedCalls.remove(id)
             mutedCalls.remove(id)
+            mutedSpeakers.remove(id)
         }
         onEvent?(callEvent(id: id, state: String(describing: state), call: call))
         if state == .Released {
@@ -576,18 +866,38 @@ final class ManagedCallControls {
         }
     }
 
-    // In a conference its microphone rules, so merging clears a call's own mute.
+    // Call after the speaker gain changes, which unmutes the current call's stream.
+    private func restoreSpeakerMutes(_ sdk: Core) {
+        for call in liveCalls(sdk) where call.conference == nil {
+            if let pointer = call.getCobject, let id = ids[pointer], mutedSpeakers.contains(id) {
+                call.speakerMuted = true
+            }
+        }
+    }
+
+    // In a conference its microphone rules, and a muted speaker would take the leg
+    // out of the mix, so merging clears a call's own mutes.
     // Returns what undoes this if the merge fails.
     private func releaseMutes(_ calls: [Call]) throws -> () -> Void {
-        let muted = try calls.map { (id: try identify($0), call: $0) }.filter { mutedCalls.contains($0.id) }
-        for leg in muted {
+        let legs = try calls.map { (id: try identify($0), call: $0) }
+        let microphones = legs.filter { mutedCalls.contains($0.id) }
+        let speakers = legs.filter { mutedSpeakers.contains($0.id) }
+        for leg in microphones {
             mutedCalls.remove(leg.id)
             leg.call.microphoneMuted = false
         }
+        for leg in speakers {
+            mutedSpeakers.remove(leg.id)
+            leg.call.speakerMuted = false
+        }
         return {
-            for leg in muted where leg.call.conference == nil {
+            for leg in microphones where leg.call.conference == nil {
                 self.mutedCalls.insert(leg.id)
                 leg.call.microphoneMuted = true
+            }
+            for leg in speakers where leg.call.conference == nil {
+                self.mutedSpeakers.insert(leg.id)
+                leg.call.speakerMuted = true
             }
         }
     }
@@ -674,7 +984,7 @@ final class ManagedCallControls {
 
     func handle(
         _ method: String, args: [String: Any], sdk: Core?,
-        dial: (String, String?, String?) throws -> Call,
+        dial: (String, String?, String?, [(name: String, value: String)]) throws -> Call,
         answer: (Call, String?) throws -> Void
     ) throws -> Any? {
         switch method {
@@ -685,8 +995,11 @@ final class ManagedCallControls {
                 "callStatistics", "audioCodecs", "natPolicy", "microphoneGain", "ringtone",
                 "conferenceMicrophone", "conferenceAudioSummary", "playback", "userAgent",
                 "registrationRefresh", "multipleAccounts", "recordingDirectory", "endedCalls",
-                "accountOptions", "incomingCallTimeout", "callMicrophone",
+                "accountOptions", "incomingCallTimeout", "callMicrophone", "audioLevels",
+                "mediaEncryption", "turn", "accountRouting", "callHeaders", "audioProcessing",
+                "callSpeaker", "dtmfMode", "tlsPolicy", "callAudioDevices",
             ]
+            if SdkFaults.shared.canLog { capabilities.append("logs") }
             #if os(macOS)
             capabilities.append("ringerDevice")
             #endif
@@ -703,6 +1016,7 @@ final class ManagedCallControls {
                 let id = try identify(call)
                 snapshot["recordFilePath"] = recordingPaths[id]
                 snapshot["microphoneMuted"] = mutedCalls.contains(id)
+                snapshot["speakerMuted"] = mutedSpeakers.contains(id)
                 if let log = call.callLog {
                     snapshot["startedAtMs"] = Int(log.startDate) * 1000
                     // Before the answer the SDK's duration counts the ringing.
@@ -716,7 +1030,9 @@ final class ManagedCallControls {
             if let sdk { applyDnd(sdk) }
         case "dialCall":
             let path = try optionalRecordingPath(args)
-            return try identify(dial(string(args, "uri"), path, optionalString(args, "accountId")))
+            let headers = try managedHeaders(args)
+            return try identify(
+                dial(string(args, "uri"), path, optionalString(args, "accountId"), headers))
         case "answerCall":
             let id = try string(args, "callId")
             let call = try requireCall(id, sdk)
@@ -947,6 +1263,15 @@ final class ManagedCallControls {
             let sdk = try requireCore(sdk)
             let input = try resolveDevice(args, key: "inputId", core: sdk, capability: .CapabilityRecord)
             let output = try resolveDevice(args, key: "outputId", core: sdk, capability: .CapabilityPlay)
+            if let callId = try optionalString(args, "callId") {
+                let call = try requireCall(callId, sdk)
+                guard call.conference == nil else {
+                    throw ManagedCallFailure("CALL_STATE", "Use the conference's devices for this call.")
+                }
+                if let input { call.inputAudioDevice = input }
+                if let output { call.outputAudioDevice = output }
+                return nil
+            }
             if let input {
                 sdk.defaultInputAudioDevice = input
                 sdk.inputAudioDevice = input
@@ -1021,6 +1346,53 @@ final class ManagedCallControls {
             }
             if muted { mutedCalls.insert(id) } else { mutedCalls.remove(id) }
             call.microphoneMuted = muted
+        case "setCallSpeakerMuted":
+            let id = try string(args, "callId")
+            guard let muted = args["muted"] as? Bool else { throw invalid("muted") }
+            let call = try requireCall(id, sdk)
+            guard call.conference == nil else {
+                throw ManagedCallFailure("CALL_STATE", "The conference plays this call.")
+            }
+            if muted { mutedSpeakers.insert(id) } else { mutedSpeakers.remove(id) }
+            call.speakerMuted = muted
+        case "setLogLevel":
+            try SdkFaults.shared.logs(optionalString(args, "level"), for: self) { [weak self] entry in
+                self?.onEvent?(entry)
+            }
+        case "setMediaEncryption":
+            try setMediaEncryption(args, requireCore(sdk))
+        case "getCallHeader":
+            let call = try requireCall(string(args, "callId"), sdk)
+            let name = try string(args, "name")
+            guard isHeaderName(name) else { throw invalid("name") }
+            let value = call.remoteParams?.getCustomHeader(headerName: name)
+            return value?.isEmpty == false ? value : nil
+        case "setAudioProcessing":
+            try setAudioProcessing(args, requireCore(sdk))
+        case "setSpeakerGain":
+            let sdk = try requireCore(sdk)
+            guard let decibels = args["decibels"] as? Double, Float(decibels).isFinite else {
+                throw invalid("decibels")
+            }
+            let changed = sdk.playbackGainDb != Float(decibels)
+            sdk.playbackGainDb = Float(decibels)
+            restoreSpeakerMutes(sdk)
+            // The mixer's local stream reads the gain only when it is created, so
+            // join again. While another call locks the audio the SDK would not let
+            // the local user back in; the gain then applies at the next join.
+            if changed, let target = conference?.value, target.isIn, !sdk.soundResourcesLocked() {
+                _ = target.leave()
+                _ = join(target)
+                syncConference(sdk)
+            }
+        case "setDtmfMode":
+            let sdk = try requireCore(sdk)
+            let mode = try string(args, "mode")
+            guard ["rfc4733", "sipInfo"].contains(mode) else { throw invalid("mode") }
+            sdk.useRfc2833ForDtmf = mode == "rfc4733"
+            sdk.useInfoForDtmf = mode == "sipInfo"
+        case "setTlsPolicy":
+            try setTlsPolicy(args, requireCore(sdk))
         default:
             throw ManagedCallFailure("UNSUPPORTED", "Unsupported managed SDK operation.")
         }
@@ -1099,7 +1471,8 @@ final class ManagedCallControls {
         }
     }
 
-    // Only codes and names: phrases and warnings are text from the server.
+    // Codes, names and the reason phrase, which is text from the server. Warnings
+    // are left out.
     private func sipResult(_ info: ErrorInfo?) -> [String: Any]? {
         guard let info else { return nil }
         var result: [String: Any] = [:]
@@ -1108,6 +1481,7 @@ final class ManagedCallControls {
         if isSip, info.protocolCode > 0 { result["sipCode"] = info.protocolCode }
         if info.reason != .None { result["reason"] = String(describing: info.reason) }
         if info.retryAfter > 0 { result["retryAfterSeconds"] = info.retryAfter }
+        if let phrase = info.phrase, !phrase.isEmpty { result["message"] = phrase }
         return result.isEmpty ? nil : result
     }
 
@@ -1201,6 +1575,21 @@ final class ManagedCallControls {
             leg["codec"] = payload.mimeType.isEmpty ? nil : payload.mimeType
             leg["clockRateHz"] = payload.clockRate > 0 ? payload.clockRate : nil
         }
+        if call.state == .StreamsRunning {
+            leg["receivedLevelDb"] = level(call.playVolume)
+            // In the local mixer the SDK unlinks a leg's own send meter.
+            if call.conference == nil { leg["sentLevelDb"] = level(call.recordVolume) }
+        }
+        let quality = call.currentQuality
+        if quality >= 0 { leg["quality"] = finite(quality) }
+        if Self.mergeableStates.contains(call.state), let encryption = call.currentParams?.mediaEncryption {
+            switch encryption {
+            case .None: leg["mediaEncryption"] = "none"
+            case .SRTP: leg["mediaEncryption"] = "srtp"
+            case .DTLS: leg["mediaEncryption"] = "dtlsSrtp"
+            case .ZRTP: leg["mediaEncryption"] = "zrtp"
+            }
+        }
         guard let stats = call.audioStats else { return leg }
         let sent = stats.rtpPacketSent
         let received = stats.rtpPacketRecv
@@ -1223,18 +1612,48 @@ final class ManagedCallControls {
         return leg
     }
 
+    // -120 dBm0 is the SDK's value for no audio or no level.
+    private func level(_ value: Float) -> Double? {
+        value > -120 ? finite(value) : nil
+    }
+
     private func finite(_ value: Float) -> Double? {
         value.isFinite ? Double(value) : nil
     }
 
     private func conferenceSnapshot(_ sdk: Core?, state: Conference.State? = nil) -> ConferenceSnapshot? {
         guard let conference else { return nil }
+        let callIds = conferenceCalls(sdk).compactMap { try? identify($0) }
+        let joined = conference.value.isIn
+        let muted = conference.value.microphoneMuted
         return ConferenceSnapshot(
             id: conference.id,
             state: String(describing: state ?? conference.value.state),
-            joined: conference.value.isIn,
-            callIds: conferenceCalls(sdk).compactMap { try? identify($0) },
-            microphoneMuted: conference.value.microphoneMuted)
+            joined: joined,
+            callIds: callIds,
+            microphoneMuted: muted,
+            speakingCallIds: callIds.filter(speakers.contains),
+            // The legacy mute call switches the Core's microphone, not the mixer's.
+            localSpeaking: joined && !muted && conference.value.core?.micEnabled == true
+                && speakers.contains(Self.localSpeaker))
+    }
+
+    private static let localSpeaker = ""
+
+    // Marks the TURN credential among the SDK's own. No SIP server challenges
+    // with this realm.
+    private static let turnRealm = "linphone_sdk_flutter turn"
+
+    private func sampleSpeakers(_ sdk: Core) {
+        var levels: [String: Float] = [:]
+        if let conference, conference.value.state == .Created {
+            levels[Self.localSpeaker] = conference.value.inputVolume
+            for call in conferenceCalls(sdk) where call.state == .StreamsRunning {
+                if let id = try? identify(call) { levels[id] = call.playVolume }
+            }
+        }
+        speakers.sample(levels)
+        syncConference(sdk)
     }
 
     // Only a conference that came up replaces the last summary.
@@ -1242,9 +1661,14 @@ final class ManagedCallControls {
         conferenceAudio = audio
         conferenceAudio?.callIds = Set(conferenceCalls(sdk).compactMap { try? identify($0) })
         conferenceSampler?.invalidate()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self, weak sdk] _ in
+        speakers = Speakers()
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self, weak sdk] _ in
             guard let self, let sdk else { return }
-            self.conferenceAudio?.sample(self.conferenceCalls(sdk).compactMap(self.legStatistics))
+            self.sampleSpeakers(sdk)
+            // The summary samples once a second.
+            if self.speakers.everySecond {
+                self.conferenceAudio?.sample(self.conferenceCalls(sdk).compactMap(self.legStatistics))
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         conferenceSampler = timer
@@ -1385,15 +1809,107 @@ final class ManagedCallControls {
     private func setNatPolicy(_ args: [String: Any], _ sdk: Core) throws {
         guard let ice = args["iceEnabled"] as? Bool else { throw invalid("iceEnabled") }
         let hasServer = args["stunServer"] != nil && !(args["stunServer"] is NSNull)
-        let server = hasServer ? try token(args, "stunServer") : nil
+        var server = hasServer ? try token(args, "stunServer") : nil
+        var turn: (username: String, password: String, transport: String)?
+        if args["turnHost"] != nil, !(args["turnHost"] is NSNull) {
+            // The SDK has one server for STUN and TURN.
+            guard ice, !hasServer else { throw invalid("turnHost") }
+            let host = try token(args, "turnHost")
+            guard host.range(of: "^[A-Za-z0-9.\\-]+$", options: .regularExpression) != nil else {
+                throw invalid("turnHost")
+            }
+            guard let port = args["turnPort"] as? Int, port >= 1, port <= 65535 else { throw invalid("turnPort") }
+            server = "\(host):\(port)"
+            let transport = try string(args, "turnTransport")
+            guard ["udp", "tcp", "tls"].contains(transport) else { throw invalid("turnTransport") }
+            turn = (try line(args, "turnUsername"), try line(args, "turnPassword"), transport)
+        }
+        let credential = try turn.map {
+            try Factory.Instance.createAuthInfo(
+                username: $0.username, userid: nil, passwd: $0.password, ha1: nil,
+                realm: Self.turnRealm, domain: nil)
+        }
         let policy = try sdk.createNatPolicy()
         policy.clear()
         policy.stunServer = server
-        policy.stunEnabled = server != nil
+        policy.stunEnabled = server != nil && turn == nil
         policy.iceEnabled = ice
-        policy.turnEnabled = false
+        policy.turnEnabled = turn != nil
+        policy.udpTurnTransportEnabled = turn?.transport == "udp"
+        policy.tcpTurnTransportEnabled = turn?.transport == "tcp"
+        policy.tlsTurnTransportEnabled = turn?.transport == "tls"
+        policy.stunServerUsername = turn?.username
         policy.upnpEnabled = false
+        for auth in sdk.authInfoList where auth.realm == Self.turnRealm { sdk.removeAuthInfo(info: auth) }
+        if let credential, let username = turn?.username {
+            sdk.addAuthInfo(info: credential)
+            // The SDK looks TURN up by the username alone and takes the first
+            // entry with a realm other than the TURN server's: ours, or an
+            // account's once its server has asked for it. So the others go behind
+            // ours.
+            for auth in sdk.authInfoList where auth.username == username && auth.realm != Self.turnRealm {
+                sdk.removeAuthInfo(info: auth)
+                sdk.addAuthInfo(info: auth)
+            }
+        }
         sdk.natPolicy = policy
+    }
+
+    private func setMediaEncryption(_ args: [String: Any], _ sdk: Core) throws {
+        let encryption: MediaEncryption
+        switch try string(args, "encryption") {
+        case "none": encryption = .None
+        case "srtp": encryption = .SRTP
+        case "dtlsSrtp": encryption = .DTLS
+        default: throw invalid("encryption")
+        }
+        guard let mandatory = args["mandatory"] as? Bool, !mandatory || encryption != .None else {
+            throw invalid("mandatory")
+        }
+        guard encryption == .None || sdk.mediaEncryptionSupported(menc: encryption) else {
+            throw ManagedCallFailure("UNSUPPORTED", "The SDK was built without this encryption.")
+        }
+        try sdk.setMediaencryption(newValue: encryption)
+        sdk.mediaEncryptionMandatory = mandatory
+    }
+
+    private func setAudioProcessing(_ args: [String: Any], _ sdk: Core) throws {
+        func flag(_ key: String) throws -> Bool? {
+            if args[key] == nil || args[key] is NSNull { return nil }
+            guard let value = args[key] as? Bool else { throw invalid(key) }
+            return value
+        }
+        let echo = try flag("echoCancellation")
+        let noise = try flag("noiseSuppression")
+        let gain = try flag("automaticGain")
+        guard echo != nil || noise != nil || gain != nil else { throw invalid("echoCancellation") }
+        let has = { (name: String) in sdk.isMediaFilterSupported(filtername: name) }
+        // All are checked before anything changes.
+        guard echo != true || has(Self.standaloneEchoCanceller) || has(Self.mixerEchoCanceller),
+              noise != true || has("MSNoiseSuppressor"), gain != true || has("MSVolume") else {
+            throw ManagedCallFailure("UNSUPPORTED", "The SDK lacks this audio filter.")
+        }
+        if let echo { sdk.echoCancellationEnabled = echo }
+        if let noise { sdk.noiseSuppressionEnabled = noise }
+        if let gain { sdk.agcEnabled = gain }
+    }
+
+    private func setTlsPolicy(_ args: [String: Any], _ sdk: Core) throws {
+        guard let verify = args["verifyServer"] as? Bool else { throw invalid("verifyServer") }
+        var path: String?
+        if args["rootCertificatesPath"] != nil, !(args["rootCertificatesPath"] is NSNull) {
+            let file = try line(args, "rootCertificatesPath")
+            var directory: ObjCBool = false
+            guard file.hasPrefix("/"), FileManager.default.fileExists(atPath: file, isDirectory: &directory),
+                  !directory.boolValue, FileManager.default.isReadableFile(atPath: file) else {
+                throw invalid("rootCertificatesPath")
+            }
+            path = file
+        }
+        if defaultRootCa == nil { defaultRootCa = .some(sdk.rootCa) }
+        sdk.rootCa = path ?? defaultRootCa ?? nil
+        sdk.verifyServerCertificates(yesno: verify)
+        sdk.verifyServerCn(yesno: verify)
     }
 
     private func setRingtone(_ args: [String: Any], _ sdk: Core) throws {
@@ -1557,6 +2073,15 @@ final class ManagedCallControls {
     private func optionalString(_ args: [String: Any], _ key: String) throws -> String? {
         if args[key] == nil || args[key] is NSNull { return nil }
         return try string(args, key)
+    }
+
+    // A value that may hold spaces but no line breaks.
+    private func line(_ args: [String: Any], _ key: String) throws -> String {
+        let value = try string(args, key)
+        guard !value.unicodeScalars.contains(where: { "\r\n".unicodeScalars.contains($0) }) else {
+            throw invalid(key)
+        }
+        return value
     }
 
     // A value that goes into a SIP header or a server address.

@@ -39,7 +39,8 @@ class _SoftphoneAppState extends State<SoftphoneApp> {
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text(text),
+          // A server's text can be long.
+          content: Text(text, maxLines: 4, overflow: TextOverflow.ellipsis),
           behavior: SnackBarBehavior.floating,
           width: wide ? 420 : null,
           margin: wide ? null : EdgeInsets.fromLTRB(16, 0, 16, bottom),

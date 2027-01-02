@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
@@ -16,6 +18,10 @@ enum SipEventKind {
 
   /// The list of audio devices changed. Read it with `getAudioDevices`.
   audioDevices,
+
+  /// An audio device could not be opened or started. Needs
+  /// [SipCapability.audioFaults].
+  audioFault,
 }
 
 /// A state transition from the native engine.
@@ -31,6 +37,7 @@ final class SipEvent {
     this.details,
     this.result,
     this.accountId,
+    this.audioFault,
   });
   final SipEventKind kind;
 
@@ -62,6 +69,10 @@ final class SipEvent {
   /// Null for other events and for adapters without
   /// [SipCapability.multipleAccounts].
   final SipAccountId? accountId;
+
+  /// The failed device, for [SipEventKind.audioFault] events only. Needs
+  /// [SipCapability.audioFaults].
+  final SipAudioFault? audioFault;
 
   SipCallPhase? get callPhase =>
       kind == SipEventKind.call ? SipCallPhase.fromNative(state) : null;
@@ -250,6 +261,99 @@ abstract class LinphonePlatform extends PlatformInterface {
       throw UnimplementedError('setIncomingCallTimeout');
   Future<void> setCallMicrophoneMuted(SipCallId callId, bool muted) =>
       throw UnimplementedError('setCallMicrophoneMuted');
+
+  // The methods below are new ones, also where they extend an older operation,
+  // so that implementations of the older method keep compiling.
+
+  /// SDK log entries. Needs [SipCapability.logs].
+  Stream<SipLogEntry> get logs => throw UnimplementedError('logs');
+
+  /// Chooses the log level; null turns logs off. Needs [SipCapability.logs].
+  Future<void> setLogLevel(SipLogLevel? level) =>
+      throw UnimplementedError('setLogLevel');
+
+  /// Media encryption of new calls. Needs [SipCapability.mediaEncryption].
+  Future<void> setMediaEncryption(
+    SipMediaEncryption encryption, {
+    bool mandatory = false,
+  }) => throw UnimplementedError('setMediaEncryption');
+
+  /// `setNatPolicy` with ICE and a TURN server. Needs [SipCapability.turn].
+  Future<void> setTurnNatPolicy(SipTurnServer turnServer) =>
+      throw UnimplementedError('setTurnNatPolicy');
+
+  /// [register] with an outbound proxy or REGISTER headers. Needs
+  /// [SipCapability.accountRouting].
+  Future<void> registerWithRouting({
+    required String identity,
+    required String registrar,
+    required String username,
+    required String password,
+    required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
+    String? outboundProxy,
+    Map<String, String>? headers,
+  }) => throw UnimplementedError('registerWithRouting');
+
+  /// [addAccount] with an outbound proxy or REGISTER headers. Needs
+  /// [SipCapability.accountRouting].
+  Future<SipAccountId> addAccountWithRouting({
+    required String identity,
+    required String registrar,
+    required String username,
+    required String password,
+    required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
+    String? outboundProxy,
+    Map<String, String>? headers,
+  }) => throw UnimplementedError('addAccountWithRouting');
+
+  /// [dialCall] or [dialAccountCall] with extra headers. Needs
+  /// [SipCapability.callHeaders].
+  Future<SipCallId> dialCallWithHeaders(
+    Uri uri, {
+    required Map<String, String> headers,
+    SipRecordingPath? recordFilePath,
+    SipAccountId? accountId,
+  }) => throw UnimplementedError('dialCallWithHeaders');
+
+  /// A header from the remote party. Needs [SipCapability.callHeaders].
+  Future<String?> getCallHeader(SipCallId callId, String name) =>
+      throw UnimplementedError('getCallHeader');
+
+  /// Audio processing of new calls. Needs [SipCapability.audioProcessing].
+  Future<void> setAudioProcessing({
+    bool? echoCancellation,
+    bool? noiseSuppression,
+    bool? automaticGain,
+  }) => throw UnimplementedError('setAudioProcessing');
+
+  /// Playback gain. Needs [SipCapability.audioProcessing].
+  Future<void> setSpeakerGain(double decibels) =>
+      throw UnimplementedError('setSpeakerGain');
+
+  /// Local playback of one call. Needs [SipCapability.callSpeaker].
+  Future<void> setCallSpeakerMuted(SipCallId callId, bool muted) =>
+      throw UnimplementedError('setCallSpeakerMuted');
+
+  /// How DTMF is sent. Needs [SipCapability.dtmfMode].
+  Future<void> setDtmfMode(SipDtmfMode mode) =>
+      throw UnimplementedError('setDtmfMode');
+
+  /// TLS verification. Needs [SipCapability.tlsPolicy].
+  Future<void> setTlsPolicy({
+    String? rootCertificatesPath,
+    bool verifyServer = true,
+  }) => throw UnimplementedError('setTlsPolicy');
+
+  /// `setAudioDevices` for one call. Needs [SipCapability.callAudioDevices].
+  Future<void> setCallAudioDevices(
+    SipCallId callId, {
+    SipAudioDeviceId? inputId,
+    SipAudioDeviceId? outputId,
+  }) => throw UnimplementedError('setCallAudioDevices');
 }
 
 /// Method/event channel shared by all officially endorsed native adapters.
@@ -264,9 +368,80 @@ final class MethodChannelLinphone extends LinphonePlatform {
 
   final MethodChannel _methods;
   final EventChannel _nativeEvents;
-  late final Stream<SipEvent> _events = _nativeEvents
-      .receiveBroadcastStream()
-      .map(_decode);
+  // State events and log entries share one subscription to the channel.
+  StreamSubscription<Object?>? _channel;
+  late final StreamController<Object?> _states = StreamController.broadcast(
+    sync: true,
+    onListen: () {
+      // Native code replays the current state only when it is listened to, so
+      // listen again if [logs] got there first.
+      unawaited(_channel?.cancel());
+      _channel = null;
+      _open();
+    },
+    onCancel: _close,
+  );
+  late final StreamController<Object?> _entries = StreamController.broadcast(
+    sync: true,
+    onListen: _open,
+    onCancel: _close,
+  );
+  late final Stream<SipEvent> _events = _states.stream.map(_decode);
+  late final Stream<SipLogEntry> _logs = _entries.stream.map(_decodeLog);
+
+  void _open() {
+    _channel ??= _nativeEvents.receiveBroadcastStream().listen(
+      (raw) => (_isLog(raw) ? _entries : _states).add(raw),
+      onError: (Object error, StackTrace stack) {
+        _states.addError(error, stack);
+        _entries.addError(error, stack);
+      },
+    );
+  }
+
+  void _close() {
+    if (_states.hasListener || _entries.hasListener) return;
+    unawaited(_channel?.cancel());
+    _channel = null;
+  }
+
+  static bool _isLog(Object? raw) => raw is Map && raw['type'] == 'log';
+
+  static SipLogEntry _decodeLog(Object? raw) {
+    final entry = _object(raw);
+    final message = entry['message'];
+    if (message is! String) {
+      throw const FormatException('Invalid native SDK field: message.');
+    }
+    return SipLogEntry(
+      level: _enum(SipLogLevel.values, entry['level'], 'level'),
+      domain: _optionalIdentity(entry['domain'], 'domain'),
+      message: message,
+      time: DateTime.fromMillisecondsSinceEpoch(
+        _int(entry['timeMs'], 'timeMs'),
+        isUtc: true,
+      ),
+    );
+  }
+
+  static T _enum<T extends Enum>(List<T> values, Object? value, String field) {
+    for (final candidate in values) {
+      if (candidate.name == value) return candidate;
+    }
+    throw FormatException('Invalid native SDK field: $field.');
+  }
+
+  static SipAudioFault _audioFault(Object? value) {
+    final fault = _object(value);
+    return SipAudioFault(
+      direction: _enum(
+        SipAudioDirection.values,
+        fault['direction'],
+        'direction',
+      ),
+      code: _optionalText(fault['code'], 'code'),
+    );
+  }
 
   static SipEvent _decode(dynamic raw) {
     if (raw is! Map || raw['state'] is! String) {
@@ -278,6 +453,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
       'conference' => SipEventKind.conference,
       'recording' => SipEventKind.recording,
       'audioDevices' => SipEventKind.audioDevices,
+      'audioFault' => SipEventKind.audioFault,
       _ => throw const FormatException('Unknown Liblinphone event kind.'),
     };
     return SipEvent(
@@ -298,11 +474,16 @@ final class MethodChannelLinphone extends LinphonePlatform {
       details: _optionalDetails(raw['details']),
       result: _optionalResult(raw['result']),
       accountId: _optionalId(raw['accountId'], 'accountId', SipAccountId.new),
+      audioFault: kind == SipEventKind.audioFault
+          ? _audioFault(raw['audioFault'])
+          : null,
     );
   }
 
   @override
   Stream<SipEvent> get events => _events;
+  @override
+  Stream<SipLogEntry> get logs => _logs;
 
   @override
   Future<void> register({
@@ -419,6 +600,10 @@ final class MethodChannelLinphone extends LinphonePlatform {
     final conference = _object(value);
     final joined = conference['joined'];
     final callIds = conference['callIds'];
+    final speaking = conference['speakingCallIds'];
+    if (speaking != null && speaking is! List<Object?>) {
+      throw const FormatException('Invalid native SDK field: speakingCallIds.');
+    }
     if (joined is! bool || callIds is! List<Object?>) {
       throw const FormatException('Invalid native conference snapshot.');
     }
@@ -432,6 +617,17 @@ final class MethodChannelLinphone extends LinphonePlatform {
       microphoneMuted: _optionalFlag(
         conference['microphoneMuted'],
         'microphoneMuted',
+      ),
+      speakingCallIds: speaking == null
+          ? null
+          : List.unmodifiable(
+              (speaking as List<Object?>).map(
+                (id) => SipCallId(_text(id, 'speakingCallIds')),
+              ),
+            ),
+      localSpeaking: _optionalFlag(
+        conference['localSpeaking'],
+        'localSpeaking',
       ),
     );
   }
@@ -447,6 +643,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
       sipCode: _optionalInt(result['sipCode'], 'sipCode'),
       reason: _optionalText(result['reason'], 'reason'),
       retryAfter: retryAfter == null ? null : Duration(seconds: retryAfter),
+      message: _optionalText(result['message'], 'message'),
     );
   }
 
@@ -530,6 +727,7 @@ final class MethodChannelLinphone extends LinphonePlatform {
     final leg = _object(value);
     int? count(String field) => _optionalInt(leg[field], field);
     double? measure(String field) => _optionalDouble(leg[field], field);
+    final encryption = leg['mediaEncryption'];
     return SipCallStatistics(
       callId: SipCallId(_text(leg['callId'], 'callId')),
       codec: _optionalText(leg['codec'], 'codec'),
@@ -545,6 +743,12 @@ final class MethodChannelLinphone extends LinphonePlatform {
       jitterBufferMs: measure('jitterBufferMs'),
       receiveKbps: measure('receiveKbps'),
       sendKbps: measure('sendKbps'),
+      receivedLevelDb: measure('receivedLevelDb'),
+      sentLevelDb: measure('sentLevelDb'),
+      quality: measure('quality'),
+      mediaEncryption: encryption == null
+          ? null
+          : _enum(SipMediaEncryption.values, encryption, 'mediaEncryption'),
     );
   }
 
@@ -615,28 +819,31 @@ final class MethodChannelLinphone extends LinphonePlatform {
           call['microphoneMuted'],
           'microphoneMuted',
         ),
+        speakerMuted: _optionalFlag(call['speakerMuted'], 'speakerMuted'),
       );
     }),
   );
 
   @override
   Future<SipCallId> dialCall(Uri uri, {SipRecordingPath? recordFilePath}) =>
-      _dialCall(uri, recordFilePath, null);
+      _dialCall(uri, recordFilePath, null, null);
   @override
   Future<SipCallId> dialAccountCall(
     SipAccountId accountId,
     Uri uri, {
     SipRecordingPath? recordFilePath,
-  }) => _dialCall(uri, recordFilePath, accountId);
+  }) => _dialCall(uri, recordFilePath, accountId, null);
   Future<SipCallId> _dialCall(
     Uri uri,
     SipRecordingPath? recordFilePath,
     SipAccountId? accountId,
+    Map<String, String>? headers,
   ) async => SipCallId(
     await _id('dialCall', {
       'uri': uri.toString(),
       if (recordFilePath != null) 'recordFilePath': recordFilePath.value,
       if (accountId != null) 'accountId': accountId.value,
+      if (headers != null) 'headers': headers,
     }),
   );
   @override
@@ -965,4 +1172,134 @@ final class MethodChannelLinphone extends LinphonePlatform {
   @override
   Future<void> setCallMicrophoneMuted(SipCallId callId, bool muted) =>
       _call('setCallMicrophoneMuted', callId, {'muted': muted});
+
+  static Map<String, Object?> _routing(
+    String? outboundProxy,
+    Map<String, String>? headers,
+  ) => {
+    if (outboundProxy != null) 'outboundProxy': outboundProxy,
+    if (headers != null) 'headers': headers,
+  };
+
+  @override
+  Future<void> setLogLevel(SipLogLevel? level) => _methods.invokeMethod<void>(
+    'setLogLevel',
+    {if (level != null) 'level': level.name},
+  );
+  @override
+  Future<void> setMediaEncryption(
+    SipMediaEncryption encryption, {
+    bool mandatory = false,
+  }) => _methods.invokeMethod<void>('setMediaEncryption', {
+    'encryption': encryption.name,
+    'mandatory': mandatory,
+  });
+  @override
+  Future<void> setTurnNatPolicy(SipTurnServer turnServer) =>
+      _methods.invokeMethod<void>('setNatPolicy', {
+        'iceEnabled': true,
+        'turnHost': turnServer.host,
+        'turnPort': turnServer.port,
+        'turnUsername': turnServer.username,
+        'turnPassword': turnServer.password,
+        'turnTransport': turnServer.transport.name,
+      });
+  @override
+  Future<void> registerWithRouting({
+    required String identity,
+    required String registrar,
+    required String username,
+    required String password,
+    required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
+    String? outboundProxy,
+    Map<String, String>? headers,
+  }) => _methods.invokeMethod<void>('register', {
+    'identity': identity,
+    'registrar': registrar,
+    'username': username,
+    'password': password,
+    'transport': transport.name,
+    ..._accountOptions(displayName, registrationExpiry),
+    ..._routing(outboundProxy, headers),
+  });
+  @override
+  Future<SipAccountId> addAccountWithRouting({
+    required String identity,
+    required String registrar,
+    required String username,
+    required String password,
+    required SipTransport transport,
+    String? displayName,
+    Duration? registrationExpiry,
+    String? outboundProxy,
+    Map<String, String>? headers,
+  }) async => SipAccountId(
+    await _id('addAccount', {
+      'identity': identity,
+      'registrar': registrar,
+      'username': username,
+      'password': password,
+      'transport': transport.name,
+      ..._accountOptions(displayName, registrationExpiry),
+      ..._routing(outboundProxy, headers),
+    }),
+  );
+  @override
+  Future<SipCallId> dialCallWithHeaders(
+    Uri uri, {
+    required Map<String, String> headers,
+    SipRecordingPath? recordFilePath,
+    SipAccountId? accountId,
+  }) => _dialCall(uri, recordFilePath, accountId, headers);
+  @override
+  Future<String?> getCallHeader(SipCallId callId, String name) async {
+    final value = await _methods.invokeMethod<Object?>('getCallHeader', {
+      'callId': callId.value,
+      'name': name,
+    });
+    if (value != null && value is! String) {
+      throw const FormatException('Invalid native SDK field: header.');
+    }
+    return value as String?;
+  }
+
+  @override
+  Future<void> setAudioProcessing({
+    bool? echoCancellation,
+    bool? noiseSuppression,
+    bool? automaticGain,
+  }) => _methods.invokeMethod<void>('setAudioProcessing', {
+    if (echoCancellation != null) 'echoCancellation': echoCancellation,
+    if (noiseSuppression != null) 'noiseSuppression': noiseSuppression,
+    if (automaticGain != null) 'automaticGain': automaticGain,
+  });
+  @override
+  Future<void> setSpeakerGain(double decibels) =>
+      _methods.invokeMethod<void>('setSpeakerGain', {'decibels': decibels});
+  @override
+  Future<void> setCallSpeakerMuted(SipCallId callId, bool muted) =>
+      _call('setCallSpeakerMuted', callId, {'muted': muted});
+  @override
+  Future<void> setDtmfMode(SipDtmfMode mode) =>
+      _methods.invokeMethod<void>('setDtmfMode', {'mode': mode.name});
+  @override
+  Future<void> setTlsPolicy({
+    String? rootCertificatesPath,
+    bool verifyServer = true,
+  }) => _methods.invokeMethod<void>('setTlsPolicy', {
+    if (rootCertificatesPath != null)
+      'rootCertificatesPath': rootCertificatesPath,
+    'verifyServer': verifyServer,
+  });
+  @override
+  Future<void> setCallAudioDevices(
+    SipCallId callId, {
+    SipAudioDeviceId? inputId,
+    SipAudioDeviceId? outputId,
+  }) => _call('setAudioDevices', callId, {
+    if (inputId != null) 'inputId': inputId.value,
+    if (outputId != null) 'outputId': outputId.value,
+  });
 }

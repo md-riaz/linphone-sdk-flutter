@@ -31,6 +31,9 @@ final class SipHost {
                         Map<String, Object> conference, Map<String, Object> details,
                         String accountId);
 
+        /** The origin has log entries to read. Called on any thread. */
+        default void logsAvailable(SipHost origin) {}
+
         /** The engine that used the kept host is gone. */
         void onKeptHostFree();
     }
@@ -57,14 +60,24 @@ final class SipHost {
     private SipHost(Context context) {
         thread.start();
         worker = new Handler(thread.getLooper());
-        engine = new LinphoneSipEngine(context, worker,
-                (kind, state, id, uri, name, conference, details, accountId) -> {
-                    Client target = client;
-                    if (target != null) {
-                        target.queueEvent(this, kind, state, id, uri, name, conference, details, accountId);
-                    }
-                    if ("call".equals(kind) || "conference".equals(kind)) readCalls();
-                });
+        engine = new LinphoneSipEngine(context, worker, new LinphoneSipEngine.Listener() {
+            @Override public void stateChanged(String kind, String state, String id, String uri,
+                    String name, Map<String, Object> conference, Map<String, Object> details,
+                    String accountId) {
+                Client target = client;
+                if (target != null) {
+                    target.queueEvent(SipHost.this, kind, state, id, uri, name, conference, details,
+                            accountId);
+                }
+                if ("call".equals(kind) || "conference".equals(kind)) readCalls();
+            }
+
+            // The entries stay in the engine, so none are tied to a Flutter engine.
+            @Override public void logsAvailable() {
+                Client target = client;
+                if (target != null) target.logsAvailable(SipHost.this);
+            }
+        });
     }
 
     /**

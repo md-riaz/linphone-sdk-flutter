@@ -137,6 +137,13 @@ switch or PBX presence setting. Store the preference in the app if it should
 survive a restart, and reapply it to the new session. An app alert should
 follow a currently actionable incoming call, not a stale event.
 
+Releases after `5.5.49-rc.6` add more audio choices, each behind its own
+capability: [devices for one call](MANAGED-API.md#audio-devices-of-one-call),
+[muting one call's playback](MANAGED-API.md#muting-the-speaker-for-one-call),
+[echo, noise and gain](MANAGED-API.md#audio-processing-and-speaker-gain) and
+[media encryption](MANAGED-API.md#media-encryption). For a diagnostics view see
+[logs](MANAGED-API.md#logs); they can hold personal data.
+
 ## 5. Record individual audio calls
 
 When `SipCapability.recording` is reported, generate a fresh destination in an

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -60,6 +61,7 @@ class SipController extends ChangeNotifier {
 
   StreamSubscription<SipEvent>? _subscription;
   final _messages = StreamController<String>.broadcast();
+  StreamSubscription<SipLogEntry>? _logSubscription;
   final _tracks = <SipCallId, _CallTrack>{};
   final _endedCalls = <SipCallId>{};
   final _recordingPaths = <SipCallId, SipRecordingPath>{};
@@ -113,6 +115,16 @@ class SipController extends ChangeNotifier {
 
   /// Short texts for a snack bar.
   Stream<String> get messages => _messages.stream;
+
+  /// The newest SDK log lines, kept in memory only.
+  final logLines = ListQueue<String>();
+
+  /// Changes with [logLines], so that a busy log does not rebuild the app.
+  final logRevision = ValueNotifier<int>(0);
+  static const _maxLogLines = 500;
+
+  /// Whether the SDK is asked for log entries. Off by default.
+  bool collectingLogs = false;
 
   // ---------------------------------------------------------------- State ---
 
@@ -264,7 +276,9 @@ class SipController extends ChangeNotifier {
   }
 
   /// The password goes to the SDK and is not kept here. [displayName] is used
-  /// only with [SipCapability.accountOptions].
+  /// only with [SipCapability.accountOptions], [outboundProxy] only with
+  /// [SipCapability.accountRouting], and the two encryption settings only with
+  /// [SipCapability.mediaEncryption].
   Future<void> signIn({
     required String server,
     required String user,
@@ -272,8 +286,14 @@ class SipController extends ChangeNotifier {
     String authUser = '',
     String displayName = '',
     SipTransport transport = SipTransport.tls,
+    String outboundProxy = '',
+    SipMediaEncryption encryption = SipMediaEncryption.none,
+    bool requireEncryption = false,
   }) => _run(() async {
     final next = SipAccount(user: user, server: server);
+    final proxy = supports(SipCapability.accountRouting)
+        ? _proxyUri(outboundProxy, transport)
+        : null;
     // The SDK holds one account. Close what a failed sign-in or a hot restart
     // left behind; this does nothing when there is no session.
     await _closeSession();
@@ -282,6 +302,13 @@ class SipController extends ChangeNotifier {
     registration = SipRegistrationPhase.registering;
     notifyListeners();
     try {
+      // The shutdown above turned the encryption off again.
+      if (encryption != SipMediaEncryption.none &&
+          supports(SipCapability.mediaEncryption)) {
+        await _sdk.setMediaEncryption(encryption, mandatory: requireEncryption);
+      }
+      // The user canceled meanwhile.
+      if (!_sessionOpen) return;
       await _sdk.register(
         identity: next.identity,
         registrar: next.registrar,
@@ -293,6 +320,7 @@ class SipController extends ChangeNotifier {
                 displayName.trim().isNotEmpty
             ? displayName
             : null,
+        outboundProxy: proxy,
       );
     } on Object {
       if (_sessionOpen) registration = SipRegistrationPhase.failed;
@@ -304,6 +332,20 @@ class SipController extends ChangeNotifier {
     _muteKnown = true;
     await _saveSettings();
   });
+
+  /// A bare host, such as `proxy.example.com:5061`, uses the chosen transport.
+  static String? _proxyUri(String input, SipTransport transport) {
+    final text = input.trim();
+    if (text.isEmpty) return null;
+    if (text.contains(RegExp(r'[\s<>]'))) {
+      throw const FormatException(
+        'Enter a proxy such as proxy.example.com:5061.',
+      );
+    }
+    return text.startsWith(RegExp('sips?:', caseSensitive: false))
+        ? text
+        : 'sip:$text;transport=${transport.name}';
+  }
 
   /// Also cancels a sign-in that is still in progress.
   Future<void> signOut() => _run(() async {
@@ -329,6 +371,8 @@ class SipController extends ChangeNotifier {
     _closing = true;
     try {
       await _sdk.shutdown();
+      // It turned the logs off too; the switch stays as the user left it.
+      if (collectingLogs) await _sdk.setLogLevel(SipLogLevel.info);
       // Call, conference and device IDs are invalid after a shutdown.
       for (final id in [..._tracks.keys]) {
         _finishCall(id);
@@ -589,13 +633,43 @@ class SipController extends ChangeNotifier {
     outputDevice = device.id;
   });
 
+  // ---------------------------------------------------------- Diagnostics ---
+
+  /// Needs [SipCapability.logs]. At this level the SDK logs SIP messages.
+  Future<void> setCollectLogs(bool enabled) => _run(() async {
+    if (enabled) {
+      _logSubscription ??= _sdk.logs.listen(_addLog, onError: (Object _) {});
+    }
+    await _sdk.setLogLevel(enabled ? SipLogLevel.info : null);
+    collectingLogs = enabled;
+    if (!enabled) {
+      unawaited(_logSubscription?.cancel());
+      _logSubscription = null;
+    }
+  });
+
+  void _addLog(SipLogEntry entry) {
+    if (_disposed) return;
+    logLines.add(
+      '${entry.time.toIso8601String()} ${entry.level.name} '
+      '${entry.domain ?? ''}: ${entry.message}',
+    );
+    if (logLines.length > _maxLogLines) logLines.removeFirst();
+    logRevision.value++;
+  }
+
+  void clearLogs() {
+    logLines.clear();
+    logRevision.value++;
+  }
+
   // --------------------------------------------------------------- Events ---
 
   void _onEvent(SipEvent event) {
     if (_disposed) return;
     switch (event.kind) {
       case SipEventKind.registration:
-        _onRegistration(event.registrationPhase!);
+        _onRegistration(event.registrationPhase!, event.result?.message);
       case SipEventKind.call:
         _onCall(event);
         // The SDK has the entry before it reports the end of a call.
@@ -627,11 +701,13 @@ class SipController extends ChangeNotifier {
         _onRecording(event);
       case SipEventKind.audioDevices:
         break; // The device sheets read the list each time they open.
+      case SipEventKind.audioFault:
+        break; // This app does not report device faults.
     }
     notifyListeners();
   }
 
-  void _onRegistration(SipRegistrationPhase phase) {
+  void _onRegistration(SipRegistrationPhase phase, String? serverText) {
     switch (phase) {
       case SipRegistrationPhase.idle || SipRegistrationPhase.cleared:
         if (_unregistered case final done? when !done.isCompleted) {
@@ -645,9 +721,12 @@ class SipController extends ChangeNotifier {
       case SipRegistrationPhase.failed
           when registration != SipRegistrationPhase.failed:
         _say(
-          signedIn
-              ? 'The connection to the SIP server was lost.'
-              : 'Sign-in failed. Check the server, transport and password.',
+          _withServerText(
+            signedIn
+                ? 'The connection to the SIP server was lost.'
+                : 'Sign-in failed. Check the server, transport and password.',
+            serverText,
+          ),
         );
       case _:
         break;
@@ -690,7 +769,11 @@ class SipController extends ChangeNotifier {
       case SipCallPhase.ended:
         _finishCall(id);
       case SipCallPhase.failed:
-        _finishCall(id, failed: true);
+        _finishCall(
+          id,
+          failed: true,
+          serverText: event.result?.message ?? event.details?.result?.message,
+        );
       case _:
         break;
     }
@@ -745,7 +828,7 @@ class SipController extends ChangeNotifier {
   /// Forgets a live call and, without [SipCapability.endedCalls], writes its
   /// history entry. Safe to call twice: `End` is followed by `Released` for the
   /// same call.
-  void _finishCall(SipCallId id, {bool failed = false}) {
+  void _finishCall(SipCallId id, {bool failed = false, String? serverText}) {
     _endedCalls.add(id);
     _holdWaiters.remove(id)?.complete(false);
     final track = _tracks.remove(id);
@@ -772,7 +855,14 @@ class SipController extends ChangeNotifier {
         ),
       );
     }
-    if (failed) _say('The call with $name could not be completed.');
+    if (failed) {
+      _say(
+        _withServerText(
+          'The call with $name could not be completed.',
+          serverText,
+        ),
+      );
+    }
     if (_tracks.isEmpty) muted = false;
   }
 
@@ -917,6 +1007,10 @@ class SipController extends ChangeNotifier {
     return SipRecordingPath('$folder${Platform.pathSeparator}call.wav');
   }
 
+  /// The server chooses [serverText]. Show it, but never trust it.
+  static String _withServerText(String text, String? serverText) =>
+      serverText == null ? text : '$text Server: $serverText';
+
   void _say(String text) {
     if (!_disposed) _messages.add(text);
   }
@@ -957,6 +1051,8 @@ class SipController extends ChangeNotifier {
     _disposed = true;
     unawaited(_subscription?.cancel());
     unawaited(_messages.close());
+    unawaited(_logSubscription?.cancel());
+    logRevision.dispose();
     // A shutdown would also stop the service that should keep the session.
     if (!keepRunning) unawaited(_sdk.shutdown().catchError((Object _) {}));
     super.dispose();

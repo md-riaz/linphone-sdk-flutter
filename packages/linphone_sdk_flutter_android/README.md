@@ -61,8 +61,10 @@ The adapter implements and reports the managed capabilities except
 `foregroundService`. It allows eight concurrent calls and one local conference.
 
 - The SDK configuration is held in memory, and push is disabled. Events and
-  errors on the Flutter channels do not include credentials.
-- The registrar is also used as the outbound proxy.
+  errors on the Flutter channels do not include credentials. Log entries are off
+  unless the app turns them on.
+- The registrar is also used as the outbound proxy, unless the account has its
+  own.
 - Calls in one conference need different remote SIP addresses.
 - A conference stays when one remote call is left. Earlier releases turned that
   call back into a normal call.
@@ -72,7 +74,8 @@ The adapter implements and reports the managed capabilities except
 - A recording path must be a new file in an existing writable directory, with
   `.wav` appearing only at the end of the full path. This applies to call and
   conference recording.
-- TLS protects signalling, not media.
+- TLS protects signalling, not media. Media is plain RTP unless
+  `setMediaEncryption` chooses otherwise.
 
 5.5.49-rc.5 and earlier do not have these:
 
@@ -91,6 +94,44 @@ The adapter implements and reports the managed capabilities except
   and resume keep it. The other side hears you only when neither this nor
   `setMicrophoneMuted` mutes. A call that joins the conference loses its own
   mute.
+
+5.5.49-rc.6 and earlier do not have these. Their settings last until
+`shutdown()`, and the foreground service keeps them with the Core. **None of
+them has been run on a device.**
+
+- **Statistics and conference.** Call statistics carry audio levels, the current
+  quality and the encryption in use. A call in the conference has no
+  `sentLevelDb`. The conference snapshot names who is speaking, judged from
+  audio levels read every 200 ms.
+- **Results.** `SipResult.message` is the server's reason phrase. Treat it as
+  untrusted display data.
+- **Logs.** `setLogLevel` delivers SDK messages on `logs`. Listen to `logs` before
+  turning them on: entries are lost while only `events` is listened to.
+  `Authorization` and `Proxy-Authorization` values, `a=crypto` lines and `inline:`
+  keys are removed, but at `info` and `debug` the text still holds
+  numbers and addresses. Nothing is written to disk; ask the user before sharing.
+- **Media encryption** is `srtp` (SDES, use TLS) or `dtlsSrtp`.
+- **TURN.** The SDK uses the TURN server as the STUN server too, so
+  `stunServer` cannot be given with it. TURN over TLS checks the server against
+  the same root certificates as SIP.
+- **Routing.** An `outboundProxy` URI without `;transport=` takes the account's
+  transport. A TLS account refuses a proxy that is not reached over TLS, and
+  `sips:` needs a TLS account.
+- **Headers.** `getCallHeader` reads the latest INVITE, answer or later request
+  that the other side sent on the call (an ACK does not count).
+- **Audio processing.** This SDK has no noise suppression filter, so enabling
+  `noiseSuppression` fails with `UNSUPPORTED`; Android's own suppressor is not
+  affected. `setSpeakerGain` reaches the current call and calls that start
+  media afterwards; what it does on a device has not been measured.
+- **One call.** `setCallSpeakerMuted` stops playing a call that is not in the
+  conference; a recording of it then lacks the other side. `setAudioDevices`
+  with a `callId` changes that call and not the defaults.
+- **DTMF** is RFC 4733 unless `setDtmfMode` chooses SIP INFO.
+- **TLS.** `setTlsPolicy` replaces the SDK's root certificates or, with
+  `verifyServer: false`, stops checking them, which lets anyone in the network
+  read the login. It applies to new connections; set it before `register`.
+
+Audio fault events are for Windows only.
 
 There is no video, push or system call (Telecom) integration. Calls reach a
 closed app only with the foreground service below.

@@ -2,7 +2,10 @@
 # Run the compiled Linux plugin against a real SDK build on loopback with
 # virtual audio, without a Flutter app or a display. Needs LINPHONE_SDK_ROOT,
 # FLUTTER_ENGINE_ROOT (.../artifacts/engine/linux-x64 in a Flutter SDK), GTK 3
-# headers, a C++ compiler and pulseaudio.
+# headers, a C++ compiler, pulseaudio, python3 and openssl.
+#
+# Runs every group. VERIFY_GROUP=base, signalling, media or network runs one, so
+# that several can run side by side, each under its own `unshare -n`.
 set -euo pipefail
 sdk=${LINPHONE_SDK_ROOT:?Set LINPHONE_SDK_ROOT to the build_sdk_linux.sh prefix}
 engine=${FLUTTER_ENGINE_ROOT:?Set FLUTTER_ENGINE_ROOT to the engine artifacts directory}
@@ -52,4 +55,9 @@ done
 for sink in speaker bell; do
   for _ in $(seq 100); do [[ $(stat -c %s "$work/files/$sink.raw") -gt 32000 ]] && break; sleep 0.1; done
 done
-timeout 400 "$work/verify" "$work/files"
+# The TLS registrar and the TURN server.
+python3 "$here/verify_servers.py" "$work/files" >"$work/servers.log" 2>&1 &
+started+=($!)
+for _ in $(seq 100); do [[ -s $work/files/servers.ready ]] && break; sleep 0.1; done
+[[ -s $work/files/servers.ready ]] || { cat "$work/servers.log" >&2; exit 1; }
+timeout 600 "$work/verify" "$work/files" ${VERIFY_GROUP:+"$VERIFY_GROUP"}

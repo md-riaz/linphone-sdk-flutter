@@ -145,8 +145,9 @@ shows raw SDK states and errors for testing.
 - One local conference at a time.
 - Without push, a phone app receives calls only while it runs, or on Android with
   the foreground service.
-- TLS protects signalling, not media. The managed API has no setting to require
-  SRTP or ZRTP, and none for TURN.
+- TLS protects signalling, not media. Require SRTP or DTLS-SRTP with
+  `setMediaEncryption`. `5.5.49-rc.6` and earlier have no setting to require
+  media encryption, and none for TURN.
 - A conference recording is one mixed file, without separate participant
   tracks. It is complete only after it is stopped.
 - Calls in one conference need different remote SIP addresses.

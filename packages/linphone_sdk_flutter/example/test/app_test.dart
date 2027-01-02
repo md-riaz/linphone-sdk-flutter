@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linphone_sdk_flutter_example/main.dart';
 import 'package:material_ui/material_ui.dart';
@@ -14,6 +15,7 @@ void main() {
     bool conferenceStatistics = true,
     bool foregroundService = false,
     bool accountOptions = false,
+    List<String> extra = const [],
   }) async {
     tester.view.physicalSize = size;
     tester.view.devicePixelRatio = 1;
@@ -22,7 +24,8 @@ void main() {
       ..conferenceRecording = conferenceRecording
       ..conferenceStatistics = conferenceStatistics
       ..foregroundService = foregroundService
-      ..accountOptions = accountOptions;
+      ..accountOptions = accountOptions
+      ..extraCapabilities = extra;
     await tester.pumpWidget(const SoftphoneApp());
     await tester.pumpAndSettle();
   }
@@ -65,6 +68,123 @@ void main() {
     await tester.enterText(find.byKey(const Key('displayName')), 'Rahim');
     await signIn(tester);
     expect((native.argumentsOf('register')! as Map)['displayName'], 'Rahim');
+    await closeApp(tester);
+  });
+
+  testWidgets('optional features appear only if supported', (tester) async {
+    await openApp(tester, phone);
+    await tester.ensureVisible(find.text('Advanced'));
+    await tester.tap(find.text('Advanced'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('proxy')), findsNothing);
+    expect(find.byKey(const Key('encryption')), findsNothing);
+    expect(find.text('Diagnostics'), findsNothing);
+    await closeApp(tester);
+
+    await openApp(
+      tester,
+      const Size(320, 568),
+      extra: ['accountRouting', 'mediaEncryption', 'logs'],
+    );
+    Future<void> press(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    await press(find.text('Advanced'));
+    expect(find.byKey(const Key('proxy')), findsOneWidget);
+    expect(find.text('Require encryption'), findsNothing);
+    await press(find.byKey(const Key('encryption')));
+    await press(find.text('DTLS-SRTP').last);
+    expect(find.text('Require encryption'), findsOneWidget);
+    await signIn(tester);
+    expect(native.argumentsOf('setMediaEncryption'), {
+      'encryption': 'dtlsSrtp',
+      'mandatory': false,
+    });
+
+    await press(find.text('Settings'));
+    // It is last in a lazy list.
+    await tester.scrollUntilVisible(
+      find.text('Diagnostics'),
+      100,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await press(find.text('Diagnostics'));
+    expect(find.textContaining('phone numbers'), findsOneWidget);
+    await press(find.text('Collect SDK logs'));
+    await native.emit({
+      'type': 'log',
+      'level': 'warning',
+      'message': 'a fake line',
+      'timeMs': 0,
+    });
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.textContaining('a fake line'),
+      100,
+      scrollable: find.byType(Scrollable).last,
+    );
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    await press(find.text('Copy'));
+    expect(copied, endsWith('a fake line'));
+    await press(find.text('Clear'));
+    expect(find.textContaining('a fake line'), findsNothing);
+
+    // An incoming call is not hidden behind this page.
+    await native.receive('sip:200@pbx.test');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('Answer')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await closeApp(tester);
+  });
+
+  testWidgets('a conference shows who speaks and the levels', (tester) async {
+    await openApp(tester, const Size(320, 568), extra: ['audioLevels']);
+    await signIn(tester);
+    await native.connect(await native.receive('sip:200@pbx.test'));
+    await native.receive('sip:201@pbx.test', name: 'Rahim');
+    await tester.pumpAndSettle();
+
+    Future<void> press(String key) async {
+      await tester.ensureVisible(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(Key(key)));
+      await tester.pumpAndSettle();
+    }
+
+    await press('Answer');
+    await press('Merge');
+    // Nothing is claimed by an adapter that cannot tell.
+    expect(find.textContaining('speaking'), findsNothing);
+    await native.speak(['call-2'], local: true);
+    await tester.pumpAndSettle();
+    expect(find.text('Speaking: You, Rahim'), findsOneWidget);
+    await native.speak([]);
+    await tester.pumpAndSettle();
+    expect(find.text('Nobody is speaking'), findsOneWidget);
+
+    await press('Stats');
+    expect(find.text('4.5'), findsNWidgets(2));
+    expect(find.text('-18.0 dBm0'), findsNWidgets(2));
+    expect(tester.takeException(), isNull);
     await closeApp(tester);
   });
 

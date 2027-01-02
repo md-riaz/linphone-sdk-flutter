@@ -97,15 +97,77 @@ inline bool SelectAudioCodecs(LinphoneCore* core, const std::vector<std::string>
   return true;
 }
 
-// Replaces the whole policy. A null server disables STUN.
-inline bool SetNatPolicy(LinphoneCore* core, const char* stun_server, bool ice) {
+struct TurnServer {
+  std::string host;
+  int port = 3478;
+  std::string username, password;
+  std::string transport;  // udp, tcp or tls.
+};
+
+// Marks the TURN credential among the SDK's own. No SIP server challenges with
+// this realm.
+constexpr char kTurnRealm[] = "linphone_sdk_flutter turn";
+
+inline void RemoveTurnCredentials(LinphoneCore* core) {
+  std::vector<const LinphoneAuthInfo*> matches;
+  for (const auto* node = linphone_core_get_auth_info_list(core); node; node = bctbx_list_next(node)) {
+    const auto* auth = static_cast<const LinphoneAuthInfo*>(bctbx_list_get_data(node));
+    const char* realm = linphone_auth_info_get_realm(auth);
+    if (realm && std::strcmp(realm, kTurnRealm) == 0) matches.push_back(auth);
+  }
+  for (const auto* auth : matches) linphone_core_remove_auth_info(core, auth);
+}
+
+// The SDK looks a TURN credential up by the username alone, and takes the first
+// of the entries that have a realm other than the TURN server's: ours, or an
+// account's once its server has asked for it. So put the others of this username
+// behind the one added last.
+inline void MoveBehindTurnCredential(LinphoneCore* core, const std::string& username) {
+  std::vector<const LinphoneAuthInfo*> others;
+  for (const auto* node = linphone_core_get_auth_info_list(core); node; node = bctbx_list_next(node)) {
+    const auto* auth = static_cast<const LinphoneAuthInfo*>(bctbx_list_get_data(node));
+    const char* name = linphone_auth_info_get_username(auth);
+    const char* realm = linphone_auth_info_get_realm(auth);
+    if (name && username == name && !(realm && std::strcmp(realm, kTurnRealm) == 0)) {
+      others.push_back(auth);
+    }
+  }
+  for (const auto* auth : others) {
+    auto* copy = linphone_auth_info_clone(auth);
+    linphone_core_remove_auth_info(core, auth);
+    linphone_core_add_auth_info(core, copy);
+    linphone_auth_info_unref(copy);
+  }
+}
+
+// Replaces the whole policy and any TURN credential. A null server disables
+// STUN. The SDK has one server for STUN and TURN, so give at most one of them.
+inline bool SetNatPolicy(LinphoneCore* core, const char* stun_server, bool ice,
+                         const TurnServer* turn = nullptr) {
   auto* policy = linphone_core_create_nat_policy(core);
   if (!policy) return false;
   linphone_nat_policy_enable_stun(policy, stun_server ? TRUE : FALSE);
   if (stun_server) linphone_nat_policy_set_stun_server(policy, stun_server);
   linphone_nat_policy_enable_ice(policy, ice ? TRUE : FALSE);
-  linphone_nat_policy_enable_turn(policy, FALSE);
+  linphone_nat_policy_enable_turn(policy, turn ? TRUE : FALSE);
   linphone_nat_policy_enable_upnp(policy, FALSE);
+  RemoveTurnCredentials(core);
+  if (turn) {
+    const std::string server = turn->host + ":" + std::to_string(turn->port);
+    linphone_nat_policy_set_stun_server(policy, server.c_str());
+    linphone_nat_policy_set_stun_server_username(policy, turn->username.c_str());
+    linphone_nat_policy_enable_udp_turn_transport(policy, turn->transport == "udp");
+    linphone_nat_policy_enable_tcp_turn_transport(policy, turn->transport == "tcp");
+    linphone_nat_policy_enable_tls_turn_transport(policy, turn->transport == "tls");
+    auto* auth = linphone_factory_create_auth_info(linphone_factory_get(), turn->username.c_str(),
+                                                   nullptr, turn->password.c_str(), nullptr,
+                                                   kTurnRealm, nullptr);
+    if (auth) {
+      linphone_core_add_auth_info(core, auth);
+      linphone_auth_info_unref(auth);
+      MoveBehindTurnCredential(core, turn->username);
+    }
+  }
   linphone_core_set_nat_policy(core, policy);
   linphone_nat_policy_unref(policy);
   return true;
@@ -120,6 +182,71 @@ inline void SetMicrophoneGain(LinphoneCore* core, LinphoneConference* conference
   // The mixer's microphone stream reads the gain only when it is created, so
   // join again. While another call locks the audio the SDK would not let the
   // local user back in; the gain then applies at the next join.
+  if (changed && conference && linphone_conference_is_in(conference) &&
+      !linphone_core_sound_resources_locked(core)) {
+    LeaveLocalMixer(conference);
+    JoinLocalMixer(conference);
+  }
+}
+
+// Only calls that start afterwards use these. False, and nothing changed, when
+// the SDK was built without the encryption.
+inline bool SetMediaEncryption(LinphoneCore* core, LinphoneMediaEncryption encryption,
+                               bool mandatory) {
+  if (encryption != LinphoneMediaEncryptionNone &&
+      !linphone_core_media_encryption_supported(core, encryption)) {
+    return false;
+  }
+  if (linphone_core_set_media_encryption(core, encryption) != 0) return false;
+  linphone_core_set_media_encryption_mandatory(core, mandatory ? TRUE : FALSE);
+  return true;
+}
+
+inline void SetDtmfInfo(LinphoneCore* core, bool sip_info) {
+  linphone_core_set_use_info_for_dtmf(core, sip_info ? TRUE : FALSE);
+  linphone_core_set_use_rfc2833_for_dtmf(core, sip_info ? FALSE : TRUE);
+}
+
+// New connections use these. `root_ca` may be empty, which leaves the choice to
+// the SDK.
+inline void SetTlsPolicy(LinphoneCore* core, const std::string& root_ca, bool verify) {
+  linphone_core_set_root_ca(core, root_ca.empty() ? nullptr : root_ca.c_str());
+  linphone_core_verify_server_certificates(core, verify ? TRUE : FALSE);
+  linphone_core_verify_server_cn(core, verify ? TRUE : FALSE);
+}
+
+// New calls use these; no value leaves a setting as it is. False, and nothing
+// changed, when a filter that has to be turned on is missing. The automatic
+// gain is part of the SDK's volume filter, which every stream has.
+inline bool SetAudioProcessing(LinphoneCore* core, std::optional<bool> echo_cancellation,
+                               std::optional<bool> noise_suppression,
+                               std::optional<bool> automatic_gain) {
+  if (noise_suppression.value_or(false) &&
+      !linphone_core_is_media_filter_supported(core, "MSNoiseSuppressor")) {
+    return false;
+  }
+  if (echo_cancellation) {
+    linphone_core_enable_echo_cancellation(core, *echo_cancellation ? TRUE : FALSE);
+  }
+  if (noise_suppression) {
+    linphone_core_enable_noise_suppression(core, *noise_suppression ? TRUE : FALSE);
+  }
+  if (automatic_gain) linphone_core_enable_agc(core, *automatic_gain ? TRUE : FALSE);
+  return true;
+}
+
+// The SDK applies a new playback gain to its current call, which would unmute
+// that call's speaker, and the mixer's local stream reads it only when it is
+// created, as with the microphone gain below.
+inline void SetSpeakerGain(LinphoneCore* core, LinphoneConference* conference, float decibels) {
+  const bool changed = linphone_core_get_playback_gain_db(core) != decibels;
+  std::vector<LinphoneCall*> silent;
+  for (const auto* entry = linphone_core_get_calls(core); entry; entry = entry->next) {
+    auto* call = static_cast<LinphoneCall*>(entry->data);
+    if (linphone_call_get_speaker_muted(call)) silent.push_back(call);
+  }
+  linphone_core_set_playback_gain_db(core, decibels);
+  for (auto* call : silent) linphone_call_set_speaker_muted(call, TRUE);
   if (changed && conference && linphone_conference_is_in(conference) &&
       !linphone_core_sound_resources_locked(core)) {
     LeaveLocalMixer(conference);

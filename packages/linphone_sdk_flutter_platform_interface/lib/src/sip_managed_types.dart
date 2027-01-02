@@ -77,6 +77,159 @@ enum SipCapability {
 
   /// Muting the local microphone for one call.
   callMicrophone,
+
+  /// Audio levels, current quality and media encryption in call statistics.
+  audioLevels,
+
+  /// Events for an audio device that cannot be opened or started. Windows
+  /// only.
+  audioFaults,
+
+  /// SDK log entries, off until a level is set.
+  logs,
+
+  /// Choosing SRTP or DTLS-SRTP for the media of new calls.
+  mediaEncryption,
+
+  /// A TURN server for ICE.
+  turn,
+
+  /// Outbound proxy and extra REGISTER headers of an account.
+  accountRouting,
+
+  /// Extra headers on an outgoing call, and reading headers of the remote
+  /// party.
+  callHeaders,
+
+  /// Echo cancellation, noise suppression, automatic gain and speaker gain.
+  audioProcessing,
+
+  /// Not playing one call on the local device.
+  callSpeaker,
+
+  /// Choosing how DTMF digits are sent.
+  dtmfMode,
+
+  /// Root certificates and server certificate verification for TLS.
+  tlsPolicy,
+
+  /// Choosing the audio devices of one call.
+  callAudioDevices,
+}
+
+/// Which audio device of [SipCapability.audioFaults] failed.
+enum SipAudioDirection { input, output }
+
+/// An audio device that could not be opened or started. The SDK carries on with
+/// silence.
+///
+/// Needs [SipCapability.audioFaults].
+final class SipAudioFault {
+  const SipAudioFault({required this.direction, this.code});
+
+  /// [SipAudioDirection.input] for the microphone, otherwise the speaker.
+  /// Needs [SipCapability.audioFaults].
+  final SipAudioDirection direction;
+
+  /// Error code of the operating system, such as 0x8889000A on Windows. Null
+  /// when the SDK reports none. Needs [SipCapability.audioFaults].
+  final String? code;
+}
+
+/// Verbosity of SDK log entries. Each level includes the ones before it.
+///
+/// Needs [SipCapability.logs].
+enum SipLogLevel { error, warning, info, debug }
+
+/// One SDK log message.
+///
+/// At [SipLogLevel.info] and [SipLogLevel.debug] the text holds SIP messages,
+/// with phone numbers, addresses and authentication digests. The plugin stores
+/// nothing; ask the user before sharing it. Needs [SipCapability.logs].
+final class SipLogEntry {
+  const SipLogEntry({
+    required this.level,
+    required this.message,
+    required this.time,
+    this.domain,
+  });
+
+  /// Level of the message. Needs [SipCapability.logs].
+  final SipLogLevel level;
+
+  /// Part of the SDK that logged it. Null when unnamed. Needs
+  /// [SipCapability.logs].
+  final String? domain;
+
+  /// Text of the message. Needs [SipCapability.logs].
+  final String message;
+
+  /// When the message was logged, in UTC. Needs [SipCapability.logs].
+  final DateTime time;
+}
+
+/// Encryption of call media. [SipCapability.mediaEncryption] sets it, and
+/// [SipCapability.audioLevels] reports the one a call uses.
+enum SipMediaEncryption {
+  /// Plain RTP.
+  none,
+
+  /// SRTP with keys in the SIP signalling (SDES). The keys are only as private
+  /// as the signalling, so use TLS.
+  srtp,
+
+  /// SRTP with keys agreed over the media path by DTLS.
+  dtlsSrtp,
+
+  /// ZRTP. It can only be read: without comparing its short authentication
+  /// string, which this API does not offer, it does not prove who the other
+  /// side is.
+  zrtp,
+}
+
+/// How the client reaches a TURN server. Needs [SipCapability.turn].
+enum SipTurnTransport { udp, tcp, tls }
+
+/// A TURN server and its login.
+///
+/// The password is held only in memory. Needs [SipCapability.turn].
+final class SipTurnServer {
+  const SipTurnServer({
+    required this.host,
+    required this.username,
+    required this.password,
+    this.port = 3478,
+    this.transport = SipTurnTransport.udp,
+  });
+
+  /// Host name or IPv4 address. Needs [SipCapability.turn].
+  final String host;
+
+  /// Port of the server. Needs [SipCapability.turn].
+  final int port;
+
+  /// TURN login name. Needs [SipCapability.turn].
+  final String username;
+
+  /// TURN password. Needs [SipCapability.turn].
+  final String password;
+
+  /// Transport to the server. Needs [SipCapability.turn].
+  final SipTurnTransport transport;
+
+  /// Leaves the password out. Needs [SipCapability.turn].
+  @override
+  String toString() =>
+      'SipTurnServer($host:$port, ${transport.name}, username: $username)';
+}
+
+/// How DTMF digits are sent. Needs [SipCapability.dtmfMode].
+enum SipDtmfMode {
+  /// As RTP events (RFC 4733), the SDK's default.
+  rfc4733,
+
+  /// As SIP INFO requests.
+  sipInfo,
 }
 
 /// Call direction relative to the local SIP account.
@@ -145,7 +298,7 @@ enum SipCallOutcome {
 /// It can hold a success such as 200, so check the call or registration phase
 /// before treating it as a failure.
 final class SipResult {
-  const SipResult({this.sipCode, this.reason, this.retryAfter});
+  const SipResult({this.sipCode, this.reason, this.retryAfter, this.message});
 
   /// SIP status code, or null when no SIP response was received.
   final int? sipCode;
@@ -155,6 +308,11 @@ final class SipResult {
 
   /// Wait time that the server asked for.
   final Duration? retryAfter;
+
+  /// Reason phrase of the last SIP answer. It is text from the server:
+  /// untrusted display data. Null when there is none, and in `5.5.49-rc.6` and
+  /// earlier. Needs [SipCapability.callDetails].
+  final String? message;
 }
 
 /// What the native SDK knows about a call besides its state.
@@ -201,6 +359,7 @@ final class SipCall {
     this.startedAt,
     this.duration,
     this.microphoneMuted,
+    this.speakerMuted,
   });
 
   /// Session-local opaque ID; never persist it or use a remote number as an ID.
@@ -235,6 +394,10 @@ final class SipCall {
   /// Whether the local microphone is muted for this call alone. Null for
   /// adapters without [SipCapability.callMicrophone].
   final bool? microphoneMuted;
+
+  /// Whether this call is not played locally. Null for adapters without
+  /// [SipCapability.callSpeaker].
+  final bool? speakerMuted;
   SipCallPhase get phase => SipCallPhase.fromNative(state);
 }
 
@@ -307,6 +470,8 @@ final class SipConference {
     required this.joined,
     required this.callIds,
     this.microphoneMuted,
+    this.speakingCallIds,
+    this.localSpeaking,
   });
 
   final SipConferenceId id;
@@ -325,6 +490,16 @@ final class SipConference {
   /// Whether the local microphone is muted in the mix. Null for adapters
   /// without [SipCapability.conferenceMicrophone].
   final bool? microphoneMuted;
+
+  /// Remote calls that are speaking now, judged from their audio level. Null
+  /// when the adapter cannot tell, and in `5.5.49-rc.6` and earlier. Needs
+  /// [SipCapability.conferencePresence].
+  final List<SipCallId>? speakingCallIds;
+
+  /// Whether the local user is speaking; false after leaving or while muted.
+  /// Null when the adapter cannot tell, and in `5.5.49-rc.6` and earlier.
+  /// Needs [SipCapability.conferencePresence].
+  final bool? localSpeaking;
 
   SipConferencePhase get phase => SipConferencePhase.fromNative(state);
 }
@@ -384,6 +559,10 @@ final class SipCallStatistics {
     this.jitterBufferMs,
     this.receiveKbps,
     this.sendKbps,
+    this.receivedLevelDb,
+    this.sentLevelDb,
+    this.quality,
+    this.mediaEncryption,
   });
 
   final SipCallId callId;
@@ -424,6 +603,22 @@ final class SipCallStatistics {
 
   /// Upload bandwidth in kbit/s.
   final double? sendKbps;
+
+  /// Level of the audio received from the other side, in dBm0. Needs
+  /// [SipCapability.audioLevels].
+  final double? receivedLevelDb;
+
+  /// Level of the audio sent to the other side, in dBm0. Needs
+  /// [SipCapability.audioLevels].
+  final double? sentLevelDb;
+
+  /// The SDK's rating of the call at this moment, from 0 (worst) to 5. Needs
+  /// [SipCapability.audioLevels].
+  final double? quality;
+
+  /// Encryption that the running call really uses. Needs
+  /// [SipCapability.audioLevels].
+  final SipMediaEncryption? mediaEncryption;
 }
 
 /// Audio quality of one conference from its start until now or its end.

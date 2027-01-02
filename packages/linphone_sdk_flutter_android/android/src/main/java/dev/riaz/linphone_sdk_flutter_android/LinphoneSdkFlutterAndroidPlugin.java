@@ -14,6 +14,7 @@ import android.provider.Settings;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.function.Supplier;
 import java.util.Map;
@@ -34,6 +35,7 @@ public final class LinphoneSdkFlutterAndroidPlugin
     private static final String METHODS = "linphone_sdk_flutter/methods";
     private static final String EVENTS = "linphone_sdk_flutter/events";
     private static final int SDK_PERMISSION_REQUEST = 57081;
+    private static final int LOG_BATCH = 100;
     private final Handler main = new Handler(Looper.getMainLooper());
 
     // Flutter lifecycle, permission callbacks and the sink are owned by main.
@@ -174,7 +176,22 @@ public final class LinphoneSdkFlutterAndroidPlugin
         if (before == null || before == current) replay(current, generation);
     }
 
+    @Override public void logsAvailable(SipHost origin) {
+        main.post(() -> {
+            if (host == origin) sendLogs(origin);
+        });
+    }
+
+    // In batches, so that a busy log does not hold the main thread.
+    private void sendLogs(SipHost source) {
+        if (sink == null || host != source) return;
+        for (Map<String, Object> entry : source.engine.logs.drain(LOG_BATCH)) sink.success(entry);
+        if (!source.engine.logs.isEmpty()) main.post(() -> sendLogs(source));
+    }
+
     private void replay(SipHost source, long generation) {
+        // Those that waited for a listener.
+        main.post(() -> sendLogs(source));
         source.worker.post(() -> {
             if (generation != listenerGeneration) return;
             try {
@@ -265,12 +282,14 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     }
                     String displayName = (String) name;
                     Long expiry = optionalInteger(method, "expirySeconds");
+                    String outboundProxy = optionalString(method, "outboundProxy");
+                    Map<String, String> headers = optionalHeaders(method);
                     if ("register".equals(method.method)) {
-                        dispatch(result, () -> attachedEngine.register(
-                                identity, registrar, username, password, transport, displayName, expiry));
+                        dispatch(result, () -> attachedEngine.register(identity, registrar, username,
+                                password, transport, displayName, expiry, outboundProxy, headers));
                     } else {
-                        dispatchValue(result, () -> attachedEngine.addAccount(
-                                identity, registrar, username, password, transport, displayName, expiry));
+                        dispatchValue(result, () -> attachedEngine.addAccount(identity, registrar, username,
+                                password, transport, displayName, expiry, outboundProxy, headers));
                     }
                     break;
                 }
@@ -314,7 +333,8 @@ public final class LinphoneSdkFlutterAndroidPlugin
                     String uri = requiredString(method, "uri", true);
                     String filePath = optionalString(method, "recordFilePath");
                     String accountId = optionalString(method, "accountId");
-                    dispatchValue(result, () -> attachedEngine.dialCall(uri, filePath, accountId));
+                    Map<String, String> headers = optionalHeaders(method);
+                    dispatchValue(result, () -> attachedEngine.dialCall(uri, filePath, accountId, headers));
                     break;
                 }
                 case "answerCall": {
@@ -433,7 +453,11 @@ public final class LinphoneSdkFlutterAndroidPlugin
                 case "setAudioDevices": {
                     String inputId = optionalString(method, "inputId");
                     String outputId = optionalString(method, "outputId");
-                    dispatch(result, () -> attachedEngine.setAudioDevices(inputId, outputId));
+                    String callId = optionalString(method, "callId");
+                    dispatch(result, () -> {
+                        if (callId == null) attachedEngine.setAudioDevices(inputId, outputId);
+                        else attachedEngine.setCallAudioDevices(callId, inputId, outputId);
+                    });
                     break;
                 }
                 case "getCallStatistics": {
@@ -452,15 +476,71 @@ public final class LinphoneSdkFlutterAndroidPlugin
                 case "setNatPolicy": {
                     String stunServer = optionalString(method, "stunServer");
                     boolean iceEnabled = requiredBoolean(method, "iceEnabled");
-                    dispatch(result, () -> attachedEngine.setNatPolicy(stunServer, iceEnabled));
+                    String turnHost = optionalString(method, "turnHost");
+                    if (turnHost == null) {
+                        dispatch(result, () -> attachedEngine.setNatPolicy(stunServer, iceEnabled));
+                        break;
+                    }
+                    Long port = optionalInteger(method, "turnPort");
+                    if (port == null) {
+                        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Missing turnPort.");
+                    }
+                    String username = requiredString(method, "turnUsername", false);
+                    String password = requiredString(method, "turnPassword", false);
+                    String transport = requiredString(method, "turnTransport", false);
+                    dispatch(result, () -> attachedEngine.setTurnNatPolicy(
+                            stunServer, iceEnabled, turnHost, port, username, password, transport));
+                    break;
+                }
+                case "setLogLevel": {
+                    String level = optionalString(method, "level");
+                    dispatch(result, () -> attachedEngine.setLogLevel(level));
+                    break;
+                }
+                case "setMediaEncryption": {
+                    String encryption = requiredString(method, "encryption", false);
+                    boolean mandatory = requiredBoolean(method, "mandatory");
+                    dispatch(result, () -> attachedEngine.setMediaEncryption(encryption, mandatory));
+                    break;
+                }
+                case "getCallHeader": {
+                    String id = requiredString(method, "callId", true);
+                    String name = requiredString(method, "name", false);
+                    dispatchValue(result, () -> attachedEngine.getCallHeader(id, name));
+                    break;
+                }
+                case "setAudioProcessing": {
+                    Boolean echo = optionalBoolean(method, "echoCancellation");
+                    Boolean noise = optionalBoolean(method, "noiseSuppression");
+                    Boolean gain = optionalBoolean(method, "automaticGain");
+                    dispatch(result, () -> attachedEngine.setAudioProcessing(echo, noise, gain));
+                    break;
+                }
+                case "setSpeakerGain": {
+                    double decibels = requiredNumber(method, "decibels");
+                    dispatch(result, () -> attachedEngine.setSpeakerGain(decibels));
+                    break;
+                }
+                case "setCallSpeakerMuted": {
+                    String id = requiredString(method, "callId", true);
+                    boolean muted = requiredBoolean(method, "muted");
+                    dispatch(result, () -> attachedEngine.setCallSpeakerMuted(id, muted));
+                    break;
+                }
+                case "setDtmfMode": {
+                    String mode = requiredString(method, "mode", false);
+                    dispatch(result, () -> attachedEngine.setDtmfMode(mode));
+                    break;
+                }
+                case "setTlsPolicy": {
+                    String path = optionalString(method, "rootCertificatesPath");
+                    boolean verifyServer = requiredBoolean(method, "verifyServer");
+                    dispatch(result, () -> attachedEngine.setTlsPolicy(path, verifyServer));
                     break;
                 }
                 case "setMicrophoneGain": {
-                    Object decibels = readArgument(method, "decibels");
-                    if (!(decibels instanceof Number)) {
-                        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "decibels must be a number.");
-                    }
-                    dispatch(result, () -> attachedEngine.setMicrophoneGain(((Number) decibels).doubleValue()));
+                    double decibels = requiredNumber(method, "decibels");
+                    dispatch(result, () -> attachedEngine.setMicrophoneGain(decibels));
                     break;
                 }
                 case "setRingtone": {
@@ -668,6 +748,33 @@ public final class LinphoneSdkFlutterAndroidPlugin
         Object argument = readArgument(method, name);
         if (argument instanceof Boolean) return (Boolean) argument;
         throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", name + " must be a boolean.");
+    }
+
+    private static Boolean optionalBoolean(MethodCall method, String name) {
+        return readArgument(method, name) == null ? null : requiredBoolean(method, name);
+    }
+
+    private static double requiredNumber(MethodCall method, String name) {
+        Object argument = readArgument(method, name);
+        if (argument instanceof Number) return ((Number) argument).doubleValue();
+        throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", name + " must be a number.");
+    }
+
+    // The engine checks the names and values.
+    private static Map<String, String> optionalHeaders(MethodCall method) {
+        Object argument = readArgument(method, "headers");
+        if (argument == null) return null;
+        if (!(argument instanceof Map)) {
+            throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Invalid headers.");
+        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : ((Map<?, ?>) argument).entrySet()) {
+            if (!(entry.getKey() instanceof String) || !(entry.getValue() instanceof String)) {
+                throw new LinphoneSipEngine.Failure("INVALID_ARGUMENT", "Invalid headers.");
+            }
+            headers.put((String) entry.getKey(), (String) entry.getValue());
+        }
+        return headers;
     }
 
     // Dart integers arrive as Integer or Long, depending on their size.
